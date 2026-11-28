@@ -1,0 +1,256 @@
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use crate::error::{OsProxyError, RouteOperation};
+use crate::route::{
+    add_outcome_from_error, delete_outcome_from_error, is_physical_candidate,
+    select_physical_default, DefaultRouteCandidate, DnsSnapshot, ExistingRoute,
+    MacosDnsServiceSnapshot, OsCommand, PhysicalRoute, RouteApplyResult, RouteDeleteResult,
+    RouteEntry, TunnelRouteAdapter, TunnelRoutePlan,
+};
+
+use super::super::command::CommandRunner;
+use super::super::RealCommandRunner;
+
+mod parse;
+mod plan;
+#[cfg(test)]
+mod tests;
+
+#[allow(unused_imports)]
+pub use parse::{parse_dnsservers, parse_netstat_defaults, parse_route_get, parse_route_get_exact};
+use plan::{macos_add_entry, macos_delete_entry, macos_get_entry, set_dnsservers_command};
+#[allow(unused_imports)]
+pub use plan::{
+    plan_macos_apply_commands, plan_macos_dns_apply_commands, plan_macos_restore_commands,
+};
+
+const ROUTE: &str = "/sbin/route";
+const NETWORKSETUP: &str = "/usr/sbin/networksetup";
+const NETSTAT: &str = "/usr/sbin/netstat";
+
+pub struct MacOsTunnelRouteAdapter {
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl MacOsTunnelRouteAdapter {
+    pub fn new() -> Self {
+        Self::with_runner(Arc::new(RealCommandRunner))
+    }
+
+    pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+        Self { runner }
+    }
+
+    fn run(&self, command: &OsCommand) -> Result<String, OsProxyError> {
+        self.runner.run(&command.program, &command.argv())
+    }
+
+    fn netstat_candidates(&self, ipv6: bool) -> Result<Vec<DefaultRouteCandidate>, OsProxyError> {
+        let family = if ipv6 { "inet6" } else { "inet" };
+        let output = self
+            .run(&OsCommand::new(NETSTAT, ["-rn", "-f", family]))
+            .map_err(|error| {
+                OsProxyError::route(RouteOperation::PhysicalDefault, error.to_string())
+            })?;
+        Ok(parse_netstat_defaults(&output))
+    }
+
+    fn capture_service_dns(
+        &self,
+        services: &[String],
+        dns_servers: &[IpAddr],
+    ) -> Result<DnsSnapshot, OsProxyError> {
+        // Nothing to apply, or no service to apply it to: report Empty so the
+        // adapter never claims a DNS override that did not happen.
+        if services.is_empty() || dns_servers.is_empty() {
+            return Ok(DnsSnapshot::Empty);
+        }
+
+        let mut captured = Vec::with_capacity(services.len());
+        for name in services {
+            let output = match self.run(&OsCommand::new(
+                NETWORKSETUP,
+                ["-getdnsservers", name.as_str()],
+            )) {
+                Ok(output) => output,
+                Err(error) if is_unrecognized_service(&error.to_string()) => {
+                    tracing::warn!(service = %name, "network service is gone; DNS not managed for it");
+                    continue;
+                }
+                Err(error) => {
+                    return Err(OsProxyError::route(RouteOperation::Dns, error.to_string()))
+                }
+            };
+            if is_unrecognized_service(&output) {
+                tracing::warn!(service = %name, "network service is gone; DNS not managed for it");
+                continue;
+            }
+            captured.push(MacosDnsServiceSnapshot {
+                name: name.clone(),
+                servers: parse_dnsservers(&output),
+            });
+        }
+        if captured.is_empty() {
+            return Ok(DnsSnapshot::Empty);
+        }
+        Ok(DnsSnapshot::Macos { services: captured })
+    }
+}
+
+impl Default for MacOsTunnelRouteAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
+    fn physical_default(
+        &self,
+        exclude_interface: Option<&str>,
+    ) -> Result<PhysicalRoute, OsProxyError> {
+        let v4 = self
+            .run(&OsCommand::new(ROUTE, ["-n", "get", "default"]))
+            .map_err(|error| {
+                OsProxyError::route(RouteOperation::PhysicalDefault, error.to_string())
+            })?;
+        let (gateway_v4, interface) = parse_route_get(&v4)?;
+        let tun_is_default = match (interface.as_deref(), exclude_interface) {
+            (Some(iface), Some(tun)) => iface.eq_ignore_ascii_case(tun),
+            _ => false,
+        } || interface
+            .as_deref()
+            .is_some_and(|iface| !is_physical_candidate(iface));
+
+        let (interface, gateway_v4) = match interface {
+            Some(iface) if !tun_is_default => (
+                iface,
+                gateway_v4.and_then(|ip| match ip {
+                    IpAddr::V4(addr) => Some(addr),
+                    IpAddr::V6(_) => None,
+                }),
+            ),
+            _ => {
+                let chosen =
+                    select_physical_default(&self.netstat_candidates(false)?, exclude_interface)
+                        .ok_or_else(|| {
+                            OsProxyError::route(
+                                RouteOperation::PhysicalDefault,
+                                "no non-tun IPv4 default route",
+                            )
+                        })?;
+                (
+                    chosen.interface,
+                    chosen.gateway.and_then(|ip| match ip {
+                        IpAddr::V4(addr) => Some(addr),
+                        IpAddr::V6(_) => None,
+                    }),
+                )
+            }
+        };
+
+        let gateway_v6 = match self.run(&OsCommand::new(ROUTE, ["-n", "get", "-inet6", "default"]))
+        {
+            Ok(output) => {
+                let (gateway, v6_iface) = parse_route_get(&output)?;
+                if v6_iface.is_some_and(|name| name.eq_ignore_ascii_case(&interface)) {
+                    gateway
+                } else {
+                    // A link-local IPv6 gateway is scoped to the selected uplink.
+                    self.netstat_candidates(true)?
+                        .into_iter()
+                        .filter(|candidate| candidate.interface.eq_ignore_ascii_case(&interface))
+                        .min_by_key(|candidate| candidate.metric)
+                        .and_then(|candidate| candidate.gateway)
+                }
+            }
+            Err(_) => None,
+        };
+
+        Ok(PhysicalRoute {
+            interface,
+            gateway_v4,
+            gateway_v6: match gateway_v6 {
+                Some(IpAddr::V6(addr)) => Some(addr),
+                _ => None,
+            },
+        })
+    }
+
+    fn capture_dns(&self, plan: &TunnelRoutePlan) -> Result<DnsSnapshot, OsProxyError> {
+        self.capture_service_dns(&plan.managed_services, &plan.dns_servers)
+    }
+
+    fn query_route(&self, entry: &RouteEntry) -> Result<Option<ExistingRoute>, OsProxyError> {
+        match self.run(&macos_get_entry(entry)) {
+            Ok(output) => Ok(parse_route_get_exact(&output, entry.destination)),
+            Err(error) => match delete_outcome_from_error(&error) {
+                Ok(_) => Ok(None),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    fn add_route(&self, entry: &RouteEntry) -> Result<RouteApplyResult, OsProxyError> {
+        match self.run(&macos_add_entry(entry)) {
+            Ok(_) => Ok(RouteApplyResult::Added),
+            Err(error) => add_outcome_from_error(&error),
+        }
+    }
+
+    fn delete_route(&self, entry: &RouteEntry) -> Result<RouteDeleteResult, OsProxyError> {
+        match self.run(&macos_delete_entry(entry)) {
+            Ok(_) => Ok(RouteDeleteResult::Deleted),
+            Err(error) => delete_outcome_from_error(&error),
+        }
+    }
+
+    fn apply_dns(
+        &self,
+        plan: &TunnelRoutePlan,
+        dns: &DnsSnapshot,
+    ) -> Result<DnsSnapshot, OsProxyError> {
+        // Only services captured for restore may be mutated: every override has a way back.
+        let DnsSnapshot::Macos { services } = dns else {
+            return Ok(dns.clone());
+        };
+        if plan.dns_servers.is_empty() {
+            return Ok(dns.clone());
+        }
+        for service in services {
+            self.run(&set_dnsservers_command(&service.name, &plan.dns_servers))
+                .map_err(|error| OsProxyError::route(RouteOperation::Dns, error.to_string()))?;
+        }
+        Ok(dns.clone())
+    }
+
+    fn restore_dns(&self, dns: &DnsSnapshot) -> Result<(), OsProxyError> {
+        let DnsSnapshot::Macos { services } = dns else {
+            return Ok(());
+        };
+        // Best effort over ALL services: one vanished service (Wi-Fi removed, adapter
+        // unplugged) must not leave the others on the tunnel resolver.
+        let mut failures = Vec::new();
+        for service in services {
+            match self.run(&set_dnsservers_command(&service.name, &service.servers)) {
+                Ok(_) => {}
+                Err(error) if is_unrecognized_service(&error.to_string()) => {}
+                Err(error) => failures.push(format!("{}: {error}", service.name)),
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(OsProxyError::route(
+                RouteOperation::Dns,
+                failures.join("; "),
+            ))
+        }
+    }
+}
+
+/// `networksetup` says this for a service that no longer exists.
+fn is_unrecognized_service(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("not a recognized network service")
+}

@@ -1,0 +1,7 @@
+{
+  "listen": "127.0.0.1:18191",
+  "upstream": "127.0.0.1:18080",
+  "origin_host": "subscription.example.invalid",
+  "ticket_ttl_secs": 30,
+  "subscriptions": []
+}

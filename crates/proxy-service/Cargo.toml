@@ -1,0 +1,61 @@
+[package]
+name = "proxy-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Fracture system daemon: config store, Xray lifecycle, and IPC (Milestone 2+)"
+
+[features]
+# Exposes actor test injection points to integration tests; never enabled in releases.
+test-hooks = []
+gnome-session = ["proxy-os/gnome-session"]
+
+[lib]
+name = "proxy_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fracture-service"
+path = "src/main.rs"
+
+[[bin]]
+name = "fracture-proxy-session"
+path = "session/main.rs"
+required-features = ["gnome-session"]
+
+[dependencies]
+proxy-core = { workspace = true }
+proxy-ipc = { workspace = true }
+proxy-os = { workspace = true }
+proxy-probe = { workspace = true }
+ipnet = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "1.1"
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+proxy-service = { path = ".", features = ["test-hooks"] }
+tempfile = "3"
+serde_json = { workspace = true }
+uuid = { workspace = true }

@@ -1,0 +1,179 @@
+use std::path::Path;
+use std::time::Duration;
+
+use reqwest::{redirect, Client, Response, StatusCode, Url};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use proxy_core::update::DesktopUpdateError as Error;
+
+use super::release::{
+    Asset, GithubRelease, Release, SignedManifest, GITHUB_REPOSITORY, MANIFEST_NAME,
+    MAX_METADATA_BYTES, MAX_SIGNATURE_BYTES, SIGNATURE_NAME,
+};
+
+const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+const PACKAGE_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub(super) fn client() -> Result<Client, Error> {
+    Client::builder()
+        .https_only(true)
+        .user_agent(concat!("Fracture/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && allowed_redirect(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("unexpected release redirect")
+            }
+        }))
+        .build()
+        .map_err(network_error)
+}
+
+fn allowed_redirect(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+            )
+        )
+}
+
+pub(super) async fn latest(client: &Client) -> Result<Option<GithubRelease>, Error> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest");
+    let response = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(METADATA_TIMEOUT)
+        .send()
+        .await
+        .map_err(network_error)?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let bytes = checked_bytes(response, MAX_METADATA_BYTES).await?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| Error::InvalidRelease)
+}
+
+pub(super) async fn manifest(
+    client: &Client,
+    release: &Release,
+) -> Result<Option<SignedManifest>, Error> {
+    let response = client
+        .get(release.asset_url(MANIFEST_NAME))
+        .timeout(METADATA_TIMEOUT)
+        .send()
+        .await
+        .map_err(network_error)?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let json = checked_bytes(response, MAX_METADATA_BYTES).await?;
+    let response = client
+        .get(release.asset_url(SIGNATURE_NAME))
+        .timeout(METADATA_TIMEOUT)
+        .send()
+        .await
+        .map_err(network_error)?;
+    let signature = checked_bytes(response, MAX_SIGNATURE_BYTES).await?;
+    Ok(Some(SignedManifest { json, signature }))
+}
+
+async fn checked_bytes(response: Response, max: usize) -> Result<Vec<u8>, Error> {
+    let mut response = response.error_for_status().map_err(network_error)?;
+    let mut result = Vec::new();
+    if response
+        .content_length()
+        .is_some_and(|length| length > max as u64)
+    {
+        return Err(Error::InvalidRelease);
+    }
+    while let Some(bytes) = response.chunk().await.map_err(network_error)? {
+        if bytes.len() > max - result.len() {
+            return Err(Error::InvalidRelease);
+        }
+        result.extend_from_slice(&bytes);
+    }
+    Ok(result)
+}
+
+pub(super) async fn download(
+    client: &Client,
+    release: &Release,
+    asset: &Asset,
+    path: &Path,
+) -> Result<(), Error> {
+    let mut response = client
+        .get(release.asset_url(&asset.name))
+        .timeout(PACKAGE_TIMEOUT)
+        .send()
+        .await
+        .and_then(Response::error_for_status)
+        .map_err(network_error)?;
+    if response
+        .content_length()
+        .is_some_and(|length| length != asset.size)
+    {
+        return Err(Error::InvalidAsset);
+    }
+
+    let mut file = tokio::fs::File::create_new(path)
+        .await
+        .map_err(|_| Error::InstallFailed)?;
+    let mut size = 0;
+    let mut hasher = Sha256::new();
+    while let Some(bytes) = response.chunk().await.map_err(network_error)? {
+        size += bytes.len() as u64;
+        if size > asset.size {
+            return Err(Error::InvalidAsset);
+        }
+        hasher.update(&bytes);
+        file.write_all(&bytes)
+            .await
+            .map_err(|_| Error::InstallFailed)?;
+    }
+    asset.validate(size, hasher)?;
+    file.sync_all().await.map_err(|_| Error::InstallFailed)
+}
+
+fn network_error(error: reqwest::Error) -> Error {
+    // The response URL can contain signed, short-lived CDN credentials.
+    log::warn!(
+        "[fracture] GitHub release request failed: {}",
+        error.without_url()
+    );
+    Error::Network
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirects_stay_on_https_github_asset_hosts() {
+        for (url, expected) in [
+            ("https://github.com/izevg/fracture/releases/latest", true),
+            ("https://release-assets.githubusercontent.com/file", true),
+            ("https://objects.githubusercontent.com/file", true),
+            ("http://release-assets.githubusercontent.com/file", false),
+            ("https://github.com:8443/file", false),
+            ("https://name@github.com/file", false),
+            ("https://github.com.example.net/file", false),
+        ] {
+            assert_eq!(
+                allowed_redirect(&Url::parse(url).unwrap()),
+                expected,
+                "{url}"
+            );
+        }
+    }
+}

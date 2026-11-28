@@ -1,0 +1,12 @@
+{
+  "slug": "03-routing",
+  "screenId": "825446fcca7a4520bd9ddeba73960b9c",
+  "title": "Fracture Desktop - Маршрутизация",
+  "width": "2560",
+  "height": "2786",
+  "deviceType": "DESKTOP",
+  "files": {
+    "screenshot": "screenshot.png",
+    "html": "screen.html"
+  }
+}

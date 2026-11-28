@@ -1,0 +1,415 @@
+name: CI
+
+# Job map: docs/release/ci.md. Tagged releases: release.yml. Tunnel harness: tunnel-smoke.yml.
+#   lint -> test-linux | test-macos | test-windows | android -> bundle (main / manual only)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: PR title (Conventional Commits)
+        if: github.event_name == 'pull_request'
+        uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            perf
+            refactor
+            docs
+            test
+            build
+            ci
+            chore
+            revert
+
+      - uses: ./.github/actions/setup
+        with:
+          rust-components: rustfmt, clippy
+          pnpm: "true"
+          linux-gui-deps: "true"
+          cache-key: lint
+
+      - name: Layout guard
+        run: ./scripts/ci/quality-stages.sh layout
+
+      - name: Version gate
+        run: |
+          ./scripts/ci/check-version.sh --self-test
+          ./scripts/release/bump-version.sh --self-test
+          ./scripts/ci/check-version.sh
+
+      - name: Verify pinned Xray submodules
+        run: ./scripts/release/verify-submodule.sh
+
+      - name: Lint (fmt + shellcheck)
+        run: ./scripts/ci/quality-stages.sh lint
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Generated contract parity
+        run: ./scripts/ci/quality-stages.sh architecture
+
+      - name: Frontend typecheck
+        run: ./scripts/ci/quality-stages.sh typecheck
+
+      - name: Frontend unit tests
+        run: ./scripts/ci/quality-stages.sh unit
+
+      - name: Install Playwright Chromium
+        working-directory: apps/fracture-multiplatform
+        run: pnpm exec playwright install chromium --with-deps
+
+      - name: Storybook browser tests
+        run: ./scripts/ci/quality-stages.sh unit-storybook
+
+  test-linux:
+    needs: lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup
+        with:
+          linux-gui-deps: "true"
+          cache-key: test
+      - name: Go relay race tests and vet
+        run: ./scripts/ci/quality-stages.sh unit-relay
+      - name: Build pinned Xray
+        run: |
+          ./build/xray/build.sh
+          ./build/xray/generate-manifest.sh
+          XRAY_BIN="$(find target/xray -maxdepth 2 -name xray -type f | head -1)"
+          test -n "$XRAY_BIN"
+          "$XRAY_BIN" run -test -c ./build/xray/fixtures/minimal-config.json
+      - name: cargo test
+        env:
+          FRACTURE_REQUIRE_XRAY_TESTS: "1"
+        run: cargo test --workspace -- --test-threads=1
+      - name: Packaging scripts (wintun staging dry-run)
+        run: ./scripts/release/stage/windows.sh --dry-run --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xray-manifest-linux
+          path: target/xray/manifest.json
+          if-no-files-found: error
+
+  test-macos:
+    needs: lint
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: test
+      - name: Build pinned Xray + stage bundle assets
+        run: |
+          ./build/xray/build.sh
+          ./build/xray/generate-manifest.sh
+          XRAY_BIN="$(find target/xray -maxdepth 2 -name xray -type f | head -1)"
+          test -n "$XRAY_BIN"
+          "$XRAY_BIN" run -test -c ./build/xray/fixtures/minimal-config.json
+          ./scripts/release/stage/macos.sh
+      - name: cargo test
+        env:
+          FRACTURE_REQUIRE_XRAY_TESTS: "1"
+        run: cargo test --workspace -- --test-threads=1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xray-manifest-macos
+          path: target/xray/manifest.json
+          if-no-files-found: error
+
+  test-windows:
+    needs: lint
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: test
+      - name: Build pinned Xray + stage bundle assets
+        run: |
+          ./scripts/release/stage/windows.sh
+          ./build/xray/generate-manifest.sh
+          XRAY_BIN="$(find target/xray -maxdepth 2 -name 'xray.exe' -type f | head -1)"
+          test -n "$XRAY_BIN"
+          "$XRAY_BIN" run -test -c ./build/xray/fixtures/minimal-config.json
+      - name: cargo test
+        env:
+          FRACTURE_REQUIRE_XRAY_TESTS: "1"
+        run: cargo test --workspace -- --test-threads=1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xray-manifest-windows
+          path: target/xray/manifest.json
+          if-no-files-found: error
+
+  android:
+    name: android (AAR + Gradle unit tests)
+    needs: lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      # ubuntu runners ship ~14 GB free; NDK + 4 Android Rust targets + Gradle + rust-cache's post-job
+      # tarball exhausted it (ENOSPC in the rust-cache save after the tests had already passed).
+      - name: Free runner disk (Android)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+      - name: Install Android SDK and NDK packages
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup
+        with:
+          pnpm: "true"
+          tauri-cli: "true"
+          rust-targets: x86_64-linux-android
+          cache-key: android
+      - name: Build and stage Android libXray AAR (all ABIs)
+        run: |
+          ./scripts/release/verify-submodule.sh
+          ./build/xray/android/build-aar.sh
+      # The Tauri Gradle wiring (tauri.settings.gradle, app/tauri.build.gradle.kts, app/tauri.properties)
+      # is gitignored: tauri-build writes it during the CLI's Rust build. A debug x86_64 APK build
+      # generates it the supported way and smoke-builds the Android app before the unit tests.
+      - name: Tauri Android debug build (x86_64 APK)
+        working-directory: apps/fracture-multiplatform
+        run: |
+          pnpm install --frozen-lockfile
+          cargo tauri android build --ci --debug --apk --target x86_64
+      - name: Android unit tests
+        working-directory: apps/fracture-multiplatform/gen/android
+        run: ./gradlew :app:testUniversalDebugUnitTest --no-daemon
+      # Gradle/AGP intermediates are not part of the rust-cache key and only cost disk before the
+      # post-job cache save.
+      - name: Drop Android build intermediates
+        if: always()
+        run: |
+          rm -rf apps/fracture-multiplatform/gen/android/app/build apps/fracture-multiplatform/gen/android/.gradle ~/.gradle/caches
+          df -h /
+
+  # Unsigned smoke artifacts: main pushes and manual dispatch only. Signed builds live in release.yml.
+  bundle:
+    name: bundle (${{ matrix.target }})
+    needs: [test-linux, test-macos, test-windows, android]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-latest
+            platform: macos
+            arch: arm64
+          - target: windows-x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+          - target: linux-amd64
+            os: ubuntu-22.04
+            platform: linux
+            arch: x64
+          - target: android-universal
+            os: ubuntu-22.04
+            platform: android
+            arch: universal
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      # Fail in seconds (with candle's real diagnostics) instead of after the ~20 min release
+      # compile. Same WiX zip + sha256 + extension rule Tauri uses; extracted into Tauri's tool cache
+      # so `cargo tauri build` reuses it instead of downloading again.
+      - name: WiX fragment preflight (candle)
+        if: matrix.platform == 'windows'
+        env:
+          WIX_URL: https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip
+          WIX_SHA256: 6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31
+        run: |
+          wix_dir="$(cygpath -u "${LOCALAPPDATA}")/tauri/WixTools314"
+          if [[ ! -f "${wix_dir}/candle.exe" ]]; then
+            curl -fsSL --retry 3 -o "${RUNNER_TEMP}/wix.zip" "${WIX_URL}"
+            echo "${WIX_SHA256}  ${RUNNER_TEMP}/wix.zip" | sha256sum -c -
+            mkdir -p "${wix_dir}"
+            unzip -q -o "${RUNNER_TEMP}/wix.zip" -d "${wix_dir}"
+          fi
+          "${wix_dir}/candle.exe" -nologo -arch x64 -ext "${wix_dir}/WixUtilExtension.dll" \
+            -out "${RUNNER_TEMP}/fracture-production.wixobj" \
+            apps/fracture-multiplatform/bundle/windows/fracture-production.wxs
+
+      # ubuntu runners ship ~14 GB free; NDK + 4 Android Rust targets + Gradle + rust-cache's post-job
+      # tarball exhausted it (ENOSPC in the rust-cache save after the APK was already uploaded).
+      - name: Free runner disk (Android)
+        if: matrix.platform == 'android'
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Java
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Android SDK
+        if: matrix.platform == 'android'
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+      - name: Android NDK
+        if: matrix.platform == 'android'
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup
+        with:
+          pnpm: "true"
+          tauri-cli: "true"
+          linux-gui-deps: ${{ matrix.platform == 'linux' && 'true' || 'false' }}
+          rust-targets: ${{ matrix.platform == 'android' && 'aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android' || '' }}
+          cache-key: bundle-${{ matrix.target }}
+
+      - name: Artifact version
+        run: |
+          base="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p;}' Cargo.toml | head -n1)"
+          echo "FRACTURE_VERSION=${base}-dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Verify pinned Xray submodules
+        run: ./scripts/release/verify-submodule.sh
+
+      - name: Stage + build macOS DMG
+        if: matrix.platform == 'macos'
+        run: |
+          ./scripts/release/stage/macos.sh
+          cd apps/fracture-multiplatform
+          pnpm install --frozen-lockfile
+          cargo tauri build --bundles dmg --ci
+
+      - name: Stage + build Windows MSI
+        if: matrix.platform == 'windows'
+        run: |
+          ./scripts/release/stage/windows.sh
+          cd apps/fracture-multiplatform
+          pnpm install --frozen-lockfile
+          cargo tauri build --bundles msi --ci
+
+      - name: Stage + build Linux deb
+        if: matrix.platform == 'linux'
+        run: |
+          ./scripts/release/stage/linux.sh
+          cd apps/fracture-multiplatform
+          pnpm install --frozen-lockfile
+          cargo tauri build --bundles deb --ci
+
+      - name: Build Android universal APK
+        if: matrix.platform == 'android'
+        env:
+          FRACTURE_ANDROID_TARGET: universal
+        run: ./scripts/release/build/android.sh
+
+      - name: Package artifact
+        run: |
+          ./scripts/release/package-artifacts.sh "${{ matrix.platform }}" "${{ matrix.arch }}" "${FRACTURE_VERSION}"
+          ./scripts/release/generate-artifact-manifest.sh target/release/dist "${FRACTURE_VERSION}" "${GITHUB_SHA}"
+
+      - name: Linux deb contents + install smoke
+        if: matrix.platform == 'linux'
+        run: |
+          deb="$(ls target/release/dist/fracture-*-linux-amd64.deb)"
+          dpkg-deb -c "$deb"
+          test "$(dpkg-deb -c "$deb" | grep -cE 'usr/lib/fracture/(fracture-service|xray)$')" -eq 2
+          dpkg-deb -c "$deb" | grep -q 'lib/systemd/system/fracture.service'
+          docker run --rm -v "$PWD/target/release/dist:/dist:ro" ubuntu:22.04 bash -euxc '
+            apt-get update -qq
+            apt-get install -y -qq /dist/fracture-*-linux-amd64.deb
+            test -x /usr/lib/fracture/fracture-service
+            test -x /usr/lib/fracture/xray
+            grep -q "^ExecStart=/usr/lib/fracture/fracture-service" /lib/systemd/system/fracture.service
+            getent group fracture
+            test -f /etc/fracture/config.toml
+          '
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: fracture-${{ matrix.target }}-unsigned
+          path: |
+            target/release/dist/fracture-*.dmg
+            target/release/dist/fracture-*.msi
+            target/release/dist/fracture-*.deb
+            target/release/dist/fracture-*.apk
+            target/release/dist/fracture-artifacts-manifest.json
+            target/release/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+      # Gradle/AGP intermediates are not part of the rust-cache key and only cost disk before the
+      # post-job cache save.
+      - name: Drop Android build intermediates
+        if: always() && matrix.platform == 'android'
+        run: |
+          rm -rf apps/fracture-multiplatform/gen/android/app/build apps/fracture-multiplatform/gen/android/.gradle ~/.gradle/caches
+          df -h /
+

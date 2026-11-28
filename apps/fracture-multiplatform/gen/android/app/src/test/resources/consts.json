@@ -1,0 +1,20 @@
+{
+  "DESKTOP_UPDATE_NOTICE_EVENT": "desktop-update-notice",
+  "DEFAULT_MIXED_PORT": 12334,
+  "LOOPBACK_HOST": "127.0.0.1",
+  "METRICS_PORT_OFFSET": 101,
+  "MIXED_INBOUND_TAG": "mixed-in",
+  "TUNNEL_INBOUND_TAG": "tun-in",
+  "METRICS_INBOUND_TAG": "fracture-metrics",
+  "LAUNCHD_LABEL": "io.fracture.service",
+  "LAUNCHD_PLIST_NAME": "io.fracture.service.plist",
+  "SOCKET_FILE_NAME": "fracture.sock",
+  "LINUX_SOCKET_PATH": "/run/fracture/fracture.sock",
+  "UNIX_SOCKET_PATH": "/var/run/fracture.sock",
+  "FALLBACK_SOCKET_PATH": "/tmp/fracture.sock",
+  "WINDOWS_PIPE_NAME": "\\\\.\\pipe\\Fracture",
+  "PRODUCT_DIR_WINDOWS": "Fracture",
+  "PRODUCT_DIR_UNIX": "fracture",
+  "CONNECT_IPC_TIMEOUT_MS": 45000,
+  "CONNECT_RESOLVE_DEADLINE_MS": 35000
+}

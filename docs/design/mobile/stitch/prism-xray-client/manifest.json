@@ -1,0 +1,66 @@
+{
+  "projectId": "1127986295670424040",
+  "title": "Prism XRay Client",
+  "screens": [
+    {
+      "slug": "01-main-connection",
+      "screenId": "8a3ab73418ef4331999d3cada5a8259f",
+      "title": "Главный экран подключения",
+      "width": "780",
+      "height": "2048",
+      "deviceType": "MOBILE",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    },
+    {
+      "slug": "02-subscription-settings",
+      "screenId": "5d88a1eafb67415d93f4c580eaa0bf7f",
+      "title": "Настройки подписок",
+      "width": "780",
+      "height": "1944",
+      "deviceType": "MOBILE",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    },
+    {
+      "slug": "03-bypass-network",
+      "screenId": "6355930c95104e4bbf9e533aa74ed62d",
+      "title": "Bypass и Сетевые интерфейсы",
+      "width": "780",
+      "height": "3458",
+      "deviceType": "MOBILE",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    },
+    {
+      "slug": "04-advanced-settings",
+      "screenId": "debd03100186438a979d200ac2e29fff",
+      "title": "Расширенные настройки",
+      "width": "780",
+      "height": "3610",
+      "deviceType": "MOBILE",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    },
+    {
+      "slug": "05-setup-wizard",
+      "screenId": "6fb8b65507924785a89b01194f484641",
+      "title": "Мастер настройки (Wizard)",
+      "width": "780",
+      "height": "1956",
+      "deviceType": "MOBILE",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    }
+  ]
+}

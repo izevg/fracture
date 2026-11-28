@@ -1,0 +1,1076 @@
+diff --git a/pkg/common/net_hooks.go b/pkg/common/net_hooks.go
+new file mode 100644
+index 0000000..ebda2c6
+--- /dev/null
++++ b/pkg/common/net_hooks.go
+@@ -0,0 +1,51 @@
++package common
++
++import (
++	"context"
++	"net"
++)
++
++// TURNEndpoint describes an explicit TURN relay endpoint supplied by a controlled fixture or bootstrap.
++type TURNEndpoint struct {
++	Address  string
++	Username string
++	Password string
++}
++
++// VKBootstrapTokens holds explicit approved VK bootstrap credentials without challenge automation.
++type VKBootstrapTokens struct {
++	MessagesAccessToken string
++	AnonymToken         string
++	SessionKey          string
++}
++
++// NetHooks injects Fracture's network protection, DNS resolution, proxy-free dialing, and explicit credentials.
++type NetHooks struct {
++	DialContext              func(ctx context.Context, network, addr string) (net.Conn, error)
++	ListenPacket             func(ctx context.Context, network, addr string) (net.PacketConn, error)
++	LookupIP                 func(ctx context.Context, host string) ([]net.IP, error)
++	DisableDiskDNSCache      bool
++	SkipConnectivityWait     bool
++	RequireExplicitBootstrap bool
++	ExplicitTURN             []TURNEndpoint
++	BootstrapTokens          *VKBootstrapTokens
++}
++
++type netHooksCtxKey struct{}
++
++// WithNetHooks attaches hooks to ctx for per-session isolation.
++func WithNetHooks(ctx context.Context, hooks *NetHooks) context.Context {
++	if hooks == nil {
++		return ctx
++	}
++	return context.WithValue(ctx, netHooksCtxKey{}, hooks)
++}
++
++// NetHooksFromContext returns the hooks attached to ctx, or nil if unset.
++func NetHooksFromContext(ctx context.Context) *NetHooks {
++	if ctx == nil {
++		return nil
++	}
++	hooks, _ := ctx.Value(netHooksCtxKey{}).(*NetHooks)
++	return hooks
++}
+diff --git a/pkg/common/ping.go b/pkg/common/ping.go
+index 3d1566a..c0b1981 100644
+--- a/pkg/common/ping.go
++++ b/pkg/common/ping.go
+@@ -46,7 +46,24 @@ var (
+ 
+ // WaitForConnectivity blocks until an HTTP request to a known-reachable host succeeds or ctx is done
+ func WaitForConnectivity(ctx context.Context) (wasOffline bool, err error) {
+-	client := &http.Client{Timeout: pingTimeout}
++	var client *http.Client
++	if hooks := NetHooksFromContext(ctx); hooks != nil {
++		if hooks.SkipConnectivityWait {
++			return false, ctx.Err()
++		}
++		if hooks.DialContext != nil {
++			client = &http.Client{
++				Timeout: pingTimeout,
++				Transport: &http.Transport{
++					Proxy:       nil,
++					DialContext: hooks.DialContext,
++				},
++			}
++		}
++	}
++	if client == nil {
++		client = &http.Client{Timeout: pingTimeout}
++	}
+ 	if pingOnce(ctx, client) {
+ 		return false, nil
+ 	}
+diff --git a/pkg/common/resolver.go b/pkg/common/resolver.go
+index a4b05bb..45d1f35 100644
+--- a/pkg/common/resolver.go
++++ b/pkg/common/resolver.go
+@@ -238,6 +238,47 @@ func ResolveAll() error {
+ 	return nil
+ }
+ 
++// LookupWithContext resolves a hostname, honoring NetHooks on ctx when present.
++func LookupWithContext(ctx context.Context, host string) ([]net.IP, error) {
++	if hooks := NetHooksFromContext(ctx); hooks != nil && hooks.LookupIP != nil {
++		host = normalizeHost(host)
++		if host == "" {
++			return nil, fmt.Errorf("empty host")
++		}
++		if ip := net.ParseIP(host); ip != nil {
++			return []net.IP{ip}, nil
++		}
++		return hooks.LookupIP(ctx, host)
++	}
++	return Lookup(host)
++}
++
++// ResolveUDPAddrWithContext resolves a UDP address, honoring NetHooks on ctx when present.
++func ResolveUDPAddrWithContext(ctx context.Context, addr string) (*net.UDPAddr, error) {
++	host, portStr, err := net.SplitHostPort(addr)
++	if err != nil {
++		return nil, err
++	}
++
++	port, err := strconv.Atoi(portStr)
++	if err != nil {
++		return nil, fmt.Errorf("invalid port %q: %w", portStr, err)
++	}
++
++	if ip := net.ParseIP(host); ip != nil {
++		return &net.UDPAddr{IP: ip, Port: port}, nil
++	}
++
++	ips, err := LookupWithContext(ctx, host)
++	if err != nil {
++		return nil, err
++	}
++	if len(ips) == 0 {
++		return nil, fmt.Errorf("no addresses for %s", host)
++	}
++	return &net.UDPAddr{IP: ips[0], Port: port}, nil
++}
++
+ // Lookup resolves a hostname, preferring a fresh cache entry over a new DNS request
+ func Lookup(host string) ([]net.IP, error) {
+ 	host = normalizeHost(host)
+diff --git a/pkg/connection/direct/client.go b/pkg/connection/direct/client.go
+index 165dfd0..f28c24e 100644
+--- a/pkg/connection/direct/client.go
++++ b/pkg/connection/direct/client.go
+@@ -5,7 +5,6 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net"
+-	"os"
+ 	"sync"
+ 	"time"
+ 
+@@ -65,11 +64,6 @@ func (D *Handler) connectSession() error {
+ 		return err
+ 	}
+ 
+-	if _, ok := os.LookupEnv("QUIT_AFTER_AUTH"); ok {
+-		D.log.Info("QUIT_AFTER_AUTH set, quitting...")
+-		os.Exit(0)
+-	}
+-
+ 	sessionCtx, sessionCancel := context.WithCancel(reconnectCtx)
+ 	events := platformHandler.WatchEvents(sessionCtx)
+ 	defer func() {
+diff --git a/pkg/connection/relay/client.go b/pkg/connection/relay/client.go
+index 600e6f0..e0f95c2 100644
+--- a/pkg/connection/relay/client.go
++++ b/pkg/connection/relay/client.go
+@@ -5,7 +5,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net"
+-	"os"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -66,6 +66,11 @@ func (D *Handler) connectClientSession() error {
+ 		return err
+ 	}
+ 	platformHandler.SetLogger(D.log)
++	if hooks := common.NetHooksFromContext(reconnectCtx); hooks != nil {
++		if setter, ok := platformHandler.(interface{ SetNetHooks(*common.NetHooks) }); ok {
++			setter.SetNetHooks(hooks)
++		}
++	}
+ 
+ 	success := false
+ 	defer func() {
+@@ -79,13 +84,19 @@ func (D *Handler) connectClientSession() error {
+ 		return fmt.Errorf("platform does not have an insecure TURN server")
+ 	}
+ 
+-	if err := platformHandler.Authorize(cfg.CallID, common.GenerateUsername()); err != nil {
+-		return err
++	var authErr error
++	if authCtx, ok := platformHandler.(interface {
++		AuthorizeContext(context.Context, string, string) error
++	}); ok {
++		authErr = authCtx.AuthorizeContext(reconnectCtx, cfg.CallID, common.GenerateUsername())
++	} else {
++		authErr = platformHandler.Authorize(cfg.CallID, common.GenerateUsername())
+ 	}
+-
+-	if _, ok := os.LookupEnv("QUIT_AFTER_AUTH"); ok {
+-		D.log.Info("QUIT_AFTER_AUTH set, quitting...")
+-		os.Exit(0)
++	if authErr != nil {
++		if strings.Contains(authErr.Error(), "bootstrap_unavailable") {
++			return fmt.Errorf("%w: %w", connection.ErrFatal, authErr)
++		}
++		return authErr
+ 	}
+ 
+ 	sessionCtx, sessionCancel := context.WithCancel(reconnectCtx)
+@@ -113,7 +124,7 @@ func (D *Handler) connectClientSession() error {
+ 		return fmt.Errorf("turn info is empty")
+ 	}
+ 
+-	dest, err := common.ResolveUDPAddr(cfg.Gateway)
++	dest, err := common.ResolveUDPAddrWithContext(reconnectCtx, cfg.Gateway)
+ 	if err != nil {
+ 		_ = platformHandler.Disconnect()
+ 		return fmt.Errorf("invalid relay gateway %q: %w", cfg.Gateway, err)
+diff --git a/pkg/connection/relay/handler.go b/pkg/connection/relay/handler.go
+index 2a63281..65ed060 100644
+--- a/pkg/connection/relay/handler.go
++++ b/pkg/connection/relay/handler.go
+@@ -10,6 +10,7 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
++	"github.com/theairblow/turnable/pkg/common"
+ 	"github.com/theairblow/turnable/pkg/config"
+ 	"github.com/theairblow/turnable/pkg/config/providers"
+ 	"github.com/theairblow/turnable/pkg/connection"
+@@ -68,7 +69,8 @@ type Handler struct {
+ 	reconnectCancel context.CancelFunc      // cancels reconnectCtx
+ 	events          *connection.EventStream // connectivity events for the caller
+ 
+-	log *slog.Logger // logger
++	log      *slog.Logger     // logger
++	netHooks *common.NetHooks // Fracture network hooks
+ }
+ 
+ // SetLogger changes the slog logger instance
+@@ -79,6 +81,13 @@ func (D *Handler) SetLogger(log *slog.Logger) {
+ 	D.log = log
+ }
+ 
++// SetNetHooks attaches Fracture network hooks to this relay handler.
++func (D *Handler) SetNetHooks(hooks *common.NetHooks) {
++	D.stateMu.Lock()
++	D.netHooks = hooks
++	D.stateMu.Unlock()
++}
++
+ // relayServerSession tracks a multi-peer server-side session
+ type relayServerSession struct {
+ 	peerConn  *connection.PeerConn                     // peer aggregator
+@@ -197,7 +206,11 @@ func (D *Handler) Connect(rawConfig config.Config) (<-chan connection.ConnectEve
+ 		D.log.Warn("routes use legacy transports, which are slower and less reliable. leave transport empty to use mpath or specify it explicitly.")
+ 	}
+ 
+-	reconnectCtx, reconnectCancel := context.WithCancel(context.Background())
++	D.stateMu.RLock()
++	hooks := D.netHooks
++	D.stateMu.RUnlock()
++
++	reconnectCtx, reconnectCancel := context.WithCancel(common.WithNetHooks(context.Background(), hooks))
+ 	events := connection.NewEventStream()
+ 	D.stateMu.Lock()
+ 	D.clientConfig = cfg
+diff --git a/pkg/engine/client.go b/pkg/engine/client.go
+index 7d571a9..fba24fd 100644
+--- a/pkg/engine/client.go
++++ b/pkg/engine/client.go
+@@ -7,8 +7,10 @@ import (
+ 	"log/slog"
+ 	"net"
+ 	"strconv"
++	"sync"
+ 	"sync/atomic"
+ 
++	"github.com/theairblow/turnable/pkg/common"
+ 	"github.com/theairblow/turnable/pkg/config"
+ 	"github.com/theairblow/turnable/pkg/connection"
+ )
+@@ -27,6 +29,32 @@ type TurnableClient struct {
+ 	cancel context.CancelFunc // cancels ctx
+ 
+ 	log *slog.Logger // logger
++
++	mu         sync.RWMutex
++	netHooks   *common.NetHooks
++	boundAddrs []net.Addr
++	acceptWG   sync.WaitGroup
++	eventsWG   sync.WaitGroup
++	stopOnce   sync.Once
++	stopDone   chan struct{}
++	stopErr    error
++}
++
++// SetNetHooks attaches Fracture network hooks to this client.
++func (c *TurnableClient) SetNetHooks(hooks *common.NetHooks) {
++	c.mu.Lock()
++	c.netHooks = hooks
++	c.mu.Unlock()
++}
++
++// BoundAddr returns the bound address for route i when started with a pre-bound listener.
++func (c *TurnableClient) BoundAddr(routeIdx int) net.Addr {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++	if routeIdx < 0 || routeIdx >= len(c.boundAddrs) {
++		return nil
++	}
++	return c.boundAddrs[routeIdx]
+ }
+ 
+ // SetLogger changes the slog logger instance
+@@ -41,15 +69,21 @@ func (c *TurnableClient) SetLogger(log *slog.Logger) {
+ func NewTurnableClient(cfg config.Config) *TurnableClient {
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	return &TurnableClient{
+-		Config: cfg,
+-		ctx:    ctx,
+-		cancel: cancel,
+-		log:    slog.Default(),
++		Config:   cfg,
++		ctx:      ctx,
++		cancel:   cancel,
++		log:      slog.Default(),
++		stopDone: make(chan struct{}),
+ 	}
+ }
+ 
+ // Start starts the Turnable client
+ func (c *TurnableClient) Start(listenAddrs []string) error {
++	return c.StartWithListeners(nil, listenAddrs)
++}
++
++// StartWithListeners starts the Turnable client using pre-bound listeners for routes when provided.
++func (c *TurnableClient) StartWithListeners(listeners []net.Listener, listenAddrs []string) error {
+ 	if !c.running.CompareAndSwap(false, true) {
+ 		return errors.New("already running")
+ 	}
+@@ -71,7 +105,13 @@ func (c *TurnableClient) Start(listenAddrs []string) error {
+ 	innerCfg := c.Config.GetInner().(config.ClientConfig)
+ 
+ 	addrs := make([]string, len(innerCfg.Routes))
++	boundAddrs := make([]net.Addr, len(innerCfg.Routes))
+ 	for i := range innerCfg.Routes {
++		if i < len(listeners) && listeners[i] != nil {
++			boundAddrs[i] = listeners[i].Addr()
++			addrs[i] = boundAddrs[i].String()
++			continue
++		}
+ 		addr, err := routeListenAddr(listenAddrs, i, innerCfg.SuggestedPort(i))
+ 		if err != nil {
+ 			return err
+@@ -85,6 +125,14 @@ func (c *TurnableClient) Start(listenAddrs []string) error {
+ 	}
+ 
+ 	connHandler.SetLogger(c.log)
++	c.mu.RLock()
++	hooks := c.netHooks
++	c.mu.RUnlock()
++	if hooks != nil {
++		if setter, ok := connHandler.(interface{ SetNetHooks(*common.NetHooks) }); ok {
++			setter.SetNetHooks(hooks)
++		}
++	}
+ 
+ 	events, err := connHandler.Connect(c.Config)
+ 	if err != nil {
+@@ -93,29 +141,49 @@ func (c *TurnableClient) Start(listenAddrs []string) error {
+ 	}
+ 
+ 	out := connection.NewEventStream()
++	openedChans := make([]<-chan AcceptedClient, len(innerCfg.Routes))
++	for i, route := range innerCfg.Routes {
++		var acceptCh <-chan AcceptedClient
++		var openErr error
++		if i < len(listeners) && listeners[i] != nil {
++			acceptCh, openErr = socket.OpenListener(c.ctx, listeners[i])
++		} else {
++			acceptCh, openErr = socket.Open(c.ctx, route.Socket, addrs[i])
++		}
++		if openErr != nil {
++			c.cancel()
++			_ = connHandler.Disconnect()
++			_ = connHandler.Close()
++			return fmt.Errorf("open tunnel for route %d (%s): %w", i, route.RouteID, openErr)
++		}
++		openedChans[i] = acceptCh
++	}
++
++	c.mu.Lock()
+ 	c.handler = connHandler
+ 	c.events = out.Chan()
++	c.boundAddrs = boundAddrs
++	c.mu.Unlock()
++
++	// Register all route accept workers BEFORE spawning the event forwarder that may invoke stopCore().
++	c.acceptWG.Add(len(openedChans))
++	for i, ch := range openedChans {
++		go func(acceptCh <-chan AcceptedClient, idx byte) {
++			defer c.acceptWG.Done()
++			c.acceptRouteClients(acceptCh, idx)
++		}(ch, byte(i))
++	}
+ 
++	c.eventsWG.Add(1)
+ 	go func() {
++		defer c.eventsWG.Done()
+ 		for ev := range events {
+ 			out.Publish(ev)
+ 		}
+-		_ = c.Stop()
++		c.stopCore()
+ 		out.Close()
+ 	}()
+ 
+-	for i, route := range innerCfg.Routes {
+-		acceptCh, err := socket.Open(c.ctx, route.Socket, addrs[i])
+-		if err != nil {
+-			c.cancel()
+-			_ = connHandler.Disconnect()
+-			_ = connHandler.Close()
+-			return fmt.Errorf("open tunnel for route %d (%s): %w", i, route.RouteID, err)
+-		}
+-
+-		go c.acceptRouteClients(acceptCh, byte(i))
+-	}
+-
+ 	success = true
+ 	return nil
+ }
+@@ -165,23 +233,41 @@ func (c *TurnableClient) IsRunning() bool {
+ 
+ // Events returns the connection handler's connectivity transition stream
+ func (c *TurnableClient) Events() <-chan connection.ConnectEvent {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
+ 	return c.events
+ }
+ 
+-// Stop stops the Turnable client
++// Stop stops the Turnable client deterministically and waits for all internal goroutines.
+ func (c *TurnableClient) Stop() error {
+-	if !c.running.CompareAndSwap(true, false) {
+-		return errors.New("not running")
+-	}
+-
+-	c.cancel()
+-
+-	var err error
+-	if c.handler != nil {
+-		err = c.handler.Disconnect()
++	if !c.running.Load() {
++		select {
++		case <-c.stopDone:
++			c.eventsWG.Wait()
++			return c.stopErr
++		default:
++		}
+ 	}
++	c.stopCore()
++	<-c.stopDone
++	c.eventsWG.Wait()
++	return c.stopErr
++}
+ 
+-	return err
++func (c *TurnableClient) stopCore() {
++	c.stopOnce.Do(func() {
++		defer close(c.stopDone)
++		c.running.Store(false)
++		c.cancel()
++
++		c.mu.RLock()
++		h := c.handler
++		c.mu.RUnlock()
++		if h != nil {
++			c.stopErr = h.Disconnect()
++		}
++		c.acceptWG.Wait()
++	})
+ }
+ 
+ // acceptRouteClients accepts local clients for a specific route and handles them
+@@ -201,13 +287,16 @@ func (c *TurnableClient) acceptRouteClients(acceptCh <-chan AcceptedClient, rout
+ 
+ // handleClient opens a tinymux channel for the given route and pipes the local client through it
+ func (c *TurnableClient) handleClient(local AcceptedClient, routeIdx byte) {
+-	if c.handler == nil {
++	c.mu.RLock()
++	h := c.handler
++	c.mu.RUnlock()
++	if h == nil {
+ 		c.log.Warn("no active handler for local client")
+ 		_ = local.Stream.Close()
+ 		return
+ 	}
+ 
+-	channel, err := c.handler.OpenChannel(routeIdx)
++	channel, err := h.OpenChannel(routeIdx)
+ 	if err != nil {
+ 		_ = local.Stream.Close()
+ 		return
+diff --git a/pkg/engine/socket.go b/pkg/engine/socket.go
+index 6b526c5..3787b06 100644
+--- a/pkg/engine/socket.go
++++ b/pkg/engine/socket.go
+@@ -69,12 +69,16 @@ func (S *SocketHandler) Connect(ctx context.Context, route *providers.Route) (ne
+ 	return conn, nil
+ }
+ 
+-// acceptTCP starts a TCP listener and yields each accepted connection as a stream
+-func (S *SocketHandler) acceptTCP(ctx context.Context, listenAddr string) (<-chan AcceptedClient, error) {
+-	if S.log == nil {
+-		S.log = slog.Default()
++// OpenListener accepts local TCP clients on an already-bound net.Listener.
++func (S *SocketHandler) OpenListener(ctx context.Context, listener net.Listener) (<-chan AcceptedClient, error) {
++	if listener == nil {
++		return nil, errors.New("listener is nil")
+ 	}
++	return S.serveTCPListener(ctx, listener), nil
++}
+ 
++// acceptTCP starts a TCP listener and yields each accepted connection as a stream
++func (S *SocketHandler) acceptTCP(ctx context.Context, listenAddr string) (<-chan AcceptedClient, error) {
+ 	if listenAddr == "" {
+ 		listenAddr = "127.0.0.1:0"
+ 	}
+@@ -84,6 +88,14 @@ func (S *SocketHandler) acceptTCP(ctx context.Context, listenAddr string) (<-cha
+ 		return nil, fmt.Errorf("failed to listen on tcp %s: %w", listenAddr, err)
+ 	}
+ 
++	return S.serveTCPListener(ctx, listener), nil
++}
++
++func (S *SocketHandler) serveTCPListener(ctx context.Context, listener net.Listener) <-chan AcceptedClient {
++	if S.log == nil {
++		S.log = slog.Default()
++	}
++
+ 	S.log.Info("local tcp listener started", "addr", listener.Addr())
+ 
+ 	accepted := make(chan AcceptedClient)
+@@ -112,7 +124,7 @@ func (S *SocketHandler) acceptTCP(ctx context.Context, listenAddr string) (<-cha
+ 			}
+ 		}
+ 	}()
+-	return accepted, nil
++	return accepted
+ }
+ 
+ // acceptUDP starts a UDP listener and yields each unique remote peer as a virtual stream
+diff --git a/pkg/platform/vk/auth.go b/pkg/platform/vk/auth.go
+index 6d73f64..4f16972 100644
+--- a/pkg/platform/vk/auth.go
++++ b/pkg/platform/vk/auth.go
+@@ -6,7 +6,6 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net/url"
+-	"os"
+ 	"strings"
+ 	"time"
+ 
+@@ -15,6 +14,12 @@ import (
+ 	"github.com/theairblow/turnable/pkg/protocol"
+ )
+ 
++// ErrChallengeRequired is returned when VK demands a captcha or interactive challenge.
++var ErrChallengeRequired = errors.New("bootstrap_unavailable: additional authorization challenge required")
++
++// ErrBootstrapMissing is returned when RequireExplicitBootstrap is set without approved credentials.
++var ErrBootstrapMissing = errors.New("bootstrap_unavailable: explicit approved vk bootstrap credentials required")
++
+ // vkAPIError stores VK API error metadata, including captcha details
+ type vkAPIError struct {
+ 	Code           int    // VK error code
+@@ -71,6 +76,14 @@ type vkStartedConversationInfo struct {
+ 
+ // Authorize authorizes with VK
+ func (V *Handler) Authorize(callID string, username string) error {
++	return V.AuthorizeContext(context.Background(), callID, username)
++}
++
++// AuthorizeContext authorizes with VK using the provided context for cancellation/deadlines.
++func (V *Handler) AuthorizeContext(ctx context.Context, callID string, username string) error {
++	if ctx == nil {
++		ctx = context.Background()
++	}
+ 	if strings.TrimSpace(callID) == "" {
+ 		return errors.New("call ID is required")
+ 	}
+@@ -94,30 +107,60 @@ func (V *Handler) Authorize(callID string, username string) error {
+ 	V.username = strings.TrimSpace(username)
+ 	V.mu.Unlock()
+ 
+-	return V.authorize()
++	return V.authorize(ctx)
+ }
+ 
+-// authorize runs the anonymous auth flow and joins the call
+-func (V *Handler) authorize() error {
++// authorize runs the anonymous auth flow or uses explicit TURN/bootstrap credentials without challenge automation
++func (V *Handler) authorize(parentCtx context.Context) error {
+ 	V.mu.RLock()
+ 	callID := V.callID
+ 	joinURL := V.joinURL
+ 	name := V.username
++	hooks := V.netHooks
+ 	V.mu.RUnlock()
+ 
+-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+-	defer cancel()
++	if hooks != nil && len(hooks.ExplicitTURN) > 0 {
++		turnInfos := make([]protocol.TURNInfo, len(hooks.ExplicitTURN))
++		for i, t := range hooks.ExplicitTURN {
++			turnInfos[i] = protocol.TURNInfo{
++				Address:  t.Address,
++				Username: t.Username,
++				Password: t.Password,
++			}
++		}
++		V.mu.Lock()
++		V.turnInfos = turnInfos
++		V.mu.Unlock()
++		return nil
++	}
+ 
+-	messagesToken, anonymToken, err := V.authorizeAnonymous(ctx, joinURL, name)
+-	if err != nil {
+-		V.logger().Warn("vk authorize anonymous flow failed", "error", err)
+-		return err
++	if parentCtx == nil {
++		parentCtx = context.Background()
+ 	}
++	ctx, cancel := context.WithTimeout(parentCtx, 3*time.Minute)
++	defer cancel()
+ 
+-	sessionKey, err := V.callsLogin(ctx)
+-	if err != nil {
+-		V.logger().Warn("vk calls login failed", "error", err)
+-		return err
++	var messagesToken, anonymToken, sessionKey string
++	var err error
++	if hooks != nil && hooks.BootstrapTokens != nil &&
++		hooks.BootstrapTokens.AnonymToken != "" && hooks.BootstrapTokens.SessionKey != "" {
++		messagesToken = hooks.BootstrapTokens.MessagesAccessToken
++		anonymToken = hooks.BootstrapTokens.AnonymToken
++		sessionKey = hooks.BootstrapTokens.SessionKey
++	} else if hooks != nil && hooks.RequireExplicitBootstrap {
++		return ErrBootstrapMissing
++	} else {
++		messagesToken, anonymToken, err = V.authorizeAnonymous(ctx, joinURL, name)
++		if err != nil {
++			V.logger().Warn("vk authorize anonymous flow failed", "error", err)
++			return err
++		}
++
++		sessionKey, err = V.callsLogin(ctx)
++		if err != nil {
++			V.logger().Warn("vk calls login failed", "error", err)
++			return err
++		}
+ 	}
+ 
+ 	info, err := V.joinConversation(ctx, callID, anonymToken, sessionKey)
+@@ -144,102 +187,48 @@ func (V *Handler) authorize() error {
+ 	V.turnInfos = turnInfos
+ 	V.mu.Unlock()
+ 
+-	V.logger().Info("vk authorize completed", "turn_servers", strings.Join(turnAddrs, ","))
++	V.logger().Info("vk authorize completed", "turn_servers_count", len(turnAddrs))
+ 	return nil
+ }
+ 
+-// authorizeAnonymous performs the full VK anonymous auth flow, returning the messages token and call token
++// authorizeAnonymous performs the non-interactive VK anonymous auth flow without captcha bypass automation.
+ func (V *Handler) authorizeAnonymous(ctx context.Context, joinURL, username string) (string, string, error) {
+-	if _, ok := os.LookupEnv("VK_FORCE_MANUAL"); ok {
+-		V.logger().Info("vk captcha manual solve forced")
+-		return V.solveManualCaptcha(ctx, joinURL)
+-	}
+-
+ 	V.logger().Debug("vk authorize anonymous started")
+ 
+-	var (
+-		messagesToken string
+-		form          *common.Values
+-	)
+-
+-	// One more request than solves, so the answer to the last solve is still submitted
+-	for attempt := 0; attempt <= vkCaptchaRetries; attempt++ {
+-		if messagesToken == "" {
+-			token, err := V.fetchMessagesToken(ctx)
+-			if err != nil {
+-				return "", "", err
+-			}
+-
+-			messagesToken = token
+-			form = common.NewValues(
+-				"vk_join_link", joinURL,
+-				"name", username,
+-				"access_token", messagesToken,
+-			)
+-		}
+-
+-		resp, err := V.postVKForm(ctx, vkAPIEndpoint+"/calls.getAnonymousToken?v=5.274&client_id="+vkClientID, form, map[string]string{
+-			"Origin":  "https://vk.ru",
+-			"Referer": "https://vk.ru/",
+-		})
+-		if err != nil {
+-			return "", "", err
+-		}
+-
+-		if errMap, ok := resp["error"].(map[string]any); ok {
+-			apiErr := parseVKAPIError(errMap)
+-			if apiErr.Code != 14 {
+-				return "", "", fmt.Errorf("vk api error %d: %s", apiErr.Code, apiErr.Message)
+-			}
+-			if attempt == vkCaptchaRetries {
+-				V.logger().Info("vk captcha still required after the last auto solve")
+-				break
+-			}
++	messagesToken, err := V.fetchMessagesToken(ctx)
++	if err != nil {
++		return "", "", err
++	}
+ 
+-			V.logger().Info("vk captcha challenge received", "request_attempt", attempt+1, "max_attempts", vkCaptchaRetries)
+-
+-			solveStartedAt := time.Now()
+-			successToken, solveErr := V.solveCaptcha(ctx, apiErr)
+-
+-			if solveErr != nil {
+-				V.logger().Warn("vk captcha solve failed", "request_attempt", attempt+1, "duration_ms", time.Since(solveStartedAt).Milliseconds(), "error", solveErr)
+-				if errors.Is(solveErr, errCaptchaRateLimit) {
+-					V.logger().Info("vk captcha rate limited, retrying", "delay", 60*time.Second)
+-					select {
+-					case <-ctx.Done():
+-						return "", "", ctx.Err()
+-					case <-time.After(60 * time.Second):
+-					}
+-				}
+-
+-				messagesToken = ""
+-				if attempt+1 == vkCaptchaRetries {
+-					break
+-				}
+-				continue
+-			}
++	form := common.NewValues(
++		"vk_join_link", joinURL,
++		"name", username,
++		"access_token", messagesToken,
++	)
+ 
+-			V.logger().Info("vk captcha solved", "duration_ms", time.Since(solveStartedAt).Milliseconds(), "request_attempt", attempt+1)
+-			form.Set("captcha_key", "")
+-			form.Set("captcha_sid", apiErr.CaptchaSID)
+-			form.Set("is_sound_captcha", "0")
+-			form.Set("success_token", successToken)
+-			form.Set("captcha_ts", apiErr.CaptchaTS)
+-			form.Set("captcha_attempt", common.FirstNonEmpty(apiErr.CaptchaAttempt, "1"))
+-			continue
+-		}
++	resp, err := V.postVKForm(ctx, vkAPIEndpoint+"/calls.getAnonymousToken?v=5.274&client_id="+vkClientID, form, map[string]string{
++		"Origin":  "https://vk.ru",
++		"Referer": "https://vk.ru/",
++	})
++	if err != nil {
++		return "", "", err
++	}
+ 
+-		token, ok := common.NestedString(resp, "response", "token")
+-		if !ok || token == "" {
+-			return "", "", errors.New("field response.token is missing")
++	if errMap, ok := resp["error"].(map[string]any); ok {
++		apiErr := parseVKAPIError(errMap)
++		if apiErr.Code == 14 {
++			return "", "", ErrChallengeRequired
+ 		}
++		return "", "", fmt.Errorf("vk api error %d: %s", apiErr.Code, apiErr.Message)
++	}
+ 
+-		V.logger().Debug("vk authorize anonymous call token acquired")
+-		return messagesToken, token, nil
++	token, ok := common.NestedString(resp, "response", "token")
++	if !ok || token == "" {
++		return "", "", errors.New("field response.token is missing")
+ 	}
+ 
+-	V.logger().Info("all auto captcha attempts exhausted, falling back to manual solve")
+-	return V.solveManualCaptcha(ctx, joinURL)
++	V.logger().Debug("vk authorize anonymous call token acquired")
++	return messagesToken, token, nil
+ }
+ 
+ // fetchMessagesToken requests a new anonymous messages token
+diff --git a/pkg/platform/vk/handler.go b/pkg/platform/vk/handler.go
+index 95dedfe..9264c4a 100644
+--- a/pkg/platform/vk/handler.go
++++ b/pkg/platform/vk/handler.go
+@@ -2,10 +2,8 @@ package vk
+ 
+ import (
+ 	"context"
+-	"crypto/tls"
+ 	"log/slog"
+-	"net/url"
+-	"os"
++	"net"
+ 	"sort"
+ 	"strconv"
+ 	"sync"
+@@ -40,6 +38,7 @@ type Handler struct {
+ 	connMu sync.Mutex   // protects conn, seq, readerCancel
+ 
+ 	log        *slog.Logger          // logger, the default one when unset
++	netHooks   *common.NetHooks      // Fracture network hooks
+ 	httpClient *http.Client          // HTTP client with the browser profile
+ 	profile    common.BrowserProfile // browser fingerprint to imitate
+ 	captchas   int                   // number of captcha challenges solved so far
+@@ -71,6 +70,13 @@ func (V *Handler) SetLogger(log *slog.Logger) {
+ 	V.log = log
+ }
+ 
++// SetNetHooks attaches Fracture network hooks to this platform handler.
++func (V *Handler) SetNetHooks(hooks *common.NetHooks) {
++	V.mu.Lock()
++	V.netHooks = hooks
++	V.mu.Unlock()
++}
++
+ // logger returns the configured logger or the default one
+ func (V *Handler) logger() *slog.Logger {
+ 	if V.log == nil {
+@@ -240,10 +246,21 @@ func (V *Handler) WatchEvents(ctx context.Context) <-chan platform.Event {
+ // ensureInit lazily initializes handler internals exactly once
+ func (V *Handler) ensureInit() {
+ 	V.once.Do(func() {
++		dialCtx := common.ResolverDialContext()
++		V.mu.RLock()
++		hooks := V.netHooks
++		V.mu.RUnlock()
++		if hooks != nil && hooks.DialContext != nil {
++			dialCtx = func(ctx context.Context, network, addr string) (net.Conn, error) {
++				return hooks.DialContext(common.WithNetHooks(ctx, hooks), network, addr)
++			}
++		}
++
+ 		V.httpClient = &http.Client{
+ 			Timeout: 30 * time.Second,
+ 			Transport: &http.Transport{
+-				DialContext:           common.ResolverDialContext(),
++				Proxy:                 nil,
++				DialContext:           dialCtx,
+ 				TLSHandshakeTimeout:   10 * time.Second,
+ 				ResponseHeaderTimeout: 20 * time.Second,
+ 				ExpectContinueTimeout: 1 * time.Second,
+@@ -254,16 +271,6 @@ func (V *Handler) ensureInit() {
+ 			},
+ 		}
+ 
+-		proxyStr := os.Getenv("VK_PROXY")
+-		if !common.IsNullOrWhiteSpace(proxyStr) {
+-			proxyURL, _ := url.Parse(proxyStr)
+-			transport, _ := V.httpClient.Transport.(*http.Transport)
+-			transport.Proxy = http.ProxyURL(proxyURL)
+-			transport.TLSClientConfig = &tls.Config{
+-				InsecureSkipVerify: true,
+-			}
+-		}
+-
+ 		V.profile = common.RandomBrowserProfile()
+ 		V.logger().Debug("vk browser profile", "user_agent", V.profile.UserAgent, "sec_ch_ua", V.profile.SecChUa, "sec_ch_ua_platform", V.profile.SecChUaPlatform, "sec_ch_ua_mobile", V.profile.SecChUaMobile)
+ 
+diff --git a/pkg/platform/vk/signaling.go b/pkg/platform/vk/signaling.go
+index 8732701..553abe1 100644
+--- a/pkg/platform/vk/signaling.go
++++ b/pkg/platform/vk/signaling.go
+@@ -54,7 +54,7 @@ func (V *Handler) Connect() error {
+ 	}
+ 
+ 	if common.IsNullOrWhiteSpace(endpoint) {
+-		if err := V.authorize(); err != nil {
++		if err := V.authorize(context.Background()); err != nil {
+ 			return err
+ 		}
+ 
+@@ -77,8 +77,17 @@ func (V *Handler) Connect() error {
+ 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+ 	defer cancel()
+ 
++	dialCtx := common.ResolverDialContext()
++	V.mu.RLock()
++	hooks := V.netHooks
++	V.mu.RUnlock()
++	if hooks != nil && hooks.DialContext != nil {
++		dialCtx = hooks.DialContext
++	}
++
+ 	wsDialer := &websocket.Dialer{
+-		NetDialContext:   common.ResolverDialContext(),
++		Proxy:            nil,
++		NetDialContext:   dialCtx,
+ 		HandshakeTimeout: 45 * time.Second,
+ 	}
+ 	conn, _, err := wsDialer.DialContext(ctx, endpoint, header)
+diff --git a/pkg/protocol/core.go b/pkg/protocol/core.go
+index 18125d8..6ddeace 100644
+--- a/pkg/protocol/core.go
++++ b/pkg/protocol/core.go
+@@ -1,6 +1,7 @@
+ package protocol
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
+@@ -17,10 +18,10 @@ import (
+ )
+ 
+ // openDirectUnderlay opens an unconnected UDP socket
+-func openDirectUnderlay(dest net.Addr, proto string, log *slog.Logger) (net.PacketConn, net.Addr, error) {
++func openDirectUnderlay(ctx context.Context, dest net.Addr, proto string, log *slog.Logger) (net.PacketConn, net.Addr, error) {
+ 	udpAddr, ok := dest.(*net.UDPAddr)
+ 	if !ok {
+-		resolved, err := common.ResolveUDPAddr(dest.String())
++		resolved, err := common.ResolveUDPAddrWithContext(ctx, dest.String())
+ 		if err != nil {
+ 			return nil, nil, fmt.Errorf("failed to resolve udp destination: %w", err)
+ 		}
+@@ -32,7 +33,13 @@ func openDirectUnderlay(dest net.Addr, proto string, log *slog.Logger) (net.Pack
+ 		network = "udp6"
+ 	}
+ 
+-	underlay, err := net.ListenUDP(network, nil)
++	var underlay net.PacketConn
++	var err error
++	if hooks := common.NetHooksFromContext(ctx); hooks != nil && hooks.ListenPacket != nil {
++		underlay, err = hooks.ListenPacket(ctx, network, "")
++	} else {
++		underlay, err = net.ListenUDP(network, nil)
++	}
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("failed to open direct udp underlay: %w", err)
+ 	}
+@@ -41,7 +48,7 @@ func openDirectUnderlay(dest net.Addr, proto string, log *slog.Logger) (net.Pack
+ }
+ 
+ // openTURNUnderlay allocates a TURN relay socket
+-func openTURNUnderlay(relay TURNInfo, dest net.Addr, proto string, log *slog.Logger) (net.PacketConn, net.Addr, error) {
++func openTURNUnderlay(ctx context.Context, relay TURNInfo, dest net.Addr, proto string, log *slog.Logger) (net.PacketConn, net.Addr, error) {
+ 	if relay.Address == "" {
+ 		return nil, nil, fmt.Errorf("%s turn requires turn address", proto)
+ 	}
+@@ -54,7 +61,11 @@ func openTURNUnderlay(relay TURNInfo, dest net.Addr, proto string, log *slog.Log
+ 
+ 	turnAddr := relay.Address
+ 	if host, portStr, err := net.SplitHostPort(relay.Address); err == nil && net.ParseIP(host) == nil {
+-		if ips, err := common.Lookup(host); err == nil && len(ips) > 0 {
++		ips, lookupErr := common.LookupWithContext(ctx, host)
++		if lookupErr != nil && common.NetHooksFromContext(ctx) != nil && common.NetHooksFromContext(ctx).LookupIP != nil {
++			return nil, nil, fmt.Errorf("failed to resolve turn server %q: %w", host, lookupErr)
++		}
++		if lookupErr == nil && len(ips) > 0 {
+ 			turnAddr = net.JoinHostPort(ips[0].String(), portStr)
+ 		}
+ 	}
+@@ -64,7 +75,13 @@ func openTURNUnderlay(relay TURNInfo, dest net.Addr, proto string, log *slog.Log
+ 		network = "udp6"
+ 	}
+ 
+-	underlay, err := net.ListenPacket(network, "")
++	var underlay net.PacketConn
++	var err error
++	if hooks := common.NetHooksFromContext(ctx); hooks != nil && hooks.ListenPacket != nil {
++		underlay, err = hooks.ListenPacket(ctx, network, "")
++	} else {
++		underlay, err = net.ListenPacket(network, "")
++	}
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("failed to open local udp socket for turn: %w", err)
+ 	}
+diff --git a/pkg/protocol/dtls.go b/pkg/protocol/dtls.go
+index 3597b0a..d9a2c24 100644
+--- a/pkg/protocol/dtls.go
++++ b/pkg/protocol/dtls.go
+@@ -218,7 +218,7 @@ func (D *DTLSHandler) Connect(ctx context.Context, dest net.Addr, relay TURNInfo
+ 
+ 	if forceTURN {
+ 		D.log.Debug("dtls connect using forced turn relay")
+-		underlay, remoteAddr, err := openTURNUnderlay(relay, dest, "dtls", D.log)
++		underlay, remoteAddr, err := openTURNUnderlay(ctx, relay, dest, "dtls", D.log)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -230,7 +230,7 @@ func (D *DTLSHandler) Connect(ctx context.Context, dest net.Addr, relay TURNInfo
+ 		return conn, nil
+ 	}
+ 
+-	underlay, remoteAddr, err := openDirectUnderlay(dest, "dtls", D.log)
++	underlay, remoteAddr, err := openDirectUnderlay(ctx, dest, "dtls", D.log)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -248,7 +248,7 @@ func (D *DTLSHandler) Connect(ctx context.Context, dest net.Addr, relay TURNInfo
+ 	}
+ 
+ 	D.log.Info("dtls direct connect failed, falling back to turn", "error", err)
+-	turnUnderlay, turnRemote, turnErr := openTURNUnderlay(relay, dest, "dtls", D.log)
++	turnUnderlay, turnRemote, turnErr := openTURNUnderlay(ctx, relay, dest, "dtls", D.log)
+ 	if turnErr != nil {
+ 		return nil, errors.Join(err, turnErr)
+ 	}
+diff --git a/pkg/protocol/none.go b/pkg/protocol/none.go
+index 2690e97..837680c 100644
+--- a/pkg/protocol/none.go
++++ b/pkg/protocol/none.go
+@@ -51,7 +51,7 @@ func (N *NoneHandler) Connect(ctx context.Context, dest net.Addr, relay TURNInfo
+ 
+ 	if forceTURN {
+ 		N.log.Debug("none connect using forced turn relay")
+-		underlay, remoteAddr, err := openTURNUnderlay(relay, dest, "none", N.log)
++		underlay, remoteAddr, err := openTURNUnderlay(ctx, relay, dest, "none", N.log)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -59,7 +59,7 @@ func (N *NoneHandler) Connect(ctx context.Context, dest net.Addr, relay TURNInfo
+ 		return newNoneClientConn(underlay, remoteAddr), nil
+ 	}
+ 
+-	underlay, remoteAddr, err := openDirectUnderlay(dest, "none", N.log)
++	underlay, remoteAddr, err := openDirectUnderlay(ctx, dest, "none", N.log)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/pkg/protocol/srtp.go b/pkg/protocol/srtp.go
+index e7b86f5..c191356 100644
+--- a/pkg/protocol/srtp.go
++++ b/pkg/protocol/srtp.go
+@@ -211,7 +211,7 @@ func (S *SRTPHandler) Connect(ctx context.Context, dest net.Addr, relay TURNInfo
+ 
+ 	if forceTURN {
+ 		S.log.Debug("srtp connect using forced turn relay")
+-		underlay, remoteAddr, err := openTURNUnderlay(relay, dest, "srtp", S.log)
++		underlay, remoteAddr, err := openTURNUnderlay(ctx, relay, dest, "srtp", S.log)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -223,7 +223,7 @@ func (S *SRTPHandler) Connect(ctx context.Context, dest net.Addr, relay TURNInfo
+ 		return conn, nil
+ 	}
+ 
+-	underlay, remoteAddr, err := openDirectUnderlay(dest, "srtp", S.log)
++	underlay, remoteAddr, err := openDirectUnderlay(ctx, dest, "srtp", S.log)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -240,7 +240,7 @@ func (S *SRTPHandler) Connect(ctx context.Context, dest net.Addr, relay TURNInfo
+ 	}
+ 
+ 	S.log.Info("srtp direct connect failed, falling back to turn", "error", err)
+-	turnUnderlay, turnRemote, turnErr := openTURNUnderlay(relay, dest, "srtp", S.log)
++	turnUnderlay, turnRemote, turnErr := openTURNUnderlay(ctx, relay, dest, "srtp", S.log)
+ 	if turnErr != nil {
+ 		return nil, errors.Join(err, turnErr)
+ 	}

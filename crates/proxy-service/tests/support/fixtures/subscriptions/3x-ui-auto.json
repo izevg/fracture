@@ -1,0 +1,17 @@
+{
+  "remarks": "Server Auto",
+  "inbounds": [{"listen":"0.0.0.0","port":18080,"protocol":"http"}],
+  "outbounds": [
+    {"tag":"p-1","protocol":"vless","settings":{"id":"11111111-1111-4111-8111-111111111111","address":"a.example.com","port":443,"encryption":"none"},"streamSettings":{"network":"xhttp","security":"reality","realitySettings":{"serverName":"a-sni.example.com","publicKey":"test-key","fingerprint":"randomized","shortId":"aabb"},"xhttpSettings":{"mode":"stream-up","path":"/proxy","extra":{"xPaddingBytes":"100-1000","downloadSettings":{"network":"raw"}}}}},
+    {"tag":"p-2","protocol":"vless","settings":{"id":"22222222-2222-4222-8222-222222222222","address":"b.example.com","port":443,"encryption":"none"},"streamSettings":{"network":"xhttp","security":"reality","realitySettings":{"serverName":"b.example.com","publicKey":"test-key","fingerprint":"chrome","shortId":"ccdd"},"xhttpSettings":{"mode":"stream-up","path":"/proxy","extra":{"xPaddingBytes":65536}}}},
+    {"tag":"direct","protocol":"freedom","settings":{"redirect":"127.0.0.1:12345"}}
+  ],
+  "routing": {
+    "balancers": [{"tag":"the-pool","selector":["p-"],"strategy":{"type":"leastPing"},"fallbackTag":"p-2"}],
+    "rules": [{"type":"field","network":"tcp,udp","balancerTag":"the-pool"}]
+  },
+  "burstObservatory": {
+    "subjectSelector":["p-"],
+    "pingConfig":{"destination":"https://www.gstatic.com/generate_204","connectivity":"http://127.0.0.1:12345","interval":"1m","sampling":2,"timeout":"4s","httpMethod":"HEAD"}
+  }
+}

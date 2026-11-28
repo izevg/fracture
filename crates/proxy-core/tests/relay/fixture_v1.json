@@ -1,0 +1,65 @@
+{
+  "description": "Shared wl-bypass contract v1 test vector for publisher (VPS), desktop (Grok), and Android (Hydrogen). Contains synthetic placeholder credentials only.",
+  "subscription_url": "https://sub.example.invalid/sub/opaque-token",
+  "capabilities_header_valid": "/v1/capabilities?ticket=opaque-short-lived-ticket",
+  "raw_subscription_body": "vless://11111111-2222-3333-4444-555555555555@relay-edge.example.invalid:443?encryption=none&security=reality&sni=cdn.example.invalid&fp=firefox&pbk=TEST_REALITY_PUBLIC_KEY_BASE64URL&sid=01020304&spx=%2F&type=xhttp&host=edge.example.invalid&path=%2Fxhttp&mode=stream-up#subscription-node-xhttp\n",
+  "subscription_digest": "a891a7d985181f4c7ad5d1c6e5069a85a3c1a3ae6d37a003ca6657a1e61f479d",
+  "profile_identity": "39a3e4756c932dcd667f39dd36fb4a8b2e92345df08d95a34bc908d7960e7bcc",
+  "canonical_outbound_json": "{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"relay-edge.example.invalid\",\"port\":443,\"users\":[{\"encryption\":\"none\",\"id\":\"11111111-2222-3333-4444-555555555555\"}]}]},\"streamSettings\":{\"network\":\"xhttp\",\"realitySettings\":{\"fingerprint\":\"firefox\",\"publicKey\":\"TEST_REALITY_PUBLIC_KEY_BASE64URL\",\"serverName\":\"cdn.example.invalid\",\"shortId\":\"01020304\",\"spiderX\":\"/\"},\"security\":\"reality\",\"xhttpSettings\":{\"host\":\"edge.example.invalid\",\"mode\":\"stream-up\",\"path\":\"/xhttp\"}},\"tag\":\"proxy\"}",
+  "outbound_digest": "3112707296708b009e2594f8c0d2fe037dca84270b41940ee1962e6ad1546a82",
+  "now_unix": 1764240000,
+  "manifest_v1": {
+    "schema_version": 1,
+    "revision": 7,
+    "expires_at": 1764326400,
+    "subscription_digest": "a891a7d985181f4c7ad5d1c6e5069a85a3c1a3ae6d37a003ca6657a1e61f479d",
+    "profiles": [
+      {
+        "profile_identity": "39a3e4756c932dcd667f39dd36fb4a8b2e92345df08d95a34bc908d7960e7bcc",
+        "outbound_digest": "3112707296708b009e2594f8c0d2fe037dca84270b41940ee1962e6ad1546a82",
+        "node_id": "subscription-node",
+        "transports": [
+          {
+            "binding_id": "vk-example-vps-xhttp-01",
+            "wire_version": 1,
+            "expires_at": 1764283200,
+            "provider": "vk_turn",
+            "parameters": {
+              "turnable_client": {
+                "type": "relay",
+                "platform_id": "vk.com",
+                "user_uuid": "550e8400-e29b-41d4-a716-446655440000",
+                "call_id": "123456789",
+                "routes": [
+                  {
+                    "route_id": "example-vps-reality-10443",
+                    "socket": "tcp",
+                    "transport": "mpath"
+                  }
+                ],
+                "gateway": "203.0.113.45:26000",
+                "proto": "dtls",
+                "encryption": "handshake",
+                "peers": 5,
+                "pub_key": "AQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                "cloak": "none"
+              }
+            }
+          },
+          {
+            "binding_id": "tm-example-vps-xhttp-02",
+            "wire_version": 1,
+            "expires_at": 1764261600,
+            "provider": "telemost_sfu",
+            "parameters": {
+              "room_uri": "https://telemost.example.invalid/j/00000000000000",
+              "creator_spki_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "client_cert_pem": "-----BEGIN CERTIFICATE-----\nTESTCERT\n-----END CERTIFICATE-----",
+              "client_key_pem": "-----BEGIN PRIVATE KEY-----\nTESTKEY\n-----END PRIVATE KEY-----"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

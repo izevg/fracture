@@ -1,0 +1,67 @@
+{
+  "projectId": "1127986295670424040",
+  "title": "Prism XRay Client",
+  "platform": "desktop",
+  "screens": [
+    {
+      "slug": "01-main",
+      "screenId": "cbb72842aa2144f3b9450d225e62e720",
+      "title": "Fracture Desktop - Главная",
+      "width": "2560",
+      "height": "2048",
+      "deviceType": "DESKTOP",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    },
+    {
+      "slug": "02-subscriptions",
+      "screenId": "1db06f2201c54b34af2440aa024f6a92",
+      "title": "Fracture Desktop - Подписки",
+      "width": "2560",
+      "height": "2048",
+      "deviceType": "DESKTOP",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    },
+    {
+      "slug": "03-routing",
+      "screenId": "825446fcca7a4520bd9ddeba73960b9c",
+      "title": "Fracture Desktop - Маршрутизация",
+      "width": "2560",
+      "height": "2786",
+      "deviceType": "DESKTOP",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    },
+    {
+      "slug": "04-setup-wizard",
+      "screenId": "ddac4d9bb4e04f6dbc751e0361b7c8f7",
+      "title": "Fracture Desktop - Мастер настройки",
+      "width": "2560",
+      "height": "2048",
+      "deviceType": "DESKTOP",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    },
+    {
+      "slug": "05-advanced-settings",
+      "screenId": "c611de203f554ad9b25ec3cc80746ee4",
+      "title": "Fracture Desktop - Расширенные настройки",
+      "width": "2560",
+      "height": "2048",
+      "deviceType": "DESKTOP",
+      "files": {
+        "screenshot": "screenshot.png",
+        "html": "screen.html"
+      }
+    }
+  ]
+}

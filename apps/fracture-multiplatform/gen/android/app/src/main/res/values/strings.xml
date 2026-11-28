@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Fracture</string>
+    <string name="main_activity_title">Fracture</string>
+    <string name="vpn_notification_channel_name">Fracture VPN</string>
+    <string name="vpn_notification_channel_description">Foreground status while the Fracture VPN tunnel is active</string>
+    <string name="vpn_notification_title">Fracture VPN</string>
+    <string name="vpn_notification_text_connecting">Connecting VPN tunnel…</string>
+    <string name="vpn_notification_text_connected">VPN connected</string>
+</resources>

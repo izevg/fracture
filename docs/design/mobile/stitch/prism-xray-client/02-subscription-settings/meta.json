@@ -1,0 +1,12 @@
+{
+  "slug": "02-subscription-settings",
+  "screenId": "5d88a1eafb67415d93f4c580eaa0bf7f",
+  "title": "Настройки подписок",
+  "width": "780",
+  "height": "1944",
+  "deviceType": "MOBILE",
+  "files": {
+    "screenshot": "screenshot.png",
+    "html": "screen.html"
+  }
+}

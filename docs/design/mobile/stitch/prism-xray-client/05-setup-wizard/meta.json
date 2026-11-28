@@ -1,0 +1,12 @@
+{
+  "slug": "05-setup-wizard",
+  "screenId": "6fb8b65507924785a89b01194f484641",
+  "title": "Мастер настройки (Wizard)",
+  "width": "780",
+  "height": "1956",
+  "deviceType": "MOBILE",
+  "files": {
+    "screenshot": "screenshot.png",
+    "html": "screen.html"
+  }
+}

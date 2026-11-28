@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Fracture - Advanced Settings &amp; Logs</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+        tailwind.config = {
+          darkMode: "class",
+          theme: {
+            extend: {
+              "colors": {
+                      "surface-container": "#201f21",
+                      "on-tertiary-container": "#006f77",
+                      "surface-container-highest": "#353437",
+                      "on-primary": "#253600",
+                      "outline": "#8c9479",
+                      "inverse-on-surface": "#313032",
+                      "outline-variant": "#434933",
+                      "on-primary-fixed": "#141f00",
+                      "on-background": "#e5e1e4",
+                      "on-secondary-fixed": "#07006c",
+                      "surface-container-high": "#2a2a2c",
+                      "secondary-fixed-dim": "#c0c1ff",
+                      "on-surface": "#e5e1e4",
+                      "secondary": "#c0c1ff",
+                      "on-primary-fixed-variant": "#374e00",
+                      "background": "#131315",
+                      "surface-container-lowest": "#0e0e10",
+                      "surface-tint": "#a0d800",
+                      "on-tertiary-fixed": "#002022",
+                      "inverse-primary": "#4b6700",
+                      "primary-container": "#b7f700",
+                      "error": "#ffb4ab",
+                      "on-error-container": "#ffdad6",
+                      "surface-variant": "#353437",
+                      "on-secondary-fixed-variant": "#2f2ebe",
+                      "surface-dim": "#131315",
+                      "on-error": "#690005",
+                      "inverse-surface": "#e5e1e4",
+                      "primary-fixed": "#b7f700",
+                      "secondary-fixed": "#e1e0ff",
+                      "secondary-container": "#3131c0",
+                      "tertiary-container": "#7df4ff",
+                      "on-secondary-container": "#b0b2ff",
+                      "surface-bright": "#39393b",
+                      "primary-fixed-dim": "#a0d800",
+                      "on-tertiary-fixed-variant": "#004f54",
+                      "on-primary-container": "#506e00",
+                      "error-container": "#93000a",
+                      "primary": "#ffffff",
+                      "surface-container-low": "#1c1b1d",
+                      "on-secondary": "#1000a9",
+                      "tertiary-fixed": "#7df4ff",
+                      "tertiary-fixed-dim": "#00dbe9",
+                      "on-tertiary": "#00363a",
+                      "on-surface-variant": "#c2caad",
+                      "surface": "#131315",
+                      "tertiary": "#ffffff"
+              },
+              "borderRadius": {
+                      "DEFAULT": "0.125rem",
+                      "lg": "0.25rem",
+                      "xl": "0.5rem",
+                      "full": "0.75rem"
+              },
+              "spacing": {
+                      "container-padding": "24px",
+                      "unit": "4px",
+                      "stack-gap": "16px",
+                      "grid-gutter": "20px"
+              },
+              "fontFamily": {
+                      "display": [
+                              "Space Grotesk"
+                      ],
+                      "body-md": [
+                              "Geist"
+                      ],
+                      "headline-lg-mobile": [
+                              "Space Grotesk"
+                      ],
+                      "code-sm": [
+                              "JetBrains Mono"
+                      ],
+                      "label-caps": [
+                              "JetBrains Mono"
+                      ],
+                      "headline-lg": [
+                              "Space Grotesk"
+                      ]
+              },
+              "fontSize": {
+                      "display": [
+                              "48px",
+                              {
+                                      "lineHeight": "1.1",
+                                      "letterSpacing": "-0.02em",
+                                      "fontWeight": "700"
+                              }
+                      ],
+                      "body-md": [
+                              "16px",
+                              {
+                                      "lineHeight": "1.6",
+                                      "fontWeight": "400"
+                              }
+                      ],
+                      "headline-lg-mobile": [
+                              "24px",
+                              {
+                                      "lineHeight": "1.2",
+                                      "fontWeight": "600"
+                              }
+                      ],
+                      "code-sm": [
+                              "13px",
+                              {
+                                      "lineHeight": "1.4",
+                                      "fontWeight": "500"
+                              }
+                      ],
+                      "label-caps": [
+                              "11px",
+                              {
+                                      "lineHeight": "1",
+                                      "letterSpacing": "0.1em",
+                                      "fontWeight": "700"
+                              }
+                      ],
+                      "headline-lg": [
+                              "32px",
+                              {
+                                      "lineHeight": "1.2",
+                                      "fontWeight": "600"
+                              }
+                      ]
+              }
+            },
+          },
+        }
+    </script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&amp;family=Geist:wght@400&amp;family=JetBrains+Mono:wght@500;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<style>
+        .cyber-glow {
+            box-shadow: 0 0 15px rgba(183,247,0,0.3);
+        }
+        .cyber-border {
+            border: 1px solid;
+            border-image: linear-gradient(to bottom right, rgba(183,247,0,0.5), transparent) 1;
+        }
+        .glass-panel {
+            background: rgba(32, 31, 33, 0.4);
+            backdrop-filter: blur(20px);
+            -webkit-backdrop-filter: blur(20px);
+        }
+        .log-line {
+            opacity: 0;
+            animation: fadeIn 0.3s forwards;
+        }
+        @keyframes fadeIn {
+            to { opacity: 1; }
+        }
+        
+        /* Custom scrollbar for terminal */
+        ::-webkit-scrollbar {
+            width: 8px;
+        }
+        ::-webkit-scrollbar-track {
+            background: rgba(0,0,0,0.1); 
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #434933; 
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #8c9479; 
+        }
+    </style>
+</head>
+<body class="bg-background text-on-surface h-screen overflow-hidden flex font-body-md text-body-md antialiased selection:bg-primary-container selection:text-on-primary-container">
+<!-- TopAppBar for Mobile (Hidden on MD) -->
+<header class="md:hidden flex justify-between items-center px-container-padding py-unit h-16 w-full sticky top-0 z-50 bg-surface/30 backdrop-blur-xl border-b border-outline-variant/20 shadow-[0_4px_30px_rgba(0,0,0,0.1)]">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-fixed">signal_cellular_alt</span>
+<span class="font-display text-headline-lg-mobile tracking-tighter text-primary-fixed drop-shadow-[0_0_8px_rgba(160,216,0,0.5)]">CORE_LINK.EXE</span>
+</div>
+<button class="hover:text-primary-fixed-dim transition-colors active:scale-95 duration-200">
+<span class="material-symbols-outlined text-on-surface-variant">account_circle</span>
+</button>
+</header>
+<!-- Sidebar Navigation (Desktop) -->
+<aside class="hidden md:flex flex-col w-20 lg:w-64 border-r border-outline-variant/20 bg-surface-container-lowest glass-panel z-40 h-full flex-shrink-0">
+<div class="p-6 flex items-center justify-center lg:justify-start gap-3 h-24 border-b border-outline-variant/10">
+<span class="material-symbols-outlined text-primary-fixed text-2xl" style="font-variation-settings: 'FILL' 1;">signal_cellular_alt</span>
+<span class="hidden lg:block font-display text-headline-lg-mobile tracking-tighter text-primary-fixed drop-shadow-[0_0_8px_rgba(160,216,0,0.5)]">FRACTURE</span>
+</div>
+<nav class="flex-1 py-6 flex flex-col gap-2 px-3">
+<a class="flex items-center gap-4 px-3 py-3 rounded-xl text-on-surface-variant hover:text-primary-fixed hover:bg-surface-container transition-all group" href="#">
+<span class="material-symbols-outlined group-hover:scale-110 transition-transform">home_max</span>
+<span class="hidden lg:block font-label-caps text-label-caps">DASHBOARD</span>
+</a>
+<a class="flex items-center gap-4 px-3 py-3 rounded-xl text-on-surface-variant hover:text-primary-fixed hover:bg-surface-container transition-all group" href="#">
+<span class="material-symbols-outlined group-hover:scale-110 transition-transform">rss_feed</span>
+<span class="hidden lg:block font-label-caps text-label-caps">NODES</span>
+</a>
+<a class="flex items-center gap-4 px-3 py-3 rounded-xl text-on-surface-variant hover:text-primary-fixed hover:bg-surface-container transition-all group" href="#">
+<span class="material-symbols-outlined group-hover:scale-110 transition-transform">route</span>
+<span class="hidden lg:block font-label-caps text-label-caps">ROUTING</span>
+</a>
+<a class="flex items-center gap-4 px-3 py-3 rounded-xl text-primary-fixed bg-primary-container/10 border border-primary-fixed/20 cyber-glow transition-all group relative overflow-hidden" href="#">
+<div class="absolute inset-0 bg-gradient-to-r from-primary-fixed/0 via-primary-fixed/5 to-primary-fixed/0 translate-x-[-100%] group-hover:translate-x-[100%] transition-transform duration-1000"></div>
+<span class="material-symbols-outlined" style="font-variation-settings: 'FILL' 1;">settings_input_component</span>
+<span class="hidden lg:block font-label-caps text-label-caps">ADVANCED</span>
+</a>
+</nav>
+<div class="p-4 border-t border-outline-variant/10">
+<div class="hidden lg:flex items-center gap-3 px-3 py-2 rounded-lg bg-surface-container-high/50 border border-outline-variant/20">
+<div class="w-2 h-2 rounded-full bg-primary-fixed animate-pulse"></div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">Daemon: Active</span>
+</div>
+</div>
+</aside>
+<!-- Main Content Canvas -->
+<main class="flex-1 flex flex-col h-[calc(100vh-64px)] md:h-screen overflow-hidden bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-surface-container-high/20 via-background to-background relative">
+<!-- Subtle grid background -->
+<div class="absolute inset-0 pointer-events-none opacity-5" style="background-image: linear-gradient(to right, #8c9479 1px, transparent 1px), linear-gradient(to bottom, #8c9479 1px, transparent 1px); background-size: 24px 24px;"></div>
+<div class="flex-1 p-container-padding flex flex-col gap-grid-gutter overflow-y-auto relative z-10">
+<!-- Header Section -->
+<header class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+<div>
+<h1 class="font-headline-lg text-headline-lg text-primary mb-1">System Configuration</h1>
+<p class="text-on-surface-variant font-code-sm text-code-sm">vless://xray-core/v1.8.4 - Runtime logs &amp; advanced parameters</p>
+</div>
+<!-- Presets Toggle -->
+<div class="flex bg-surface-container-highest p-1 rounded-lg border border-outline-variant/30">
+<button class="px-4 py-2 rounded-md font-label-caps text-label-caps text-on-surface-variant hover:text-primary transition-colors">GAMING</button>
+<button class="px-4 py-2 rounded-md font-label-caps text-label-caps text-on-surface-variant hover:text-primary transition-colors">STREAM</button>
+<button class="px-4 py-2 rounded-md font-label-caps text-label-caps bg-surface-container text-primary-fixed shadow-sm border border-outline-variant/50 cyber-glow">MAX_SEC</button>
+</div>
+</header>
+<!-- Main Dashboard Grid -->
+<div class="grid grid-cols-1 xl:grid-cols-12 gap-grid-gutter flex-1 min-h-0">
+<!-- Terminal View (Center/Large) -->
+<div class="xl:col-span-8 flex flex-col glass-panel cyber-border rounded-xl overflow-hidden relative">
+<!-- Terminal Header -->
+<div class="bg-surface-container border-b border-outline-variant/30 px-4 py-3 flex justify-between items-center">
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-outline text-sm">terminal</span>
+<span class="font-label-caps text-label-caps text-on-surface-variant">XRAY_CORE_OUTPUT.LOG</span>
+</div>
+<div class="flex gap-2">
+<button class="p-1.5 rounded hover:bg-surface-container-highest text-outline hover:text-primary transition-colors">
+<span class="material-symbols-outlined text-sm">delete</span>
+</button>
+<button class="p-1.5 rounded hover:bg-surface-container-highest text-outline hover:text-primary transition-colors">
+<span class="material-symbols-outlined text-sm">filter_alt</span>
+</button>
+<button class="p-1.5 rounded hover:bg-surface-container-highest text-outline hover:text-primary transition-colors" onclick="togglePause()">
+<span class="material-symbols-outlined text-sm" id="pauseIcon">pause</span>
+</button>
+</div>
+</div>
+<!-- Terminal Body -->
+<div class="flex-1 bg-[#0a0a0c] p-4 overflow-y-auto font-code-sm text-code-sm leading-relaxed" id="terminal-output">
+<div class="text-outline-variant mb-2">Initialize VLESS/XTLS-Reality Daemon...</div>
+<div class="text-primary-fixed mb-2">[INFO] Core version 1.8.4 starting up.</div>
+<div class="text-primary-fixed mb-2">[INFO] Loading config file from /etc/fracture/config.json</div>
+<div class="text-tertiary-fixed-dim mb-2">[DEBUG] Parsed 4 outbound protocols.</div>
+<div class="text-primary-fixed mb-2">[INFO] Inbound tcp:1080 started.</div>
+<div class="text-primary-fixed mb-2">[INFO] Connection established to wss://hk-node-01.rel.net</div>
+<div class="text-secondary-fixed-dim mb-2">[WARN] Latency spike detected on link_1 (145ms)</div>
+<div class="text-primary-fixed mb-2">[INFO] Routing rule matched: 'direct' for domain: geosite:cn</div>
+</div>
+<!-- Status Bar -->
+<div class="bg-surface-container-lowest border-t border-outline-variant/20 px-4 py-2 flex justify-between items-center font-code-sm text-code-sm text-outline">
+<span>Autoscroll: ON</span>
+<div class="flex items-center gap-2">
+<div class="w-2 h-2 rounded-full bg-primary-fixed"></div>
+<span class="text-primary-fixed-dim">Listening...</span>
+</div>
+</div>
+</div>
+<!-- Right Sidebar (Controls & Overrides) -->
+<div class="xl:col-span-4 flex flex-col gap-grid-gutter overflow-y-auto pr-2">
+<!-- Kill Switch Card -->
+<div class="glass-panel border border-outline-variant/30 rounded-xl p-5 relative overflow-hidden group">
+<div class="absolute -right-10 -top-10 w-32 h-32 bg-error/5 rounded-full blur-2xl group-hover:bg-error/10 transition-colors"></div>
+<div class="flex justify-between items-start mb-4 relative z-10">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-error">gpp_bad</span>
+<h3 class="font-headline-lg-mobile text-headline-lg-mobile text-primary">Kill Switch</h3>
+</div>
+<!-- Custom Toggle -->
+<label class="relative inline-flex items-center cursor-pointer">
+<input checked="" class="sr-only peer" type="checkbox" value=""/>
+<div class="w-11 h-6 bg-surface-container-highest peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-outline after:border-outline after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-error/20 peer-checked:border-error peer-checked:after:bg-error border border-outline-variant"></div>
+</label>
+</div>
+<p class="text-on-surface-variant text-sm mb-4 relative z-10">Instantly block all network traffic if the encrypted tunnel drops.</p>
+<div class="bg-surface-container/50 rounded-lg p-3 border border-outline-variant/20">
+<div class="flex justify-between items-center mb-2">
+<span class="font-code-sm text-code-sm text-outline">Strict Mode</span>
+<input checked="" class="form-checkbox rounded bg-surface-container border-outline-variant text-error focus:ring-error focus:ring-offset-surface focus:ring-offset-1" type="checkbox"/>
+</div>
+<div class="flex justify-between items-center">
+<span class="font-code-sm text-code-sm text-outline">Local LAN Access</span>
+<input class="form-checkbox rounded bg-surface-container border-outline-variant text-error focus:ring-error focus:ring-offset-surface focus:ring-offset-1" type="checkbox"/>
+</div>
+</div>
+</div>
+<!-- DNS & Routing -->
+<div class="glass-panel border border-outline-variant/30 rounded-xl p-5 flex flex-col gap-4">
+<div class="flex items-center gap-2 mb-2">
+<span class="material-symbols-outlined text-tertiary-fixed-dim">dns</span>
+<h3 class="font-headline-lg-mobile text-headline-lg-mobile text-primary">DNS &amp; Routing</h3>
+</div>
+<div class="flex flex-col gap-2">
+<label class="font-label-caps text-label-caps text-on-surface-variant">PROTOCOL</label>
+<select class="form-select w-full bg-surface-container border-outline-variant/50 rounded-lg text-primary focus:border-tertiary-fixed-dim focus:ring-tertiary-fixed-dim/20 font-code-sm text-code-sm py-2">
+<option>DNS over HTTPS (DoH)</option>
+<option>DNS over TLS (DoT)</option>
+<option>QUIC</option>
+</select>
+</div>
+<div class="flex flex-col gap-2">
+<label class="font-label-caps text-label-caps text-on-surface-variant">UPSTREAM SERVER</label>
+<div class="relative">
+<input class="form-input w-full bg-surface-container border-outline-variant/50 rounded-lg text-primary focus:border-tertiary-fixed-dim focus:ring-tertiary-fixed-dim/20 font-code-sm text-code-sm py-2 pl-3 pr-10" type="text" value="https://dns.cloudflare.com/dns-query"/>
+<span class="material-symbols-outlined absolute right-3 top-2.5 text-outline text-sm">edit</span>
+</div>
+</div>
+</div>
+<!-- Overrides -->
+<div class="glass-panel border border-outline-variant/30 rounded-xl p-5 flex-1 min-h-[200px] flex flex-col">
+<div class="flex items-center gap-2 mb-4">
+<span class="material-symbols-outlined text-secondary-fixed">memory</span>
+<h3 class="font-headline-lg-mobile text-headline-lg-mobile text-primary">Core Overrides</h3>
+</div>
+<div class="space-y-4 overflow-y-auto pr-2 flex-1">
+<div class="flex items-center justify-between group">
+<div>
+<div class="font-code-sm text-code-sm text-primary mb-1 group-hover:text-secondary-fixed transition-colors">mux.concurrency</div>
+<div class="text-[10px] text-outline">Multiplexing connection limit</div>
+</div>
+<input class="form-input w-16 bg-surface-container border-outline-variant/50 rounded text-center text-primary focus:border-secondary-fixed focus:ring-secondary-fixed/20 font-code-sm py-1 px-2" type="number" value="8"/>
+</div>
+<div class="flex items-center justify-between group">
+<div>
+<div class="font-code-sm text-code-sm text-primary mb-1 group-hover:text-secondary-fixed transition-colors">sniffing.enabled</div>
+<div class="text-[10px] text-outline">Content sniffing for routing</div>
+</div>
+<label class="relative inline-flex items-center cursor-pointer">
+<input checked="" class="sr-only peer" type="checkbox" value=""/>
+<div class="w-9 h-5 bg-surface-container-highest peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-outline after:border-outline after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-secondary-container peer-checked:border-secondary peer-checked:after:bg-secondary-fixed border border-outline-variant"></div>
+</label>
+</div>
+<div class="flex items-center justify-between group">
+<div>
+<div class="font-code-sm text-code-sm text-primary mb-1 group-hover:text-secondary-fixed transition-colors">tls.allowInsecure</div>
+<div class="text-[10px] text-outline text-error/80">Skip cert verification</div>
+</div>
+<label class="relative inline-flex items-center cursor-pointer">
+<input class="sr-only peer" type="checkbox" value=""/>
+<div class="w-9 h-5 bg-surface-container-highest peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-outline after:border-outline after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-error-container peer-checked:border-error peer-checked:after:bg-error border border-outline-variant"></div>
+</label>
+</div>
+</div>
+<button class="mt-4 w-full py-2 bg-surface-container hover:bg-surface-container-highest border border-outline-variant/50 rounded-lg text-primary font-label-caps text-label-caps transition-colors flex items-center justify-center gap-2">
+<span class="material-symbols-outlined text-sm">restart_alt</span>
+                            RELOAD DAEMON
+                        </button>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- BottomNavBar for Mobile (Hidden on MD) -->
+<nav class="md:hidden fixed bottom-0 w-full z-50 rounded-t-xl bg-surface-container-lowest/80 backdrop-blur-2xl border-t border-primary-fixed/10 shadow-[0_-10px_40px_rgba(0,0,0,0.5)]">
+<div class="w-full flex justify-around items-center px-6 pb-6 pt-2">
+<a class="flex flex-col items-center justify-center text-on-surface-variant/60 p-3 hover:text-primary-fixed transition-all active:scale-90 duration-300 ease-out" href="#">
+<span class="material-symbols-outlined">home_max</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant/60 p-3 hover:text-primary-fixed transition-all active:scale-90 duration-300 ease-out" href="#">
+<span class="material-symbols-outlined">rss_feed</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant/60 p-3 hover:text-primary-fixed transition-all active:scale-90 duration-300 ease-out" href="#">
+<span class="material-symbols-outlined">route</span>
+</a>
+<a class="flex flex-col items-center justify-center text-primary-fixed bg-primary-container/10 rounded-full p-3 shadow-[0_0_15px_rgba(183,247,0,0.2)] hover:text-primary-fixed transition-all active:scale-90 duration-300 ease-out" href="#">
+<span class="material-symbols-outlined" style="font-variation-settings: 'FILL' 1;">settings_input_component</span>
+</a>
+</div>
+</nav>
+<script>
+        // Simulate Terminal Logging
+        const terminal = document.getElementById('terminal-output');
+        let isPaused = false;
+        
+        const logs = [
+            { type: 'INFO', msg: 'TCP connection established.', color: 'text-primary-fixed' },
+            { type: 'DEBUG', msg: 'Handshake completed in 32ms.', color: 'text-tertiary-fixed-dim' },
+            { type: 'WARN', msg: 'Retransmission detected on port 443.', color: 'text-secondary-fixed-dim' },
+            { type: 'ERROR', msg: 'Failed to resolve SNI for target.', color: 'text-error' },
+            { type: 'INFO', msg: 'Traffic routed via proxy (vless).', color: 'text-primary-fixed' },
+            { type: 'DEBUG', msg: 'Allocating buffers for new stream.', color: 'text-tertiary-fixed-dim' }
+        ];
+
+        function addLog() {
+            if(isPaused) return;
+            const log = logs[Math.floor(Math.random() * logs.length)];
+            const div = document.createElement('div');
+            div.className = `${log.color} mb-2 log-line font-code-sm text-code-sm`;
+            div.innerHTML = `[${log.type}] ${log.msg} <span class="text-outline text-xs opacity-50 ml-2">${new Date().toISOString().split('T')[1].slice(0,-1)}</span>`;
+            terminal.appendChild(div);
+            
+            if (terminal.childElementCount > 50) {
+                terminal.removeChild(terminal.firstChild);
+            }
+            
+            terminal.scrollTop = terminal.scrollHeight;
+        }
+
+        setInterval(addLog, 2000);
+
+        function togglePause() {
+            isPaused = !isPaused;
+            const icon = document.getElementById('pauseIcon');
+            icon.textContent = isPaused ? 'play_arrow' : 'pause';
+            icon.parentElement.classList.toggle('text-primary-fixed');
+            icon.parentElement.classList.toggle('bg-primary-container/10');
+        }
+    </script>
+</body></html>

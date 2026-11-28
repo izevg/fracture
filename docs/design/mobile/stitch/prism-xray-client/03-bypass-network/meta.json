@@ -1,0 +1,12 @@
+{
+  "slug": "03-bypass-network",
+  "screenId": "6355930c95104e4bbf9e533aa74ed62d",
+  "title": "Bypass и Сетевые интерфейсы",
+  "width": "780",
+  "height": "3458",
+  "deviceType": "MOBILE",
+  "files": {
+    "screenshot": "screenshot.png",
+    "html": "screen.html"
+  }
+}

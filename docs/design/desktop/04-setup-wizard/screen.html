@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Fracture Setup</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;600;700&amp;family=Geist:wght@400&amp;family=JetBrains+Mono:wght@500;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            "colors": {
+                    "surface-container": "#201f21",
+                    "on-tertiary-container": "#006f77",
+                    "surface-container-highest": "#353437",
+                    "on-primary": "#253600",
+                    "outline": "#8c9479",
+                    "inverse-on-surface": "#313032",
+                    "outline-variant": "#434933",
+                    "on-primary-fixed": "#141f00",
+                    "on-background": "#e5e1e4",
+                    "on-secondary-fixed": "#07006c",
+                    "surface-container-high": "#2a2a2c",
+                    "secondary-fixed-dim": "#c0c1ff",
+                    "on-surface": "#e5e1e4",
+                    "secondary": "#c0c1ff",
+                    "on-primary-fixed-variant": "#374e00",
+                    "background": "#131315",
+                    "surface-container-lowest": "#0e0e10",
+                    "surface-tint": "#a0d800",
+                    "on-tertiary-fixed": "#002022",
+                    "inverse-primary": "#4b6700",
+                    "primary-container": "#b7f700",
+                    "error": "#ffb4ab",
+                    "on-error-container": "#ffdad6",
+                    "surface-variant": "#353437",
+                    "on-secondary-fixed-variant": "#2f2ebe",
+                    "surface-dim": "#131315",
+                    "on-error": "#690005",
+                    "inverse-surface": "#e5e1e4",
+                    "primary-fixed": "#b7f700",
+                    "secondary-fixed": "#e1e0ff",
+                    "secondary-container": "#3131c0",
+                    "tertiary-container": "#7df4ff",
+                    "on-secondary-container": "#b0b2ff",
+                    "surface-bright": "#39393b",
+                    "primary-fixed-dim": "#a0d800",
+                    "on-tertiary-fixed-variant": "#004f54",
+                    "on-primary-container": "#506e00",
+                    "error-container": "#93000a",
+                    "primary": "#ffffff",
+                    "surface-container-low": "#1c1b1d",
+                    "on-secondary": "#1000a9",
+                    "tertiary-fixed": "#7df4ff",
+                    "tertiary-fixed-dim": "#00dbe9",
+                    "on-tertiary": "#00363a",
+                    "on-surface-variant": "#c2caad",
+                    "surface": "#131315",
+                    "tertiary": "#ffffff"
+            },
+            "borderRadius": {
+                    "DEFAULT": "0.125rem",
+                    "lg": "0.25rem",
+                    "xl": "0.5rem",
+                    "full": "0.75rem"
+            },
+            "spacing": {
+                    "container-padding": "24px",
+                    "unit": "4px",
+                    "stack-gap": "16px",
+                    "grid-gutter": "20px"
+            },
+            "fontFamily": {
+                    "display": [
+                            "Space Grotesk"
+                    ],
+                    "body-md": [
+                            "Geist"
+                    ],
+                    "headline-lg-mobile": [
+                            "Space Grotesk"
+                    ],
+                    "code-sm": [
+                            "JetBrains Mono"
+                    ],
+                    "label-caps": [
+                            "JetBrains Mono"
+                    ],
+                    "headline-lg": [
+                            "Space Grotesk"
+                    ]
+            },
+            "fontSize": {
+                    "display": [
+                            "48px",
+                            {
+                                    "lineHeight": "1.1",
+                                    "letterSpacing": "-0.02em",
+                                    "fontWeight": "700"
+                            }
+                    ],
+                    "body-md": [
+                            "16px",
+                            {
+                                    "lineHeight": "1.6",
+                                    "fontWeight": "400"
+                            }
+                    ],
+                    "headline-lg-mobile": [
+                            "24px",
+                            {
+                                    "lineHeight": "1.2",
+                                    "fontWeight": "600"
+                            }
+                    ],
+                    "code-sm": [
+                            "13px",
+                            {
+                                    "lineHeight": "1.4",
+                                    "fontWeight": "500"
+                            }
+                    ],
+                    "label-caps": [
+                            "11px",
+                            {
+                                    "lineHeight": "1",
+                                    "letterSpacing": "0.1em",
+                                    "fontWeight": "700"
+                            }
+                    ],
+                    "headline-lg": [
+                            "32px",
+                            {
+                                    "lineHeight": "1.2",
+                                    "fontWeight": "600"
+                            }
+                    ]
+            }
+        },
+        },
+      }
+    </script>
+<style>
+        .cyber-grid {
+            background-size: 40px 40px;
+            background-image: 
+                linear-gradient(to right, rgba(140, 148, 121, 0.05) 1px, transparent 1px),
+                linear-gradient(to bottom, rgba(140, 148, 121, 0.05) 1px, transparent 1px);
+        }
+        .glow-border {
+            box-shadow: 0 0 15px rgba(183, 247, 0, 0.1);
+        }
+    </style>
+</head>
+<body class="bg-background text-on-surface min-h-screen flex items-center justify-center relative overflow-hidden font-body-md text-body-md">
+<!-- Background -->
+<div class="absolute inset-0 cyber-grid z-0"></div>
+<div class="absolute inset-0 bg-gradient-to-br from-surface-container-lowest/90 via-background to-surface-container/90 z-0"></div>
+<!-- Main Modal -->
+<main class="relative z-10 w-full max-w-2xl bg-surface-container-highest/40 backdrop-blur-[20px] border border-outline-variant/30 rounded-xl glow-border p-container-padding flex flex-col gap-stack-gap">
+<!-- Header & Step Indicator -->
+<header class="flex items-center justify-between border-b border-outline-variant/20 pb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-fixed" style="font-variation-settings: 'FILL' 1;">terminal</span>
+<h1 class="font-display text-headline-lg-mobile text-primary tracking-tighter">FRACTURE_SETUP</h1>
+</div>
+<div class="flex items-center gap-4 font-label-caps text-label-caps">
+<div class="flex items-center gap-2 text-on-surface-variant">
+<span class="w-5 h-5 rounded-full border border-current flex items-center justify-center">1</span>
+<span>SYSTEM</span>
+</div>
+<div class="h-px w-8 bg-outline-variant/50"></div>
+<div class="flex items-center gap-2 text-primary-fixed">
+<span class="w-5 h-5 rounded-full bg-primary-fixed text-on-primary-fixed flex items-center justify-center glow-border">2</span>
+<span>NETWORK</span>
+</div>
+<div class="h-px w-8 bg-outline-variant/50"></div>
+<div class="flex items-center gap-2 text-on-surface-variant/50">
+<span class="w-5 h-5 rounded-full border border-current flex items-center justify-center">3</span>
+<span>CONFIG</span>
+</div>
+</div>
+</header>
+<!-- Content Area -->
+<div class="flex flex-col gap-stack-gap">
+<h2 class="font-headline-lg-mobile text-headline-lg-mobile text-primary">Network Environment Check</h2>
+<p class="text-on-surface-variant">Scanning active interfaces and evaluating protocol leak vectors.</p>
+<!-- Terminal Log Window -->
+<div class="bg-surface-container-lowest rounded-lg border border-outline-variant/50 p-4 font-code-sm text-code-sm h-48 overflow-y-auto relative">
+<div class="absolute top-0 left-0 w-1 h-full bg-gradient-to-b from-primary-fixed to-transparent"></div>
+<div class="space-y-1 pl-2 text-on-surface-variant/80">
+<div><span class="text-secondary-fixed">&gt;</span> Init network scan... OK</div>
+<div><span class="text-secondary-fixed">&gt;</span> Probing eth0... Link up (1000Mbps)</div>
+<div><span class="text-secondary-fixed">&gt;</span> Probing wlan0... Link down</div>
+<div><span class="text-secondary-fixed">&gt;</span> Checking default gateway... 192.168.1.1</div>
+<div class="text-primary-fixed opacity-80"><span class="text-primary-fixed">&gt;</span> Performing DNS leak test...</div>
+<div>  [+] Resolving against 1.1.1.1...</div>
+<div>  [+] Resolving against ISP DNS... Bypassed</div>
+<div><span class="text-secondary-fixed">&gt;</span> Scanning IPv6 routes...</div>
+<div class="text-error opacity-80"><span class="text-error">&gt;</span> IPv6 global address detected on eth0</div>
+</div>
+</div>
+<!-- Status Tags -->
+<div class="grid grid-cols-2 gap-grid-gutter">
+<div class="bg-surface-container rounded-lg p-4 border border-primary-fixed/20 flex flex-col gap-2">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-on-surface-variant">DNS LEAK PROTECTION</span>
+<span class="material-symbols-outlined text-primary-fixed text-sm">check_circle</span>
+</div>
+<div class="text-primary-fixed font-code-sm text-code-sm">SECURE</div>
+</div>
+<div class="bg-surface-container rounded-lg p-4 border border-error/20 flex flex-col gap-2">
+<div class="flex items-center justify-between">
+<span class="font-label-caps text-label-caps text-on-surface-variant">IPV6 STATUS</span>
+<span class="material-symbols-outlined text-error text-sm">warning</span>
+</div>
+<div class="text-error font-code-sm text-code-sm">EXPOSED ROUTE DETECTED</div>
+</div>
+</div>
+<div class="text-sm text-on-surface-variant/70 italic">
+                * Note: IPv6 traffic will be blackholed automatically in the final configuration.
+            </div>
+</div>
+<!-- Footer Actions -->
+<footer class="mt-4 pt-4 border-t border-outline-variant/20 flex justify-between items-center">
+<button class="px-6 py-2 rounded font-label-caps text-label-caps text-on-surface-variant hover:text-primary transition-colors border border-transparent hover:border-outline-variant">
+                BACK
+            </button>
+<button class="px-8 py-3 rounded bg-primary-fixed text-on-primary-fixed font-label-caps text-label-caps font-bold hover:bg-primary-fixed-dim transition-colors glow-border flex items-center gap-2">
+                CONTINUE TO CONFIG
+                <span class="material-symbols-outlined text-[18px]">arrow_forward</span>
+</button>
+</footer>
+</main>
+</body></html>

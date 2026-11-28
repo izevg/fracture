@@ -1,0 +1,40 @@
+{
+  "servers": {
+    "pilot": {
+      "type": "relay",
+      "platform_id": "vk.com",
+      "call_id": "<authorized-call-id>",
+      "pub_key": "<turnable-public-key>",
+      "priv_key": "<turnable-private-key>",
+      "proto": "dtls",
+      "listen_addr": "0.0.0.0:26000",
+      "public_ip": "192.0.2.1",
+      "cloak": "none",
+      "provider": "pilot"
+    }
+  },
+  "providers": {
+    "pilot": {
+      "type": "raw",
+      "routes": [
+        {
+          "id": "xray-inbound",
+          "address": "127.0.0.1",
+          "port": 14443,
+          "socket": "tcp",
+          "transport": "mpath",
+          "encryption": "handshake",
+          "name": "Xray inbound"
+        }
+      ],
+      "users": [
+        {
+          "uuid": "<dedicated-turnable-user-uuid>",
+          "allowed_routes": ["xray-inbound"],
+          "type": "relay",
+          "peers": 1
+        }
+      ]
+    }
+  }
+}

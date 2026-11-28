@@ -1,0 +1,108 @@
+name: Tunnel smoke
+
+# Tunnel harness (privileged route apply/restore). Not a PR gate: manual + weekly.
+# continue-on-error stays until Connect{mode:tunnel} lands in the service (BE-10); then
+# switch tunnel-linux-netns to `--mode full` and drop continue-on-error.
+
+# Operator 2026-10-11: no scheduled Actions (billing). Manual only.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tunnel-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  tunnel-linux-netns:
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: ./.github/actions/setup
+        with:
+          go: "false"
+          cache-key: tunnel
+
+      - name: Build tunnel_routes example
+        run: cargo build -p proxy-os --example tunnel_routes
+
+      - name: Harness lint + self-tests
+        run: |
+          sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck scripts/dev/tunnel/e2e-linux.sh scripts/dev/tunnel/smoke-macos.sh
+          python3 -m py_compile scripts/dev/tools/ipc-client.py
+          python3 scripts/dev/tools/ipc-client.py --self-test
+          ./scripts/dev/tunnel/smoke-macos.sh --self-check
+
+      - name: Apply/restore in isolated netns (routes-only)
+        # After BE-10: sudo -E env PATH="$PATH" ./scripts/dev/tunnel/e2e-linux.sh --mode full
+        # DNS backend is pinned to resolv-conf by the script; host resolvectl is never driven.
+        run: sudo -E env PATH="$PATH" ./scripts/dev/tunnel/e2e-linux.sh --mode routes-only
+
+      - name: Mid-apply failure rolls back and leaves the host untouched
+        run: |
+          set +e
+          out="$(sudo -E env PATH="$PATH" FAIL_AT=mid_apply ./scripts/dev/tunnel/e2e-linux.sh --mode routes-only 2>&1)"
+          rc=$?
+          printf '%s\n' "$out"
+          [ "$rc" -ne 0 ] || { echo "expected non-zero rc"; exit 1; }
+          printf '%s' "$out" | grep -q 'injected failure at mid_apply' || exit 1
+          printf '%s' "$out" | grep -q 'host snapshot match' || exit 1
+
+  proxy-os-macos:
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: tunnel
+
+      - name: Build tunnel_routes example
+        run: cargo build -p proxy-os --example tunnel_routes
+
+      - name: Build pinned Xray (native triple)
+        run: |
+          ./build/xray/build.sh
+          ./build/xray/generate-manifest.sh
+
+      - name: tunnel_routes apply/restore against xray utun
+        run: sudo -E env PATH="$PATH" ./scripts/dev/tunnel/smoke-macos.sh --ci-routes-only
+
+  proxy-os-windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: tunnel
+
+      - name: Build tunnel_routes example
+        run: cargo build -p proxy-os --example tunnel_routes
+
+      - name: Build pinned Xray (native triple)
+        shell: bash
+        run: |
+          ./build/xray/build.sh
+          ./build/xray/generate-manifest.sh
+
+      - name: tunnel_routes apply/restore against xray wintun
+        shell: pwsh
+        run: ./scripts/dev/tunnel/smoke-windows.ps1 -CiRoutesOnly

@@ -1,0 +1,99 @@
+name: Setup Fracture toolchain
+description: Rust (+ cache), Go from build/xray/pins/go.txt, pnpm, tauri-cli, Linux GUI deps. Run after actions/checkout.
+
+inputs:
+  rust-targets:
+    description: Comma-separated extra Rust targets (e.g. aarch64-linux-android)
+    default: ""
+  rust-components:
+    description: Comma-separated Rust components (e.g. rustfmt, clippy)
+    default: ""
+  go:
+    description: "Install Go from build/xray/pins/go.txt ('true' | 'false')"
+    default: "true"
+  pnpm:
+    description: "Install pnpm + Node (cached by the lockfile) ('true' | 'false')"
+    default: "false"
+  tauri-cli:
+    description: "Install pinned prebuilt tauri-cli ('true' | 'false')"
+    default: "false"
+  linux-gui-deps:
+    description: "apt: webkit2gtk-4.1, appindicator, rsvg, patchelf (Linux only) ('true' | 'false')"
+    default: "false"
+  tools:
+    description: Extra tools for taiki-e/install-action (comma-separated, e.g. git-cliff)
+    default: ""
+  cache-key:
+    description: Extra Swatinem/rust-cache key (distinguishes jobs that build different targets)
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Linux GUI dependencies
+      if: inputs.linux-gui-deps == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+    - name: Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.rust-targets }}
+        components: ${{ inputs.rust-components }}
+
+    - name: Rust cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ inputs.cache-key }}
+
+    - name: Go (pinned)
+      if: inputs.go == 'true'
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: build/xray/pins/go.txt
+        cache-dependency-path: |
+          third_party/xray-core/go.sum
+          third_party/libXray/go.sum
+
+    - name: pnpm
+      if: inputs.pnpm == 'true'
+      uses: pnpm/action-setup@v6
+      with:
+        version: 10.23.0
+
+    - name: Node
+      if: inputs.pnpm == 'true'
+      uses: actions/setup-node@v7
+      with:
+        node-version: "^24.15.0"
+        cache: pnpm
+        cache-dependency-path: apps/fracture-multiplatform/pnpm-lock.yaml
+
+    - name: Extra tools
+      if: inputs.tools != ''
+      uses: taiki-e/install-action@v2
+      with:
+        tool: ${{ inputs.tools }}
+
+    - name: cargo-binstall
+      if: inputs.tauri-cli == 'true'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-binstall
+
+    # Official prebuilt from the tauri-apps GitHub release only. The token avoids the anonymous
+    # api.github.com rate limit (403 on shared macOS runners); compile/quick-install are disabled so
+    # a missing artifact fails here instead of silently compiling tauri-cli from source for minutes.
+    - name: tauri-cli
+      if: inputs.tauri-cli == 'true'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        TAURI_CLI_VERSION: "2.12.2"
+      run: |
+        cargo binstall --no-confirm --locked --disable-strategies quick-install,compile \
+          "tauri-cli@${TAURI_CLI_VERSION}"
+        cargo tauri --version

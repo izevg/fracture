@@ -1,0 +1,12 @@
+{
+  "slug": "04-setup-wizard",
+  "screenId": "ddac4d9bb4e04f6dbc751e0361b7c8f7",
+  "title": "Fracture Desktop - Мастер настройки",
+  "width": "2560",
+  "height": "2048",
+  "deviceType": "DESKTOP",
+  "files": {
+    "screenshot": "screenshot.png",
+    "html": "screen.html"
+  }
+}

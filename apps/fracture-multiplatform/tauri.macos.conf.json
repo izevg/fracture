@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "bundle-staging/fracture-service": "fracture-service",
+      "bundle-staging/xray": "xray",
+      "bundle-staging/fracture-relay": "fracture-relay"
+    }
+  }
+}

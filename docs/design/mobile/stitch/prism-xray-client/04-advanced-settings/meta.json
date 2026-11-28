@@ -1,0 +1,12 @@
+{
+  "slug": "04-advanced-settings",
+  "screenId": "debd03100186438a979d200ac2e29fff",
+  "title": "Расширенные настройки",
+  "width": "780",
+  "height": "3610",
+  "deviceType": "MOBILE",
+  "files": {
+    "screenshot": "screenshot.png",
+    "html": "screen.html"
+  }
+}

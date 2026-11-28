@@ -1,0 +1,212 @@
+<!DOCTYPE html><html class="dark" lang="ru"><head>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1.0" name="viewport">
+<title>Fracture - Initial Setup</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;600;700&amp;family=JetBrains+Mono:wght@400;500;700&amp;family=Geist:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    colors: {
+                        "inverse-surface": "#e5e1e4",
+                        "on-secondary-fixed": "#07006c",
+                        "on-secondary-fixed-variant": "#2f2ebe",
+                        "surface": "#131315",
+                        "on-error-container": "#ffdad6",
+                        "primary-container": "#b7f700",
+                        "on-tertiary-fixed": "#002022",
+                        "inverse-primary": "#4b6700",
+                        "outline": "#8c9479",
+                        "surface-container": "#201f21",
+                        "surface-container-lowest": "#0e0e10",
+                        "on-primary-fixed-variant": "#374e00",
+                        "tertiary": "#ffffff",
+                        "on-primary": "#253600",
+                        "on-secondary-container": "#b0b2ff",
+                        "on-primary-fixed": "#141f00",
+                        "primary-fixed-dim": "#a0d800",
+                        "primary-fixed": "#b7f700",
+                        "secondary-container": "#3131c0",
+                        "background": "#131315",
+                        "surface-container-highest": "#353437",
+                        "tertiary-fixed": "#7df4ff",
+                        "error": "#ffb4ab",
+                        "on-primary-container": "#506e00",
+                        "error-container": "#93000a",
+                        "on-surface-variant": "#c2caad",
+                        "surface-tint": "#a0d800",
+                        "surface-container-high": "#2a2a2c",
+                        "on-error": "#690005",
+                        "on-tertiary": "#00363a",
+                        "on-surface": "#e5e1e4",
+                        "tertiary-fixed-dim": "#00dbe9",
+                        "surface-variant": "#353437",
+                        "surface-dim": "#131315",
+                        "on-secondary": "#1000a9",
+                        "on-background": "#e5e1e4",
+                        "surface-container-low": "#1c1b1d",
+                        "surface-bright": "#39393b",
+                        "secondary-fixed": "#e1e0ff",
+                        "tertiary-container": "#7df4ff",
+                        "secondary": "#c0c1ff",
+                        "primary": "#ffffff",
+                        "inverse-on-surface": "#313032",
+                        "outline-variant": "#434933",
+                        "on-tertiary-fixed-variant": "#004f54",
+                        "on-tertiary-container": "#006f77",
+                        "secondary-fixed-dim": "#c0c1ff"
+                    },
+                    borderRadius: {
+                        "DEFAULT": "0.125rem",
+                        "lg": "0.25rem",
+                        "xl": "0.5rem",
+                        "full": "0.75rem"
+                    },
+                    spacing: {
+                        "unit": "4px",
+                        "grid-gutter": "20px",
+                        "container-padding": "24px",
+                        "stack-gap": "16px"
+                    },
+                    fontFamily: {
+                        "body-md": ["Geist"],
+                        "code-sm": ["JetBrains Mono"],
+                        "headline-lg": ["Space Grotesk"],
+                        "label-caps": ["JetBrains Mono"],
+                        "headline-lg-mobile": ["Space Grotesk"],
+                        "display": ["Space Grotesk"]
+                    },
+                    fontSize: {
+                        "body-md": ["16px", { lineHeight: "1.6", fontWeight: "400" }],
+                        "code-sm": ["13px", { lineHeight: "1.4", fontWeight: "500" }],
+                        "headline-lg": ["32px", { lineHeight: "1.2", fontWeight: "600" }],
+                        "label-caps": ["11px", { lineHeight: "1", letterSpacing: "0.1em", fontWeight: "700" }],
+                        "headline-lg-mobile": ["24px", { lineHeight: "1.2", fontWeight: "600" }],
+                        "display": ["48px", { lineHeight: "1.1", letterSpacing: "-0.02em", fontWeight: "700" }]
+                    }
+                }
+            }
+        }
+    </script>
+<style>
+        .glass-panel {
+            background: rgba(255, 255, 255, 0.03);
+            backdrop-filter: blur(20px);
+            -webkit-backdrop-filter: blur(20px);
+            border: 1px solid;
+            border-image-source: linear-gradient(135deg, rgba(255,255,255,0.1), rgba(255,255,255,0.01));
+            border-image-slice: 1;
+        }
+        .glow-active {
+            box-shadow: 0 0 15px rgba(183, 247, 0, 0.3);
+            border-color: #b7f700;
+        }
+        .bg-grid-pattern {
+            background-size: 20px 20px;
+            background-image: linear-gradient(to right, rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+                              linear-gradient(to bottom, rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+        }
+    </style>
+</head>
+<body class="bg-background text-on-background font-body-md min-h-screen flex flex-col items-center justify-center relative overflow-hidden bg-grid-pattern">
+<!-- Decorative Tech Background Elements -->
+<div class="fixed top-[-20%] left-[-10%] w-[60%] h-[60%] bg-primary-fixed/5 blur-[150px] rounded-full pointer-events-none"></div>
+<div class="fixed bottom-[-20%] right-[-10%] w-[60%] h-[60%] bg-secondary-container/5 blur-[150px] rounded-full pointer-events-none"></div>
+<!-- Main Setup Container -->
+<div class="w-full max-w-2xl px-container-padding z-10">
+<!-- Header -->
+<header class="text-center mb-8">
+<h1 class="font-display text-display text-primary-fixed drop-shadow-[0_0_8px_rgba(160,216,0,0.5)] mb-2 tracking-tighter">Fracture</h1>
+<p class="font-code-sm text-code-sm text-on-surface-variant uppercase tracking-widest">Initial System Setup</p>
+</header>
+<!-- Glass Setup Panel -->
+<main class="glass-panel rounded-xl overflow-hidden shadow-[0_4px_30px_rgba(0,0,0,0.2)]">
+<!-- Progress Indicator -->
+<div class="flex items-center justify-between px-8 py-6 border-b border-outline-variant/30 bg-surface-container/50">
+<div class="flex flex-col items-center gap-2">
+<div class="w-8 h-8 rounded-full bg-primary-fixed text-on-primary-fixed flex items-center justify-center font-code-sm text-code-sm glow-active z-10 relative">
+<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">done</span>
+</div>
+<span class="font-label-caps text-label-caps text-primary-fixed">SYSTEM</span>
+</div>
+<div class="flex-1 h-px bg-primary-fixed/30 mx-4 relative">
+<div class="absolute inset-y-0 left-0 bg-primary-fixed w-1/2 shadow-[0_0_8px_rgba(183,247,0,0.5)]"></div>
+</div>
+<div class="flex flex-col items-center gap-2">
+<div class="w-8 h-8 rounded-full border border-primary-fixed text-primary-fixed flex items-center justify-center font-code-sm text-code-sm glow-active z-10 relative bg-surface">
+                        2
+                    </div>
+<span class="font-label-caps text-label-caps text-primary-fixed">NETWORK</span>
+</div>
+<div class="flex-1 h-px bg-outline-variant/50 mx-4"></div>
+<div class="flex flex-col items-center gap-2">
+<div class="w-8 h-8 rounded-full border border-outline-variant text-on-surface-variant flex items-center justify-center font-code-sm text-code-sm z-10 relative bg-surface">
+                        3
+                    </div>
+<span class="font-label-caps text-label-caps text-on-surface-variant">CONFIG</span>
+</div>
+</div>
+<!-- Step Content -->
+<div class="p-8">
+<!-- Step 2: Pre-configuration Status -->
+<div class="mb-8">
+<h2 class="font-headline-lg-mobile text-headline-lg-mobile text-on-surface mb-2">Network Environment Check</h2>
+<p class="text-on-surface-variant mb-6">Analyzing local connectivity and core VLESS/XRay compatibility before establishing secure tunnel.</p>
+<!-- Terminal Output Simulation -->
+<div class="bg-surface-container-lowest border border-outline-variant/30 rounded p-4 font-code-sm text-code-sm text-primary-fixed/70 mb-6 h-32 overflow-y-auto flex flex-col gap-1">
+<div class="flex items-center gap-2"><span class="text-on-surface-variant">&gt;&nbsp;</span> init_scan --target local_net</div>
+<div class="flex items-center gap-2"><span class="text-on-surface-variant">&gt;&nbsp;</span> IPv4 Interface: <span class="text-tertiary-fixed">192.168.1.104</span> [OK]</div>
+<div class="flex items-center gap-2"><span class="text-on-surface-variant">&gt;&nbsp;</span> IPv6 Interface: <span class="text-tertiary-fixed">fe80::1ff:fe23:4567:890a</span> [OK]</div>
+<div class="flex items-center gap-2"><span class="text-on-surface-variant">&gt;&nbsp;</span> DNS Resolvers: <span class="text-tertiary-fixed">1.1.1.1, 8.8.8.8</span> [OK]</div>
+<div class="flex items-center gap-2"><span class="text-on-surface-variant">&gt;&nbsp;</span> Checking XRay Core v1.8.4... <span class="text-primary-fixed animate-pulse">[VERIFIED]</span></div>
+<div class="flex items-center gap-2"><span class="text-on-surface-variant">&gt;&nbsp;</span> Estimating MTU... <span class="text-tertiary-fixed">1420</span></div>
+</div>
+<!-- Status Items -->
+<div class="space-y-3">
+<div class="flex items-center justify-between p-3 rounded bg-surface-container border border-outline-variant/20">
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-primary-fixed">dns</span>
+<span class="font-code-sm text-code-sm text-on-surface">DNS Leak Protection</span>
+</div>
+<span class="font-label-caps text-label-caps text-primary-fixed bg-primary-fixed/10 px-2 py-1 rounded">READY</span>
+</div>
+<div class="flex items-center justify-between p-3 rounded bg-surface-container border border-outline-variant/20">
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-primary-fixed">security</span>
+<span class="font-code-sm text-code-sm text-on-surface">TLS Fingerprint Masking</span>
+</div>
+<span class="font-label-caps text-label-caps text-primary-fixed bg-primary-fixed/10 px-2 py-1 rounded">ACTIVE</span>
+</div>
+<div class="flex items-center justify-between p-3 rounded bg-surface-container border border-error/20">
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-error">router</span>
+<span class="font-code-sm text-code-sm text-error">IPv6 Routing Override</span>
+</div>
+<span class="font-label-caps text-label-caps text-error bg-error/10 px-2 py-1 rounded">REQUIRES ATTENTION</span>
+</div>
+</div>
+</div>
+<!-- Actions -->
+<div class="flex flex-col sm:flex-row gap-4 mt-8 pt-6 border-t border-outline-variant/30">
+<button class="flex-1 py-3 px-4 bg-transparent border border-outline-variant text-on-surface-variant rounded font-label-caps text-label-caps uppercase hover:bg-surface-container transition-colors focus:outline-none focus:border-primary-fixed focus:text-primary-fixed">
+                        Пропустить
+                    </button>
+<button class="flex-[2] py-3 px-4 bg-primary-fixed text-on-primary-fixed rounded font-label-caps text-label-caps uppercase hover:bg-primary-fixed-dim transition-colors shadow-[0_0_15px_rgba(183,247,0,0.2)] focus:outline-none flex items-center justify-center gap-2">
+<span class="">Далее</span>
+<span class="material-symbols-outlined text-[16px]">arrow_forward</span>
+</button>
+</div>
+</div>
+</main>
+<!-- Footer Info -->
+<div class="text-center mt-6 opacity-50">
+<p class="font-code-sm text-[10px] text-on-surface-variant uppercase tracking-widest">SECURE TUNNEL INITIALIZATION PROTOCOL v2.4</p>
+</div>
+</div>
+
+
+</body></html>

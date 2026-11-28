@@ -1,0 +1,1732 @@
+diff --git a/relay/pion/headless-joiner-common/telemost_audio.go b/relay/pion/headless-joiner-common/telemost_audio.go
+new file mode 100644
+index 0000000..ac6bf34
+--- /dev/null
++++ b/relay/pion/headless-joiner-common/telemost_audio.go
+@@ -0,0 +1,58 @@
++package joiner
++
++import (
++	"context"
++	"math/rand/v2"
++	"time"
++
++	"github.com/kulikov0/headless-client/webrtc"
++	"github.com/pion/rtp"
++	"whitelist-bypass/relay/tunnel/rtc"
++)
++
++const (
++	opusFramePeriod   = 20 * time.Millisecond
++	opusTimestampStep = 960 // 20 ms at the Opus RTP clock rate of 48 kHz.
++)
++
++func startSilentAudio(ctx context.Context, pc *webrtc.PeerConnection, logFn func(string, ...any)) {
++	for _, sender := range pc.GetSenders() {
++		track, ok := sender.Track().(*webrtc.TrackLocalStaticRTP)
++		if ok && track.Codec().MimeType == webrtc.MimeTypeOpus {
++			go rtc.DrainSenderRTCP(sender)
++			go publishSilentAudioTrack(ctx, pc, track, logFn)
++			return
++		}
++	}
++}
++
++func publishSilentAudioTrack(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackLocalStaticRTP, logFn func(string, ...any)) {
++	ticker := time.NewTicker(opusFramePeriod)
++	defer ticker.Stop()
++
++	sequence := rtp.NewRandomSequencer()
++	// A 20 ms mono Opus frame encoded from digitally generated silence.
++	packet := rtp.Packet{
++		Header:  rtp.Header{Version: 2, Timestamp: rand.Uint32()},
++		Payload: []byte{0x48, 0x07, 0xc9, 0x72, 0x27, 0xe1, 0x44, 0xea, 0x50},
++	}
++	publishing := false
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++			switch pc.ConnectionState() {
++			case webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateFailed:
++				return
++			case webrtc.PeerConnectionStateConnected:
++				packet.SequenceNumber = sequence.NextSequenceNumber()
++				if err := track.WriteRTP(&packet); err == nil && !publishing {
++					publishing = true
++					logFn("telemost-joiner: silent audio track publishing")
++				}
++			}
++			packet.Timestamp += opusTimestampStep
++		}
++	}
++}
+diff --git a/relay/pion/headless-joiner-common/telemost_joiner.go b/relay/pion/headless-joiner-common/telemost_joiner.go
+index 7e6d226..7dc2352 100644
+--- a/relay/pion/headless-joiner-common/telemost_joiner.go
++++ b/relay/pion/headless-joiner-common/telemost_joiner.go
+@@ -28,6 +28,26 @@ const (
+ 	TmPingPeriod = 5 * time.Second
+ )
+ 
++// A signaling attempt retires its callbacks before the runner can reconnect.
++type telemostAttempt struct {
++	ctx       context.Context
++	ws        *websocket.Conn
++	callbacks sync.Mutex
++}
++
++func (a *telemostAttempt) notify(fn func()) {
++	a.callbacks.Lock()
++	defer a.callbacks.Unlock()
++	if a.ctx.Err() == nil {
++		fn()
++	}
++}
++
++func (a *telemostAttempt) waitForCallbacks() {
++	a.callbacks.Lock()
++	a.callbacks.Unlock()
++}
++
+ type TelemostHeadlessJoiner struct {
+ 	logFn       func(string, ...any)
+ 	OnConnected func(tunnel.DataTunnel)
+@@ -38,6 +58,7 @@ type TelemostHeadlessJoiner struct {
+ 	// candidate is added to Pion's PeerConnection.
+ 	OnRemoteCandidate func(target int, candidateOrSDP string)
+ 	ResolveFn         ResolveFunc
++	DialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+ 	Status            StatusEmitter
+ 	PCConfig          PeerConnectionConfigurer
+ 	AddTracks         AddTunnelTracksFunc
+@@ -46,11 +67,13 @@ type TelemostHeadlessJoiner struct {
+ 	joinLink    string
+ 	displayName string
+ 
+-	ws   *websocket.Conn
+-	wsMu sync.Mutex
++	// wsMu protects the current signaling connection and its published VP8 tunnel.
++	ws        *websocket.Conn
++	wsMu      sync.Mutex
++	wsWriteMu sync.Mutex
+ 
+ 	subPC        *webrtc.PeerConnection
+-	subSeq       int
++	subSeq       atomic.Int32
+ 	subRemoteSet bool
+ 	subPending   []webrtc.ICECandidateInit
+ 
+@@ -59,13 +82,13 @@ type TelemostHeadlessJoiner struct {
+ 	pubRemoteSet bool
+ 	pubPending   []webrtc.ICECandidateInit
+ 
+-	sampleTrack *webrtc.TrackLocalStaticSample
+-	vp8tunnel   *rtc.VP8DataTunnel
+-	obf         *tunnel.TunnelObfuscator
+-	vp8FPS      int
+-	vp8Batch    int
+-	reliable    bool
+-	dualTrack   bool
++	vp8tunnel          *rtc.VP8DataTunnel
++	obf                *tunnel.TunnelObfuscator
++	vp8FPS             int
++	vp8Batch           int
++	reliable           bool
++	dualTrack          bool
++	publishSilentAudio bool
+ 
+ 	httpClient *http.Client
+ 	instanceID string
+@@ -78,8 +101,10 @@ type TelemostHeadlessJoiner struct {
+ 	iceServers          []webrtc.ICEServer
+ 	stateCheckIntervalS int
+ 
+-	closeMu sync.Mutex
+-	closed  bool
++	closeMu   sync.Mutex
++	closed    bool
++	ctx       context.Context
++	ctxCancel context.CancelFunc
+ 
+ 	stopCh           chan struct{}
+ 	stopOnce         sync.Once
+@@ -109,17 +134,50 @@ func NewTelemostHeadlessJoiner(logFn func(string, ...any), resolveFn ResolveFunc
+ }
+ 
+ func (j *TelemostHeadlessJoiner) RunWithParams(jsonParams string) {
++	j.RunWithContext(context.Background(), jsonParams)
++}
++
++func (j *TelemostHeadlessJoiner) RunWithContext(ctx context.Context, jsonParams string) {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	runCtx, cancel := context.WithCancel(ctx)
++	j.closeMu.Lock()
++	if j.closed || j.ctx != nil || runCtx.Err() != nil {
++		j.closeMu.Unlock()
++		cancel()
++		return
++	}
++	j.ctx = runCtx
++	j.ctxCancel = cancel
++	j.closeMu.Unlock()
++
++	stopped := make(chan struct{})
++	go func() {
++		defer close(stopped)
++		<-runCtx.Done()
++		j.Close()
++	}()
++	defer func() {
++		cancel()
++		<-stopped
++		if j.httpClient != nil {
++			j.httpClient.CloseIdleConnections()
++		}
++	}()
++
+ 	var params struct {
+-		JoinLink    string `json:"joinLink"`
+-		DisplayName string `json:"displayName"`
+-		VP8FPS      int    `json:"vp8Fps"`
+-		VP8Batch    int    `json:"vp8Batch"`
+-		Reliable    bool   `json:"reliable"`
+-		DualTrack   bool   `json:"dualTrack"`
++		JoinLink           string `json:"joinLink"`
++		DisplayName        string `json:"displayName"`
++		VP8FPS             int    `json:"vp8Fps"`
++		VP8Batch           int    `json:"vp8Batch"`
++		Reliable           bool   `json:"reliable"`
++		DualTrack          bool   `json:"dualTrack"`
++		PublishSilentAudio bool   `json:"publishSilentAudio"`
+ 	}
+ 	if err := json.Unmarshal([]byte(jsonParams), &params); err != nil {
+-		j.logFn("telemost-joiner: failed to parse params: %v", err)
+-		j.Status.EmitStatusError("bad params: " + err.Error())
++		j.logFn("telemost-joiner: failed to parse params: %s", common.MaskError(err))
++		j.Status.EmitStatusError("bad params")
+ 		return
+ 	}
+ 	j.joinLink = params.JoinLink
+@@ -129,8 +187,8 @@ func (j *TelemostHeadlessJoiner) RunWithParams(jsonParams string) {
+ 	}
+ 	obf, err := tunnel.NewTunnelObfuscator(tunnel.DeriveSecretFromJoinLink(params.JoinLink))
+ 	if err != nil {
+-		j.logFn("telemost-joiner: obfuscator init failed: %v", err)
+-		j.Status.EmitStatusError("obfuscator init: " + err.Error())
++		j.logFn("telemost-joiner: obfuscator init failed: %s", common.MaskError(err))
++		j.Status.EmitStatusError("obfuscator init failed")
+ 		return
+ 	}
+ 	j.obf = obf
+@@ -138,17 +196,21 @@ func (j *TelemostHeadlessJoiner) RunWithParams(jsonParams string) {
+ 	j.vp8Batch = params.VP8Batch
+ 	j.reliable = params.Reliable
+ 	j.dualTrack = params.DualTrack
+-	j.logFn("telemost-joiner: link=%s name=%s vp8Fps=%d vp8Batch=%d dualTrack=%v localEpoch=0x%08x",
+-		j.joinLink, j.displayName, params.VP8FPS, params.VP8Batch, j.dualTrack, obf.LocalEpoch())
++	j.publishSilentAudio = params.PublishSilentAudio
++	j.logFn("telemost-joiner: name=%s vp8Fps=%d vp8Batch=%d dualTrack=%v localEpoch=0x%08x",
++		j.displayName, params.VP8FPS, params.VP8Batch, j.dualTrack, obf.LocalEpoch())
+ 
+ 	j.Status.EmitStatus(common.StatusConnecting)
+ 	if err := j.runOnce(); err != nil {
++		if j.isClosed() || runCtx.Err() != nil {
++			return
++		}
+ 		j.Status.EmitStatusError(err.Error())
+ 		return
+ 	}
+ 
+ 	for {
+-		if j.isClosed() {
++		if j.isClosed() || runCtx.Err() != nil {
+ 			return
+ 		}
+ 		j.Status.EmitStatus(common.StatusTunnelLost)
+@@ -157,13 +219,14 @@ func (j *TelemostHeadlessJoiner) RunWithParams(jsonParams string) {
+ 			return
+ 		}
+ 		j.reconnectAttempt.Add(1)
+-		if j.isClosed() {
++		if j.isClosed() || runCtx.Err() != nil {
+ 			return
+ 		}
++		j.instanceID = uuid.New().String()
+ 		j.logFn("telemost-joiner: reconnect attempt #%d", j.reconnectAttempt.Load())
+ 		j.Status.EmitStatus(common.StatusReconnecting)
+ 		if err := j.runOnce(); err != nil {
+-			j.logFn("telemost-joiner: %v, will retry", err)
++			j.logFn("telemost-joiner: %s, will retry", err.Error())
+ 		}
+ 	}
+ }
+@@ -183,19 +246,14 @@ func (j *TelemostHeadlessJoiner) waitBeforeRetry(attempt int) bool {
+ }
+ 
+ func (j *TelemostHeadlessJoiner) resetSessionState() {
+-	j.wsMu.Lock()
+-	j.ws = nil
+-	j.wsMu.Unlock()
+ 	j.subPC = nil
+-	j.subSeq = 0
++	j.subSeq.Store(0)
+ 	j.subRemoteSet = false
+ 	j.subPending = nil
+ 	j.pubPC = nil
+ 	j.pubSeq = 0
+ 	j.pubRemoteSet = false
+ 	j.pubPending = nil
+-	j.sampleTrack = nil
+-	j.vp8tunnel = nil
+ 	j.initBundleSent = false
+ 	j.boundMu.Lock()
+ 	j.boundPeers = nil
+@@ -203,24 +261,64 @@ func (j *TelemostHeadlessJoiner) resetSessionState() {
+ 	j.boundMu.Unlock()
+ }
+ 
++func (j *TelemostHeadlessJoiner) runtimeCtx() context.Context {
++	j.closeMu.Lock()
++	ctx := j.ctx
++	j.closeMu.Unlock()
++	if ctx == nil {
++		return context.Background()
++	}
++	return ctx
++}
++
++// Close signals the run loop and unblocks the signaling reader. The run loop
++// releases media and HTTP resources after the attempt has stopped.
+ func (j *TelemostHeadlessJoiner) Close() {
+ 	j.closeMu.Lock()
++	if j.closed {
++		j.closeMu.Unlock()
++		return
++	}
+ 	j.closed = true
++	cancel := j.ctxCancel
+ 	j.closeMu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
+ 	j.stopOnce.Do(func() { close(j.stopCh) })
++	if ws := j.currentWebSocket(); ws != nil {
++		_ = ws.Close()
++	}
++}
++
++func (j *TelemostHeadlessJoiner) attachWebSocket(ws *websocket.Conn) bool {
++	j.closeMu.Lock()
++	defer j.closeMu.Unlock()
++	if j.closed || (j.ctx != nil && j.ctx.Err() != nil) {
++		return false
++	}
++	j.wsMu.Lock()
++	j.ws = ws
++	j.wsMu.Unlock()
++	return true
++}
++
++func (j *TelemostHeadlessJoiner) disconnect(ws *websocket.Conn) {
+ 	j.wsMu.Lock()
+-	ws := j.ws
+ 	j.ws = nil
++	vp8 := j.vp8tunnel
++	j.vp8tunnel = nil
+ 	j.wsMu.Unlock()
++
+ 	common.CloseWS(ws)
+-	if j.vp8tunnel != nil {
+-		j.vp8tunnel.Stop()
++	if vp8 != nil {
++		vp8.Stop()
+ 	}
+ 	if j.subPC != nil {
+-		j.subPC.Close()
++		_ = j.subPC.Close()
+ 	}
+ 	if j.pubPC != nil {
+-		j.pubPC.Close()
++		_ = j.pubPC.Close()
+ 	}
+ }
+ 
+@@ -231,6 +329,12 @@ func (j *TelemostHeadlessJoiner) isClosed() bool {
+ }
+ 
+ func (j *TelemostHeadlessJoiner) tlsOptions() headless.TLSOptions {
++	if j.DialContext != nil {
++		return headless.TLSOptions{
++			InsecureSkipVerify: false,
++			DialContext:        j.DialContext,
++		}
++	}
+ 	return headless.TLSOptions{
+ 		InsecureSkipVerify: true,
+ 		DialContext:        resolvingDialContext(j.ResolveFn),
+@@ -252,11 +356,11 @@ func (j *TelemostHeadlessJoiner) apiClient() *tmapi.Client {
+ }
+ 
+ func (j *TelemostHeadlessJoiner) tmRequest(method, path string) ([]byte, int, error) {
+-	return j.apiClient().Do(method, path, nil)
++	return j.apiClient().DoWithContext(j.runtimeCtx(), method, path, nil)
+ }
+ 
+-func (j *TelemostHeadlessJoiner) requestStates() error {
+-	return j.apiClient().RequestStates(j.joinLink, j.peerID)
++func (j *TelemostHeadlessJoiner) requestStates(ctx context.Context) error {
++	return j.apiClient().RequestStatesContext(ctx, j.joinLink, j.peerID)
+ }
+ 
+ func (j *TelemostHeadlessJoiner) getConnection() error {
+@@ -267,14 +371,14 @@ func (j *TelemostHeadlessJoiner) getConnection() error {
+ 	}
+ 	connPath := "/conferences/" + confURL + "/connection?next_gen_media_platform_allowed=true&display_name=" + name + "&waiting_room_supported=true"
+ 
+-	j.logFn("telemost-joiner: getting connection for %s", j.joinLink)
++	j.logFn("telemost-joiner: getting connection")
+ 
+ 	responseBody, status, err := j.tmRequest("GET", connPath)
+ 	if err != nil {
+-		return fmt.Errorf("get connection: %w", err)
++		return fmt.Errorf("get connection failed: %s", common.MaskError(err))
+ 	}
+ 	if status != 200 {
+-		return fmt.Errorf("get connection: status %d: %s", status, string(responseBody))
++		return fmt.Errorf("get connection: status %d", status)
+ 	}
+ 
+ 	var initial struct {
+@@ -293,10 +397,16 @@ func (j *TelemostHeadlessJoiner) getConnection() error {
+ 		checkPath := "/conferences/" + confURL + "/waiting-rooms/check-access"
+ 		j.logFn("telemost-joiner: in waiting room, polling check-access every %dms...", interval)
+ 		for {
+-			time.Sleep(time.Duration(interval) * time.Millisecond)
++			select {
++			case <-j.stopCh:
++				return context.Canceled
++			case <-j.runtimeCtx().Done():
++				return context.Canceled
++			case <-time.After(time.Duration(interval) * time.Millisecond):
++			}
+ 			checkBody, checkStatus, checkErr := j.tmRequest("GET", checkPath)
+ 			if checkErr != nil {
+-				return fmt.Errorf("waiting room check-access: %w", checkErr)
++				return fmt.Errorf("waiting room check-access: %s", common.MaskError(checkErr))
+ 			}
+ 			if checkStatus != 200 {
+ 				return fmt.Errorf("waiting room check-access: status %d", checkStatus)
+@@ -312,10 +422,10 @@ func (j *TelemostHeadlessJoiner) getConnection() error {
+ 		}
+ 		responseBody, status, err = j.tmRequest("GET", connPath)
+ 		if err != nil {
+-			return fmt.Errorf("post-admit connection: %w", err)
++			return fmt.Errorf("post-admit connection: %s", common.MaskError(err))
+ 		}
+ 		if status != 200 {
+-			return fmt.Errorf("post-admit connection: status %d: %s", status, string(responseBody))
++			return fmt.Errorf("post-admit connection: status %d", status)
+ 		}
+ 	}
+ 
+@@ -332,7 +442,7 @@ func (j *TelemostHeadlessJoiner) getConnection() error {
+ 	}
+ 	json.Unmarshal(responseBody, &conn)
+ 	if conn.ClientConfig.MediaServerURL == "" {
+-		return fmt.Errorf("empty media_server_url: %s", string(responseBody))
++		return fmt.Errorf("empty media_server_url")
+ 	}
+ 
+ 	j.peerID = conn.PeerID
+@@ -361,12 +471,23 @@ func (j *TelemostHeadlessJoiner) getConnection() error {
+ 	return nil
+ }
+ 
+-func (j *TelemostHeadlessJoiner) wsSend(msg interface{}) {
++func (j *TelemostHeadlessJoiner) currentWebSocket() *websocket.Conn {
+ 	j.wsMu.Lock()
+ 	defer j.wsMu.Unlock()
+-	if j.ws != nil {
+-		j.ws.WriteJSON(msg)
++	return j.ws
++}
++
++func (j *TelemostHeadlessJoiner) wsSend(msg interface{}) {
++	j.sendOnWebSocket(j.currentWebSocket(), msg)
++}
++
++func (j *TelemostHeadlessJoiner) sendOnWebSocket(ws *websocket.Conn, msg interface{}) {
++	if ws == nil {
++		return
+ 	}
++	j.wsWriteMu.Lock()
++	defer j.wsWriteMu.Unlock()
++	_ = ws.WriteJSON(msg)
+ }
+ 
+ func (j *TelemostHeadlessJoiner) ack(uid string) {
+@@ -385,9 +506,9 @@ func (j *TelemostHeadlessJoiner) sendHello() {
+ 	j.wsSend(map[string]interface{}{
+ 		"uid": uuid.New().String(),
+ 		"hello": map[string]interface{}{
+-			"participantMeta":       map[string]interface{}{"name": j.displayName, "role": "SPEAKER", "description": "", "sendAudio": false, "sendVideo": true},
++			"participantMeta":       map[string]interface{}{"name": j.displayName, "role": "SPEAKER", "description": "", "sendAudio": j.publishSilentAudio, "sendVideo": true},
+ 			"participantAttributes": map[string]interface{}{"name": j.displayName, "role": "SPEAKER", "description": ""},
+-			"sendAudio":             false, "sendVideo": true, "sendSharing": false,
++			"sendAudio":             j.publishSilentAudio, "sendVideo": true, "sendSharing": false,
+ 			"participantId": j.peerID, "roomId": j.roomID,
+ 			"serviceName": j.serviceName, "credentials": j.credentials,
+ 			"capabilitiesOffer":   tmapi.CapabilitiesOffer,
+@@ -399,9 +520,9 @@ func (j *TelemostHeadlessJoiner) sendHello() {
+ 	j.logFn("telemost-joiner: -> hello")
+ }
+ 
+-func (j *TelemostHeadlessJoiner) sendICE(cand *webrtc.ICECandidate, target string, pcSeq int) {
++func (j *TelemostHeadlessJoiner) sendICE(ws *websocket.Conn, cand *webrtc.ICECandidate, target string, pcSeq int) {
+ 	candidate := cand.ToJSON()
+-	j.wsSend(map[string]interface{}{
++	j.sendOnWebSocket(ws, map[string]interface{}{
+ 		"uid": uuid.New().String(),
+ 		"webrtcIceCandidate": map[string]interface{}{
+ 			"candidate": candidate.Candidate, "sdpMid": *candidate.SDPMid,
+@@ -410,7 +531,8 @@ func (j *TelemostHeadlessJoiner) sendICE(cand *webrtc.ICECandidate, target strin
+ 	})
+ }
+ 
+-func (j *TelemostHeadlessJoiner) initPC() {
++func (j *TelemostHeadlessJoiner) initPC(attempt *telemostAttempt) {
++	ctx, ws := attempt.ctx, attempt.ws
+ 	config := webrtc.Configuration{ICEServers: j.iceServers}
+ 
+ 	newAPI := func() (*webrtc.API, error) {
+@@ -437,24 +559,28 @@ func (j *TelemostHeadlessJoiner) initPC() {
+ 
+ 	subPC.OnICECandidate(func(cand *webrtc.ICECandidate) {
+ 		if cand != nil {
+-			j.sendICE(cand, "SUBSCRIBER", j.subSeq)
++			j.sendICE(ws, cand, "SUBSCRIBER", int(j.subSeq.Load()))
+ 		}
+ 	})
+ 
+ 	subPC.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+ 		j.logFn("telemost-joiner: sub PC state: %s", state.String())
+-		if state == webrtc.PeerConnectionStateFailed && !j.isClosed() {
+-			j.logFn("telemost-joiner: ERROR: subscriber connection failed")
+-			j.Status.EmitStatusError("subscriber connection failed")
+-			go j.forceReconnect("subscriber connection failed")
++		if state == webrtc.PeerConnectionStateFailed {
++			j.forceReconnect(attempt, "subscriber connection failed")
+ 		}
+ 	})
+ 
+ 	subPC.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+ 		j.logFn("telemost-joiner: sub remote track: %s", track.Codec().MimeType)
+ 		go j.ReadTrackFn(track, func(frame []byte) {
+-			if j.vp8tunnel != nil {
+-				j.vp8tunnel.HandleFrame(frame)
++			j.wsMu.Lock()
++			vp8 := j.vp8tunnel
++			if j.ws != ws {
++				vp8 = nil
++			}
++			j.wsMu.Unlock()
++			if vp8 != nil && ctx.Err() == nil {
++				vp8.HandleFrame(frame)
+ 			}
+ 		}, j.logFn, "telemost-joiner")
+ 	})
+@@ -473,48 +599,70 @@ func (j *TelemostHeadlessJoiner) initPC() {
+ 	j.pubPC = pubPC
+ 	j.pubSeq = 1
+ 
+-	j.sampleTrack = j.AddTracks(pubPC, j.logFn, "telemost-joiner [pub]")
++	sampleTrack := j.AddTracks(pubPC, j.logFn, "telemost-joiner [pub]")
++	pubSeq := j.pubSeq
+ 
+ 	pubPC.OnICECandidate(func(cand *webrtc.ICECandidate) {
+ 		if cand != nil {
+-			j.sendICE(cand, "PUBLISHER", j.pubSeq)
++			j.sendICE(ws, cand, "PUBLISHER", pubSeq)
+ 		}
+ 	})
+ 
++	var mediaOnce sync.Once
+ 	pubPC.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+ 		j.logFn("telemost-joiner: pub PC state: %s", state.String())
+-		if state == webrtc.PeerConnectionStateFailed && !j.isClosed() {
+-			j.logFn("telemost-joiner: ERROR: publisher connection failed")
+-			j.Status.EmitStatusError("publisher connection failed")
+-			go j.forceReconnect("publisher connection failed")
++		if state == webrtc.PeerConnectionStateFailed {
++			j.forceReconnect(attempt, "publisher connection failed")
+ 		}
+-		if state == webrtc.PeerConnectionStateConnected && j.vp8tunnel == nil {
+-			j.reconnectAttempt.Store(0)
+-			j.logFn("telemost-joiner: === VP8 TUNNEL CONNECTED ===")
+-			j.Status.EmitStatus(common.StatusTunnelConnected)
+-			j.vp8tunnel = rtc.NewVP8DataTunnel(j.sampleTrack, j.obf, j.logFn)
+-			vp8tun := j.vp8tunnel
+-			vp8tun.Start(j.vp8FPS, j.vp8Batch)
+-			var active tunnel.DataTunnel = vp8tun
+-			if j.reliable {
+-				mt := rtc.NewMultiTrackTunnel([]*rtc.VP8DataTunnel{vp8tun})
+-				active = rtc.NewMultiTrackKCPTunnel(mt, j.logFn)
+-				j.logFn("telemost-joiner: per-track kcp reliability active over video tunnel")
+-			}
+-			if !j.configAck.acknowledged() {
+-				trackCount := 1
+-				if j.dualTrack {
+-					trackCount = 2
+-				}
+-				acked, cancel := j.configAck.arm()
+-				go tunnel.SendVP8ConfigUntilAcked(acked, cancel, j.stopCh, active,
+-					vp8tun.FPS(), vp8tun.Batch(), trackCount, j.logFn, "telemost-joiner")
+-				j.logFn("telemost-joiner: pushed vp8 config to creator fps=%d batch=%d", vp8tun.FPS(), vp8tun.Batch())
+-			}
+-			if j.OnConnected != nil {
+-				j.OnConnected(active)
+-			}
++		if state != webrtc.PeerConnectionStateConnected {
++			return
+ 		}
++		mediaOnce.Do(func() {
++			attempt.notify(func() {
++				if ctx.Err() != nil || j.currentWebSocket() != ws {
++					return
++				}
++				vp8tun := rtc.NewVP8DataTunnel(sampleTrack, j.obf, j.logFn)
++				vp8tun.Start(j.vp8FPS, j.vp8Batch)
++				var active tunnel.DataTunnel = vp8tun
++				if j.reliable {
++					mt := rtc.NewMultiTrackTunnel([]*rtc.VP8DataTunnel{vp8tun})
++					active = rtc.NewMultiTrackKCPTunnel(mt, j.logFn)
++					j.logFn("telemost-joiner: per-track kcp reliability active over video tunnel")
++				}
++				if ctx.Err() != nil {
++					vp8tun.Stop()
++					return
++				}
++				if j.OnConnected != nil {
++					j.OnConnected(active)
++				}
++				j.wsMu.Lock()
++				if j.ws != ws || ctx.Err() != nil {
++					j.wsMu.Unlock()
++					vp8tun.Stop()
++					return
++				}
++				j.vp8tunnel = vp8tun
++				j.wsMu.Unlock()
++				if j.publishSilentAudio {
++					startSilentAudio(ctx, pubPC, j.logFn)
++				}
++				j.reconnectAttempt.Store(0)
++				j.logFn("telemost-joiner: === VP8 TUNNEL CONNECTED ===")
++				j.Status.EmitStatus(common.StatusTunnelConnected)
++				if !j.configAck.acknowledged() {
++					trackCount := 1
++					if j.dualTrack {
++						trackCount = 2
++					}
++					acked, cancel := j.configAck.arm()
++					go tunnel.SendVP8ConfigUntilAcked(acked, cancel, ctx.Done(), active,
++						vp8tun.FPS(), vp8tun.Batch(), trackCount, j.logFn, "telemost-joiner")
++					j.logFn("telemost-joiner: pushed vp8 config to creator fps=%d batch=%d", vp8tun.FPS(), vp8tun.Batch())
++				}
++			})
++		})
+ 	})
+ 
+ 	j.logFn("telemost-joiner: sub+pub PCs created with %d ICE servers", len(j.iceServers))
+@@ -552,7 +700,7 @@ func (j *TelemostHeadlessJoiner) sendPubOffer() {
+ 	})
+ }
+ 
+-func (j *TelemostHeadlessJoiner) handlePubAnswer(sdp string) {
++func (j *TelemostHeadlessJoiner) handlePubAnswer(attempt *telemostAttempt, sdp string) {
+ 	if j.pubPC == nil {
+ 		return
+ 	}
+@@ -572,10 +720,10 @@ func (j *TelemostHeadlessJoiner) handlePubAnswer(sdp string) {
+ 		j.pubPC.AddICECandidate(candidate)
+ 	}
+ 	j.pubPending = nil
+-	j.sendInitBundle()
++	j.sendInitBundle(attempt)
+ }
+ 
+-func (j *TelemostHeadlessJoiner) sendInitBundle() {
++func (j *TelemostHeadlessJoiner) sendInitBundle(attempt *telemostAttempt) {
+ 	if j.initBundleSent {
+ 		return
+ 	}
+@@ -583,7 +731,7 @@ func (j *TelemostHeadlessJoiner) sendInitBundle() {
+ 	j.logFn("telemost-joiner: -> sdkCodecsInfo + updatePublisherTrackDescription")
+ 	j.wsSend(tmapi.SdkCodecsInfoMessage())
+ 	j.wsSend(tmapi.UpdatePublisherTrackDescriptionMessage(j.pubPC, "Microphone", "MacBook Pro Camera (0000:0001)"))
+-	j.sendStartupSlotsRamp()
++	j.sendStartupSlotsRamp(attempt)
+ }
+ 
+ func (j *TelemostHeadlessJoiner) nextSlotsKey() int {
+@@ -599,51 +747,39 @@ func (j *TelemostHeadlessJoiner) requestVideoSlots() {
+ 	j.wsSend(tmapi.SetSlotsMessage(key))
+ }
+ 
+-func (j *TelemostHeadlessJoiner) pollScreenshareSlots() {
++func (j *TelemostHeadlessJoiner) pollScreenshareSlots(attempt *telemostAttempt) {
+ 	for i := 0; i < 8; i++ {
+ 		select {
+-		case <-j.stopCh:
++		case <-attempt.ctx.Done():
+ 			return
+ 		case <-time.After(3 * time.Second):
+ 		}
+ 		j.logFn("telemost-joiner: -> setSlots re-request %d to bind screenshare", i+1)
+-		j.requestVideoSlots()
++		j.sendOnWebSocket(attempt.ws, tmapi.SetSlotsMessage(j.nextSlotsKey()))
+ 	}
+ }
+ 
+-func (j *TelemostHeadlessJoiner) forceReconnect(reason string) {
+-	j.reconnectAttempt.Store(0)
+-	oldPeerID := j.peerID
+-	j.logFn("telemost-joiner: forcing reconnect: %s", reason)
+-	if oldPeerID != "" {
+-		j.logFn("telemost-joiner: kicking self pid=%s to leave call cleanly", oldPeerID)
+-		confURL := url.QueryEscape(j.joinLink)
+-		_, status, err := j.tmRequest("POST", "/conferences/"+confURL+"/commands/kick?peer_id="+url.QueryEscape(oldPeerID)+"&with_ban=false")
+-		if err != nil || status >= 400 {
+-			j.logFn("telemost-joiner: self-kick failed: status=%d err=%v", status, err)
+-		}
+-	}
+-	j.instanceID = uuid.New().String()
+-	j.logFn("telemost-joiner: new instance-id=%s", j.instanceID)
+-	j.wsMu.Lock()
+-	ws := j.ws
+-	j.wsMu.Unlock()
+-	common.CloseWS(ws)
++func (j *TelemostHeadlessJoiner) forceReconnect(attempt *telemostAttempt, reason string) {
++	attempt.notify(func() {
++		j.logFn("telemost-joiner: forcing reconnect: %s", reason)
++		j.Status.EmitStatusError(reason)
++		_ = attempt.ws.Close()
++	})
+ }
+ 
+-func (j *TelemostHeadlessJoiner) sendStartupSlotsRamp() {
++func (j *TelemostHeadlessJoiner) sendStartupSlotsRamp(attempt *telemostAttempt) {
+ 	for i := 0; i < 4; i++ {
+ 		key := j.nextSlotsKey()
+ 		j.logFn("telemost-joiner: -> setSlots key=%d (startup %d/4)", key, i+1)
+ 		j.wsSend(tmapi.StartupSetSlotsMessage(i, key))
+ 	}
+ 	if j.dualTrack {
+-		go j.pollScreenshareSlots()
++		go j.pollScreenshareSlots(attempt)
+ 	}
+ }
+ 
+ func (j *TelemostHeadlessJoiner) handleSubOffer(sdp string, pcSeq int) {
+-	j.subSeq = pcSeq
++	j.subSeq.Store(int32(pcSeq))
+ 
+ 	if j.subPC == nil {
+ 		j.logFn("telemost-joiner: sub PC not ready for offer")
+@@ -684,7 +820,7 @@ func (j *TelemostHeadlessJoiner) handleSubOffer(sdp string, pcSeq int) {
+ 	j.sendPubOffer()
+ }
+ 
+-func (j *TelemostHeadlessJoiner) handleMessage(raw []byte) {
++func (j *TelemostHeadlessJoiner) handleMessage(attempt *telemostAttempt, raw []byte) {
+ 	var msg map[string]interface{}
+ 	if err := json.Unmarshal(raw, &msg); err != nil {
+ 		return
+@@ -697,7 +833,7 @@ func (j *TelemostHeadlessJoiner) handleMessage(raw []byte) {
+ 			j.parseICEServersFromHello(sh)
+ 		}
+ 		j.ack(uid)
+-		j.initPC()
++		j.initPC(attempt)
+ 		return
+ 	}
+ 
+@@ -715,7 +851,7 @@ func (j *TelemostHeadlessJoiner) handleMessage(raw []byte) {
+ 		paMap, _ := pa.(map[string]interface{})
+ 		sdp, _ := paMap["sdp"].(string)
+ 		j.logFn("telemost-joiner: <- publisherSdpAnswer %d bytes", len(sdp))
+-		j.handlePubAnswer(sdp)
++		j.handlePubAnswer(attempt, sdp)
+ 		return
+ 	}
+ 
+@@ -937,51 +1073,73 @@ func (j *TelemostHeadlessJoiner) connectAndRun() {
+ 	}
+ 
+ 	hostname := parsed.Hostname()
+-	resolvedIP, err := j.ResolveFn(hostname)
+-	if err != nil {
+-		j.logFn("telemost-joiner: ERROR: DNS resolve failed: %s", common.MaskError(err))
+-		j.Status.EmitStatusError("DNS resolve failed")
+-		return
++	var dialer *websocket.Dialer
++	if j.DialContext != nil {
++		dialer = headless.ChromeWindows.WebSocketDialer(headless.TLSOptions{
++			ServerName:         hostname,
++			InsecureSkipVerify: false,
++			DialContext:        j.DialContext,
++		})
++	} else {
++		resolvedIP, err := j.ResolveFn(hostname)
++		if err != nil {
++			j.logFn("telemost-joiner: ERROR: DNS resolve failed: %s", common.MaskError(err))
++			j.Status.EmitStatusError("DNS resolve failed")
++			return
++		}
++		j.logFn("telemost-joiner: resolved %s -> %s", common.MaskAddr(hostname), common.MaskAddr(resolvedIP))
++
++		dialer = headless.ChromeWindows.WebSocketDialer(headless.TLSOptions{
++			ServerName:         hostname,
++			InsecureSkipVerify: true,
++			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
++				_, port, _ := net.SplitHostPort(addr)
++				d := headless.ChromeDialer()
++				d.Timeout = 10 * time.Second
++				return d.DialContext(ctx, network, resolvedIP+":"+port)
++			},
++		})
+ 	}
+-	j.logFn("telemost-joiner: resolved %s -> %s", common.MaskAddr(hostname), common.MaskAddr(resolvedIP))
+ 
+ 	wsHeader := headless.ChromeWindows.Headers(headless.DestWebSocket)
+ 	wsHeader.Set("Origin", TmOrigin)
+ 
+-	j.logFn("telemost-joiner: connecting to %s", j.mediaURL)
+-	dialer := headless.ChromeWindows.WebSocketDialer(headless.TLSOptions{
+-		ServerName:         hostname,
+-		InsecureSkipVerify: true,
+-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+-			_, port, _ := net.SplitHostPort(addr)
+-			dialer := headless.ChromeDialer()
+-			dialer.Timeout = 10 * time.Second
+-			return dialer.DialContext(ctx, network, resolvedIP+":"+port)
+-		},
+-	})
++	j.logFn("telemost-joiner: connecting to media server")
+ 	dialer.HandshakeTimeout = 10 * time.Second
+ 	dialer.WriteBufferSize = 65536
+ 
+-	ws, _, err := dialer.Dial(j.mediaURL, wsHeader)
++	ws, _, err := dialer.DialContext(j.runtimeCtx(), j.mediaURL, wsHeader)
+ 	if err != nil {
+ 		j.logFn("telemost-joiner: ERROR: ws connect: %s", common.MaskError(err))
+ 		j.Status.EmitStatusError("ws connect failed")
+ 		return
+ 	}
+-	j.wsMu.Lock()
+-	j.ws = ws
+-	j.wsMu.Unlock()
++	if !j.attachWebSocket(ws) {
++		_ = ws.Close()
++		return
++	}
++	defer j.disconnect(ws)
++	attemptCtx, stopAttempt := context.WithCancel(j.runtimeCtx())
++	attempt := &telemostAttempt{ctx: attemptCtx, ws: ws}
++	var keepalive sync.WaitGroup
++	defer func() {
++		stopAttempt()
++		_ = ws.Close()
++		keepalive.Wait()
++		attempt.waitForCallbacks()
++	}()
+ 	j.logFn("telemost-joiner: ws connected")
+ 
+ 	j.sendHello()
+ 
+-	stopPing := make(chan struct{})
++	keepalive.Add(2)
+ 	go func() {
++		defer keepalive.Done()
+ 		ticker := time.NewTicker(TmPingPeriod)
+ 		defer ticker.Stop()
+ 		for {
+ 			select {
+-			case <-stopPing:
++			case <-attemptCtx.Done():
+ 				return
+ 			case <-ticker.C:
+ 				j.wsSend(map[string]interface{}{"uid": uuid.New().String(), "ping": map[string]interface{}{}})
+@@ -989,24 +1147,24 @@ func (j *TelemostHeadlessJoiner) connectAndRun() {
+ 		}
+ 	}()
+ 
+-	stopStateKeepalive := make(chan struct{})
+ 	go func() {
++		defer keepalive.Done()
+ 		interval := j.stateCheckIntervalS
+ 		if interval <= 0 {
+ 			interval = 30
+ 		}
+-		if err := j.requestStates(); err != nil {
+-			j.logFn("telemost-joiner: initial request-states: %v", err)
++		if err := j.requestStates(attemptCtx); err != nil {
++			j.logFn("telemost-joiner: initial request-states: %s", common.MaskError(err))
+ 		}
+ 		ticker := time.NewTicker(time.Duration(interval) * time.Second)
+ 		defer ticker.Stop()
+ 		for {
+ 			select {
+-			case <-stopStateKeepalive:
++			case <-attemptCtx.Done():
+ 				return
+ 			case <-ticker.C:
+-				if err := j.requestStates(); err != nil {
+-					j.logFn("telemost-joiner: request-states: %v", err)
++				if err := j.requestStates(attemptCtx); err != nil {
++					j.logFn("telemost-joiner: request-states: %s", common.MaskError(err))
+ 				}
+ 			}
+ 		}
+@@ -1018,19 +1176,8 @@ func (j *TelemostHeadlessJoiner) connectAndRun() {
+ 			j.logFn("telemost-joiner: ws read error: %s", common.MaskError(err))
+ 			break
+ 		}
+-		j.handleMessage(raw)
++		j.handleMessage(attempt, raw)
+ 	}
+ 
+-	close(stopPing)
+-	close(stopStateKeepalive)
+-	if j.vp8tunnel != nil {
+-		j.vp8tunnel.Stop()
+-	}
+-	if j.subPC != nil {
+-		j.subPC.Close()
+-	}
+-	if j.pubPC != nil {
+-		j.pubPC.Close()
+-	}
+ 	j.logFn("telemost-joiner: disconnected")
+ }
+diff --git a/relay/pion/headless-joiner-common/telemost_shutdown_test.go b/relay/pion/headless-joiner-common/telemost_shutdown_test.go
+new file mode 100644
+index 0000000..97581fc
+--- /dev/null
++++ b/relay/pion/headless-joiner-common/telemost_shutdown_test.go
+@@ -0,0 +1,79 @@
++package joiner
++
++import (
++	"context"
++	"testing"
++
++	"github.com/kulikov0/headless-client/webrtc"
++	"github.com/kulikov0/headless-client/websocket"
++)
++
++func TestTelemostCloseSignalsRunnerWithoutClosingItsPeer(t *testing.T) {
++	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = pc.Close() })
++	joiner := &TelemostHeadlessJoiner{
++		subPC:  pc,
++		stopCh: make(chan struct{}),
++	}
++
++	joiner.Close()
++	joiner.Close()
++
++	select {
++	case <-joiner.stopCh:
++	default:
++		t.Fatal("Close did not signal the runner")
++	}
++	if pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
++		t.Fatal("Close released media owned by the runner")
++	}
++	joiner.disconnect(nil)
++	if pc.ConnectionState() != webrtc.PeerConnectionStateClosed {
++		t.Fatal("runner did not release its media")
++	}
++}
++
++func TestTelemostCloseRejectsLateSignalingConnection(t *testing.T) {
++	joiner := &TelemostHeadlessJoiner{stopCh: make(chan struct{})}
++	joiner.Close()
++
++	if joiner.attachWebSocket(new(websocket.Conn)) {
++		t.Fatal("accepted a signaling connection after shutdown")
++	}
++	if joiner.currentWebSocket() != nil {
++		t.Fatal("late signaling connection was published")
++	}
++}
++
++func TestTelemostAttemptRetiresCallbacksBeforeReconnect(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	attempt := &telemostAttempt{ctx: ctx}
++	entered := make(chan struct{})
++	release := make(chan struct{})
++	defer close(release)
++	callbackDone := make(chan struct{})
++	go func() {
++		defer close(callbackDone)
++		attempt.notify(func() {
++			close(entered)
++			<-release
++		})
++	}()
++	<-entered
++
++	cancel()
++
++	if attempt.callbacks.TryLock() {
++		attempt.callbacks.Unlock()
++		t.Error("teardown could pass an in-flight callback")
++	}
++	// Let the running callback finish before checking a later one.
++	release <- struct{}{}
++	attempt.waitForCallbacks()
++	<-callbackDone
++	attempt.notify(func() { t.Error("notified after retiring the attempt") })
++}
+diff --git a/relay/telemost/api.go b/relay/telemost/api.go
+index 914bf32..ebc4351 100644
+--- a/relay/telemost/api.go
++++ b/relay/telemost/api.go
+@@ -1,6 +1,7 @@
+ package telemost
+ 
+ import (
++	"context"
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
+@@ -188,12 +189,19 @@ func BriefJSON(v interface{}) string {
+ }
+ 
+ func (c *Client) Do(method, path string, body interface{}) ([]byte, int, error) {
++	return c.DoWithContext(context.Background(), method, path, body)
++}
++
++func (c *Client) DoWithContext(ctx context.Context, method, path string, body interface{}) ([]byte, int, error) {
++	if ctx == nil {
++		ctx = context.Background()
++	}
+ 	var bodyReader io.Reader
+ 	if body != nil {
+ 		data, _ := json.Marshal(body)
+ 		bodyReader = strings.NewReader(string(data))
+ 	}
+-	req, err := http.NewRequest(method, APIBase+path, bodyReader)
++	req, err := http.NewRequestWithContext(ctx, method, APIBase+path, bodyReader)
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+@@ -231,13 +239,17 @@ func (c *Client) Do(method, path string, body interface{}) ([]byte, int, error)
+ }
+ 
+ func (c *Client) RequestStates(joinURI, peerID string) error {
++	return c.RequestStatesContext(context.Background(), joinURI, peerID)
++}
++
++func (c *Client) RequestStatesContext(ctx context.Context, joinURI, peerID string) error {
+ 	confURL := url.QueryEscape(joinURI)
+ 	body := map[string]interface{}{
+ 		"peers":       []map[string]string{{"peer_id": peerID}},
+ 		"permissions": map[string]interface{}{},
+ 		"conference":  map[string]interface{}{"version": -1},
+ 	}
+-	r, status, err := c.Do("POST", "/conferences/"+confURL+"/request-states", body)
++	r, status, err := c.DoWithContext(ctx, "POST", "/conferences/"+confURL+"/request-states", body)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/relay/tunnel/rtc/multi_track_kcp_flow_test.go b/relay/tunnel/rtc/multi_track_kcp_flow_test.go
+new file mode 100644
+index 0000000..ae2cbfb
+--- /dev/null
++++ b/relay/tunnel/rtc/multi_track_kcp_flow_test.go
+@@ -0,0 +1,86 @@
++package rtc
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"whitelist-bypass/relay/tunnel"
++)
++
++const (
++	serviceDataFrame  = 0x23
++	serviceCloseFrame = 0x24
++)
++
++func newFlowTestCarrier(t *testing.T) (*MultiTrackKCPTunnel, *VP8DataTunnel) {
++	t.Helper()
++	track := NewVP8DataTunnel(nil, nil, nil)
++	carrier := NewMultiTrackKCPTunnel(NewMultiTrackTunnel([]*VP8DataTunnel{track}), nil)
++	carrier.SetStreamFrameTypes(serviceDataFrame, serviceCloseFrame)
++	t.Cleanup(carrier.Stop)
++	return carrier, track
++}
++
++func TestConfiguredDataWaitsForWindowAndHonorsDeadline(t *testing.T) {
++	carrier, _ := newFlowTestCarrier(t)
++	frame := tunnel.EncodeFrame(1, serviceDataFrame, []byte("one segment"))
++	session := carrier.sessions[0]
++	limit := int(carrier.currentWindow.Load()) * kcpWaitSndFactor
++	for i := 0; i < limit; i++ {
++		session.trySend(context.Background(), frame, 0)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
++	defer cancel()
++
++	err := carrier.SendDataContext(ctx, frame)
++
++	if !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("send = %v, want deadline at full window", err)
++	}
++	if pending := session.waitSnd(); pending != limit {
++		t.Errorf("pending = %d, want %d", pending, limit)
++	}
++}
++
++func TestCancelledWriteDoesNotEnterKCP(t *testing.T) {
++	carrier, _ := newFlowTestCarrier(t)
++	session := carrier.sessions[0]
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	frame := tunnel.EncodeFrame(1, serviceDataFrame, []byte("cancelled"))
++
++	sent := session.trySend(ctx, frame, 0)
++
++	if sent || session.waitSnd() != 0 {
++		t.Error("cancelled data was admitted")
++	}
++}
++
++func TestConfiguredCloseReleasesBothStreamPins(t *testing.T) {
++	sender, track := newFlowTestCarrier(t)
++	peer, _ := newFlowTestCarrier(t)
++	const stream = 3
++	frame := tunnel.EncodeFrame(stream, serviceDataFrame, nil)
++	sender.SendData(frame)
++	peer.SendData(frame)
++
++	sender.SendData(tunnel.EncodeFrame(stream, serviceCloseFrame, nil))
++	timeout := time.After(time.Second)
++	for {
++		if _, pinned := peer.connPin[stream]; !pinned {
++			break
++		}
++		select {
++		case segment := <-track.sendQueue:
++			peer.InjectSegment(segment)
++		case <-timeout:
++			t.Fatal("peer kept a pin after receiving close")
++		}
++	}
++
++	if _, pinned := sender.connPin[stream]; pinned {
++		t.Error("sender kept a pin for the closed stream")
++	}
++}
+diff --git a/relay/tunnel/rtc/kcp_conversation_test.go b/relay/tunnel/rtc/kcp_conversation_test.go
+new file mode 100644
+index 0000000..6ddbc47
+--- /dev/null
++++ b/relay/tunnel/rtc/kcp_conversation_test.go
+@@ -0,0 +1,133 @@
++package rtc
++
++import (
++	"context"
++	"errors"
++	"io"
++	"slices"
++	"testing"
++	"time"
++
++	"whitelist-bypass/relay/tunnel"
++)
++
++func testConversationCarrier(t *testing.T) (*MultiTrackKCPTunnel, *VP8DataTunnel) {
++	t.Helper()
++	sub := &VP8DataTunnel{sendQueue: make(chan []byte, 256), fps: 24, batch: 1}
++	carrier := NewMultiTrackKCPTunnel(NewMultiTrackTunnel([]*VP8DataTunnel{sub}), nil)
++	t.Cleanup(carrier.StopLayer)
++	return carrier, sub
++}
++
++func requireConversationSegment(t *testing.T, queue <-chan []byte) []byte {
++	t.Helper()
++	select {
++	case segment := <-queue:
++		return segment
++	case <-time.After(time.Second):
++		t.Fatal("no outgoing conversation segment")
++		return nil
++	}
++}
++
++func TestConversationRotationRejectsQueuedOldSegments(t *testing.T) {
++	sender, carrier := testConversationCarrier(t)
++	receiver, _ := testConversationCarrier(t)
++	var delivered []string
++	receiver.SetOnData(func(frame []byte) {
++		tunnel.DecodeFrames(frame, func(_ uint32, _ byte, body []byte) {
++			delivered = append(delivered, string(body))
++		})
++	})
++	sender.SendData(tunnel.EncodeFrame(1, tunnel.MsgData, []byte("initial")))
++	initial := requireConversationSegment(t, carrier.sendQueue)
++	receiver.InjectSegment(initial)
++
++	const rotated uint32 = 0x92345600
++	if !sender.RotateConversation(rotated) || !receiver.RotateConversation(rotated) {
++		t.Fatal("fresh negotiated conversation was rejected")
++	}
++	receiver.InjectSegment(initial)
++	if receiver.RotateConversation(rotated) || receiver.RotateConversation(kcpConvBase) {
++		t.Fatal("duplicate or legacy conversation was accepted")
++	}
++	sender.SendData(tunnel.EncodeFrame(1, tunnel.MsgData, []byte("restarted")))
++	receiver.InjectSegment(requireConversationSegment(t, carrier.sendQueue))
++
++	if !slices.Equal(delivered, []string{"initial", "restarted"}) {
++		t.Fatalf("unexpected delivery after rotation: %v", delivered)
++	}
++}
++
++type observedCarrierWait struct {
++	context.Context
++	waiting chan struct{}
++}
++
++func (w observedCarrierWait) Done() <-chan struct{} {
++	select {
++	case w.waiting <- struct{}{}:
++	default:
++	}
++	return w.Context.Done()
++}
++
++func TestConversationRotationReleasesBackpressuredWriter(t *testing.T) {
++	carrier, _ := testConversationCarrier(t)
++	frame := tunnel.EncodeFrame(1, tunnel.MsgData, []byte("pending"))
++	for range kcpWindowFloor * kcpWaitSndFactor {
++		carrier.SendData(frame)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	waiting := make(chan struct{}, 1)
++	result := make(chan error, 1)
++	go func() { result <- carrier.SendDataContext(observedCarrierWait{ctx, waiting}, frame) }()
++	select {
++	case <-waiting:
++	case <-ctx.Done():
++		t.Fatal("writer did not reach KCP backpressure")
++	}
++
++	if !carrier.RotateConversation(0x92345600) {
++		t.Fatal("fresh negotiated conversation was rejected")
++	}
++
++	if err := <-result; !errors.Is(err, io.ErrClosedPipe) {
++		t.Fatalf("retired writer returned %v, want closed pipe", err)
++	}
++	if err := carrier.SendDataContext(ctx, frame); err != nil {
++		t.Fatalf("fresh conversation cannot write: %v", err)
++	}
++}
++
++func TestConversationRawControlReachesReceiverWhileStreamDeliveryIsBlocked(t *testing.T) {
++	sender, carrier := testConversationCarrier(t)
++	receiver, _ := testConversationCarrier(t)
++	blocked := make(chan struct{}, 1)
++	release := make(chan struct{})
++	defer close(release)
++	receiver.SetOnData(func([]byte) {
++		select {
++		case blocked <- struct{}{}:
++		default:
++		}
++		<-release
++	})
++	rawDelivered := make(chan struct{})
++	receiver.SetOnRawData(func([]byte) { close(rawDelivered) })
++	sender.SendData(tunnel.EncodeFrame(1, tunnel.MsgData, []byte("old stream")))
++	segment := requireConversationSegment(t, carrier.sendQueue)
++
++	go func() {
++		receiver.handleDecodedSegment(segment)
++		<-blocked
++		receiver.handleDecodedSegment([]byte{kcpChannelRaw, 1})
++	}()
++
++	select {
++	case <-rawDelivered:
++	case <-time.After(100 * time.Millisecond):
++		t.Fatal("raw control was blocked behind reliable delivery on the same media reader")
++	}
++}
+diff --git a/relay/tunnel/rtc/multi_track_kcp_tunnel.go b/relay/tunnel/rtc/multi_track_kcp_tunnel.go
+index 6f759fa..d6f0237 100644
+--- a/relay/tunnel/rtc/multi_track_kcp_tunnel.go
++++ b/relay/tunnel/rtc/multi_track_kcp_tunnel.go
+@@ -1,7 +1,10 @@
+ package rtc
+ 
+ import (
++	"bytes"
++	"context"
+ 	"encoding/binary"
++	"io"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -17,11 +20,11 @@ const (
+ 	kcpUpdateInterval     = 10 * time.Millisecond
+ 	kcpIdleUpdateInterval = 500 * time.Millisecond
+ 	kcpIdleAfterTicks     = 50
+-	// One KCP segment must ride in a single RTP packet so a dropped packet
+-	// loses only its own frame, not a two-packet frame that readVP8Track
+-	// would discard whole. 1200 RTP budget - 1 VP8 descriptor - interframe
+-	// header - 24 XChaCha20 nonce - 16 Poly1305 tag - 1 channel tag.
+-	kcpSegmentMTU     = 1200 - 1 - tunnel.InterframeHdrLen - 24 - 16 - 1
++	// Fit one KCP segment in one RTP packet. Pion subtracts the fixed
++	// 12-byte RTP header from its 1200-byte packetizer budget. A VP8
++	// payload descriptor with a long PictureID takes another 4 bytes.
++	// Reserve the interframe header, AEAD nonce and tag, and channel tag.
++	kcpSegmentMTU     = 1200 - 12 - 4 - tunnel.InterframeHdrLen - 24 - 16 - 1
+ 	kcpReceiveBufSize = 128 * 1024
+ 	kcpStatsEvery     = 500
+ 
+@@ -59,6 +62,7 @@ type trackKCPSession struct {
+ 	kcpMu   sync.Mutex
+ 	kcp     *kcp.KCP
+ 	recvBuf []byte
++	retired chan struct{}
+ }
+ 
+ func newTrackKCPSession(parent *MultiTrackKCPTunnel, vp8 *VP8DataTunnel, conv uint32, window int) *trackKCPSession {
+@@ -67,6 +71,7 @@ func newTrackKCPSession(parent *MultiTrackKCPTunnel, vp8 *VP8DataTunnel, conv ui
+ 		vp8:     vp8,
+ 		parent:  parent,
+ 		recvBuf: make([]byte, kcpReceiveBufSize),
++		retired: make(chan struct{}),
+ 	}
+ 	session.kcp = kcp.NewKCP(conv, func(buf []byte, size int) {
+ 		if size <= 0 {
+@@ -92,10 +97,25 @@ func (s *trackKCPSession) setWindow(window int) {
+ 	s.kcpMu.Unlock()
+ }
+ 
+-func (s *trackKCPSession) send(frame []byte) {
++func (s *trackKCPSession) trySend(ctx context.Context, frame []byte, limit int) bool {
+ 	s.kcpMu.Lock()
++	defer s.kcpMu.Unlock()
++	select {
++	case <-s.retired:
++		return false
++	default:
++	}
++	if ctx.Err() != nil || limit > 0 && s.kcp.WaitSnd() >= limit {
++		return false
++	}
+ 	s.kcp.Send(frame)
+ 	s.kcp.Update()
++	return true
++}
++
++func (s *trackKCPSession) retire() {
++	s.kcpMu.Lock()
++	close(s.retired)
+ 	s.kcpMu.Unlock()
+ }
+ 
+@@ -125,7 +145,11 @@ func (s *trackKCPSession) input(segment []byte) [][]byte {
+ 
+ func (s *trackKCPSession) update() {
+ 	s.kcpMu.Lock()
+-	s.kcp.Update()
++	select {
++	case <-s.retired:
++	default:
++		s.kcp.Update()
++	}
+ 	s.kcpMu.Unlock()
+ }
+ 
+@@ -140,12 +164,18 @@ type MultiTrackKCPTunnel struct {
+ 	mt    *MultiTrackTunnel
+ 	logFn func(string, ...any)
+ 
+-	mu       sync.Mutex
+-	sessions []*trackKCPSession
+-	convMap  map[uint32]*trackKCPSession
+-	connPin  map[uint32]int
+-	onData   func([]byte)
+-	onClose  func()
++	mu              sync.Mutex
++	deliveryMu      sync.Mutex
++	convBase        uint32
++	sessions        []*trackKCPSession
++	convMap         map[uint32]*trackKCPSession
++	connPin         map[uint32]int
++	streamDataType  byte
++	streamCloseType byte
++	onData          func([]byte)
++	onRawData       func([]byte)
++	reliableInput   chan []byte
++	onClose         func()
+ 
+ 	stopCh   chan struct{}
+ 	stopOnce sync.Once
+@@ -164,12 +194,15 @@ type MultiTrackKCPTunnel struct {
+ 
+ func NewMultiTrackKCPTunnel(mt *MultiTrackTunnel, logFn func(string, ...any)) *MultiTrackKCPTunnel {
+ 	t := &MultiTrackKCPTunnel{
+-		mt:      mt,
+-		logFn:   logFn,
+-		convMap: make(map[uint32]*trackKCPSession),
+-		connPin: make(map[uint32]int),
+-		stopCh:  make(chan struct{}),
+-		nudge:   make(chan struct{}, 1),
++		mt:              mt,
++		logFn:           logFn,
++		convBase:        kcpConvBase,
++		convMap:         make(map[uint32]*trackKCPSession),
++		connPin:         make(map[uint32]int),
++		streamDataType:  tunnel.MsgData,
++		streamCloseType: tunnel.MsgClose,
++		stopCh:          make(chan struct{}),
++		nudge:           make(chan struct{}, 1),
+ 	}
+ 	subs := mt.SubTunnels()
+ 	window := kcpWindowFloor
+@@ -192,23 +225,73 @@ func NewMultiTrackKCPTunnel(mt *MultiTrackTunnel, logFn func(string, ...any)) *M
+ 	return t
+ }
+ 
++// SetStreamFrameTypes selects the data and full-close frame types for this carrier.
++func (t *MultiTrackKCPTunnel) SetStreamFrameTypes(dataType, closeType byte) {
++	t.mu.Lock()
++	t.streamDataType = dataType
++	t.streamCloseType = closeType
++	t.mu.Unlock()
++}
++
++// RotateConversation installs a negotiated conversation with empty sequence windows.
++// Call only after authenticating the peer, from outside the reliable-data callback.
++// The high bit reserves a separate namespace and the low byte is the track index.
++func (t *MultiTrackKCPTunnel) RotateConversation(base uint32) bool {
++	if base&0x800000ff != 0x80000000 {
++		return false
++	}
++	t.deliveryMu.Lock()
++	defer t.deliveryMu.Unlock()
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	select {
++	case <-t.stopCh:
++		return false
++	default:
++	}
++	if t.convBase == base || len(t.sessions) == 0 || len(t.sessions) > 256 {
++		return false
++	}
++	window := int(t.currentWindow.Load())
++	clear(t.connPin)
++	clear(t.convMap)
++	for i, old := range t.sessions {
++		old.retire()
++		conv := base + uint32(i)
++		session := newTrackKCPSession(t, old.vp8, conv, window)
++		t.sessions[i] = session
++		t.convMap[conv] = session
++	}
++	t.convBase = base
++	t.wake()
++	return true
++}
++
+ func (t *MultiTrackKCPTunnel) SendData(frame []byte) {
++	_ = t.SendDataContext(context.Background(), frame)
++}
++
++// SendDataContext sends a frame or releases a backpressured write on cancellation.
++func (t *MultiTrackKCPTunnel) SendDataContext(ctx context.Context, frame []byte) error {
+ 	if len(frame) < 9 {
+-		return
++		return nil
++	}
++	if err := ctx.Err(); err != nil {
++		return err
+ 	}
+ 	connID := binary.BigEndian.Uint32(frame[4:8])
+ 	msgType := frame[8]
+ 
+ 	if msgType == tunnel.MsgUDP || msgType == tunnel.MsgUDPReply {
+ 		t.sendRaw(connID, frame)
+-		return
++		return nil
+ 	}
+ 	t.wake()
+ 
+ 	t.mu.Lock()
+ 	if len(t.sessions) == 0 {
+ 		t.mu.Unlock()
+-		return
++		return io.ErrClosedPipe
+ 	}
+ 	index, pinned := t.connPin[connID]
+ 	if !pinned || index >= len(t.sessions) {
+@@ -216,27 +299,48 @@ func (t *MultiTrackKCPTunnel) SendData(frame []byte) {
+ 		t.connPin[connID] = index
+ 	}
+ 	session := t.sessions[index]
++	isData := msgType == t.streamDataType
++	isClose := msgType == t.streamCloseType
+ 	t.mu.Unlock()
+ 
+-	if msgType == tunnel.MsgData {
+-		sndCap := int(t.currentWindow.Load()) * kcpWaitSndFactor
+-		for session.waitSnd() >= sndCap {
+-			select {
+-			case <-t.stopCh:
+-				return
+-			case <-time.After(kcpBackpressurePoll):
+-			}
++	limit := 0
++	if isData {
++		limit = int(t.currentWindow.Load()) * kcpWaitSndFactor
++	}
++	for {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		select {
++		case <-t.stopCh:
++			return io.ErrClosedPipe
++		case <-session.retired:
++			return io.ErrClosedPipe
++		default:
++		}
++		if session.trySend(ctx, frame, limit) {
++			break
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-t.stopCh:
++			return io.ErrClosedPipe
++		case <-session.retired:
++			return io.ErrClosedPipe
++		case <-time.After(kcpBackpressurePoll):
+ 		}
+ 	}
+-
+ 	t.sentMessages.Add(1)
+-	session.send(frame)
+ 
+-	if msgType == tunnel.MsgClose {
++	if isClose {
+ 		t.mu.Lock()
+-		delete(t.connPin, connID)
++		if t.convMap[session.conv] == session {
++			delete(t.connPin, connID)
++		}
+ 		t.mu.Unlock()
+ 	}
++	return nil
+ }
+ 
+ func (t *MultiTrackKCPTunnel) sendRaw(connID uint32, frame []byte) {
+@@ -257,7 +361,7 @@ func (t *MultiTrackKCPTunnel) sendRaw(connID uint32, frame []byte) {
+ }
+ 
+ func (t *MultiTrackKCPTunnel) InjectSegment(payload []byte) {
+-	t.handleDecodedSegment(payload)
++	t.handleDecodedSegment(bytes.Clone(payload))
+ }
+ 
+ func (t *MultiTrackKCPTunnel) handleDecodedSegment(payload []byte) {
+@@ -269,7 +373,10 @@ func (t *MultiTrackKCPTunnel) handleDecodedSegment(payload []byte) {
+ 
+ 	if channel == kcpChannelRaw {
+ 		t.mu.Lock()
+-		callback := t.onData
++		callback := t.onRawData
++		if callback == nil {
++			callback = t.onData
++		}
+ 		t.mu.Unlock()
+ 		if callback == nil {
+ 			return
+@@ -279,13 +386,33 @@ func (t *MultiTrackKCPTunnel) handleDecodedSegment(payload []byte) {
+ 		return
+ 	}
+ 
+-	if len(body) < 4 {
++	if channel != kcpChannelReliable || len(body) < 4 {
++		return
++	}
++	t.mu.Lock()
++	input := t.reliableInput
++	t.mu.Unlock()
++	if input == nil {
++		t.deliverReliableSegment(body)
+ 		return
+ 	}
++	select {
++	case input <- body:
++	case <-t.stopCh:
++	default:
++		// Drop before KCP acknowledges the segment. The sender can retransmit.
++		t.droppedSegments.Add(1)
++	}
++}
++
++func (t *MultiTrackKCPTunnel) deliverReliableSegment(body []byte) {
+ 	conv := binary.LittleEndian.Uint32(body[0:4])
++	t.deliveryMu.Lock()
++	defer t.deliveryMu.Unlock()
+ 	t.mu.Lock()
+ 	session := t.convMap[conv]
+ 	callback := t.onData
++	streamCloseType := t.streamCloseType
+ 	t.mu.Unlock()
+ 	if session == nil {
+ 		return
+@@ -293,12 +420,16 @@ func (t *MultiTrackKCPTunnel) handleDecodedSegment(payload []byte) {
+ 	t.inputSegments.Add(1)
+ 	t.wake()
+ 	messages := session.input(body)
+-	if callback == nil {
+-		return
+-	}
+ 	for _, message := range messages {
+-		t.deliveredMessages.Add(1)
+-		callback(message)
++		if callback != nil {
++			t.deliveredMessages.Add(1)
++			callback(message)
++		}
++		if len(message) >= 9 && message[8] == streamCloseType {
++			t.mu.Lock()
++			delete(t.connPin, binary.BigEndian.Uint32(message[4:8]))
++			t.mu.Unlock()
++		}
+ 	}
+ }
+ 
+@@ -308,6 +439,35 @@ func (t *MultiTrackKCPTunnel) SetOnData(fn func([]byte)) {
+ 	t.mu.Unlock()
+ }
+ 
++// SetOnRawData installs an unordered-frame receiver on the media reader.
++// Reliable delivery uses a bounded queue so application backpressure cannot
++// stall recovery control on the same track. Nil removes the raw callback.
++func (t *MultiTrackKCPTunnel) SetOnRawData(fn func([]byte)) {
++	t.mu.Lock()
++	t.onRawData = fn
++	if fn != nil && t.reliableInput == nil {
++		t.reliableInput = make(chan []byte, KCPCarrierQueueDepth)
++		go t.receiveReliable(t.reliableInput)
++	}
++	t.mu.Unlock()
++}
++
++func (t *MultiTrackKCPTunnel) receiveReliable(input <-chan []byte) {
++	for {
++		select {
++		case <-t.stopCh:
++			return
++		case body := <-input:
++			select {
++			case <-t.stopCh:
++				return
++			default:
++			}
++			t.deliverReliableSegment(body)
++		}
++	}
++}
++
+ func (t *MultiTrackKCPTunnel) SetOnClose(fn func()) {
+ 	t.mu.Lock()
+ 	t.onClose = fn
+@@ -337,11 +497,14 @@ func (t *MultiTrackKCPTunnel) applyWindow(window int) {
+ func (t *MultiTrackKCPTunnel) AddSession(sub *VP8DataTunnel) {
+ 	window := int(t.currentWindow.Load())
+ 	t.mu.Lock()
+-	conv := uint32(kcpConvBase + len(t.sessions))
++	defer t.mu.Unlock()
++	if len(t.sessions) == 256 {
++		return
++	}
++	conv := t.convBase + uint32(len(t.sessions))
+ 	session := newTrackKCPSession(t, sub, conv, window)
+ 	t.sessions = append(t.sessions, session)
+ 	t.convMap[conv] = session
+-	t.mu.Unlock()
+ }
+ 
+ func (t *MultiTrackKCPTunnel) RemoveLastSession() {
+@@ -353,6 +516,7 @@ func (t *MultiTrackKCPTunnel) RemoveLastSession() {
+ 	last := t.sessions[len(t.sessions)-1]
+ 	t.sessions = t.sessions[:len(t.sessions)-1]
+ 	delete(t.convMap, last.conv)
++	last.retire()
+ 	t.mu.Unlock()
+ }
+ 
+diff --git a/relay/tunnel/rtc/vp8tunnel.go b/relay/tunnel/rtc/vp8tunnel.go
+index 096e4ba..c2ddbcf 100644
+--- a/relay/tunnel/rtc/vp8tunnel.go
++++ b/relay/tunnel/rtc/vp8tunnel.go
+@@ -215,6 +215,7 @@ func pacedBatchFor(batch int) int {
+ }
+ 
+ func (t *VP8DataTunnel) writerLoop() {
++	var lastSampleTime time.Time
+ 	for {
+ 		fps, batch := t.currentRate()
+ 		pacedBatch := pacedBatchFor(batch)
+@@ -244,11 +245,20 @@ func (t *VP8DataTunnel) writerLoop() {
+ 					}
+ 					return
+ 				}
+-			} else if err := t.track.WriteSample(media.Sample{Data: sample, Duration: sampleInterval}); err != nil {
+-				if common.Debug {
+-					t.logFn("vp8tunnel: WriteSample error: %v", err)
++			} else {
++				now := time.Now()
++				if !lastSampleTime.IsZero() {
++					// Pion advances the RTP clock for an empty sample without emitting packets.
++					// Account for the elapsed time before assigning the next frame's timestamp.
++					_ = t.track.WriteSample(media.Sample{Duration: now.Sub(lastSampleTime)})
++				}
++				lastSampleTime = now
++				if err := t.track.WriteSample(media.Sample{Data: sample}); err != nil {
++					if common.Debug {
++						t.logFn("vp8tunnel: WriteSample error: %v", err)
++					}
++					return
+ 				}
+-				return
+ 			}
+ 			n := t.sentFrames.Add(1)
+ 			if isKeepalive {

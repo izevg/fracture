@@ -1,0 +1,43 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/lib/fracture/fracture-service": "bundle-staging/fracture-service",
+          "/usr/lib/fracture/fracture-proxy-session": "bundle-staging/fracture-proxy-session",
+          "/usr/lib/fracture/xray": "bundle-staging/xray",
+          "/lib/systemd/system/fracture.service": "bundle/linux/fracture.service",
+          "/usr/lib/systemd/user/fracture-proxy-session.service": "bundle/linux/user/fracture-proxy-session.service",
+          "/usr/share/fracture/default-config.toml": "bundle/linux/default-config.toml"
+        },
+        "recommends": [
+          "dconf-gsettings-backend",
+          "dconf-service",
+          "gsettings-desktop-schemas",
+          "glib-networking"
+        ],
+        "postInstallScript": "bundle/linux/postinst.sh",
+        "preRemoveScript": "bundle/linux/prerm.sh"
+      },
+      "rpm": {
+        "files": {
+          "/usr/lib/fracture/fracture-service": "bundle-staging/fracture-service",
+          "/usr/lib/fracture/fracture-proxy-session": "bundle-staging/fracture-proxy-session",
+          "/usr/lib/fracture/xray": "bundle-staging/xray",
+          "/usr/lib/systemd/system/fracture.service": "bundle/linux/fracture.service",
+          "/usr/lib/systemd/user/fracture-proxy-session.service": "bundle/linux/user/fracture-proxy-session.service",
+          "/usr/share/fracture/default-config.toml": "bundle/linux/default-config.toml"
+        },
+        "depends": [
+          "webkit2gtk4.1",
+          "libayatana-appindicator-gtk3",
+          "librsvg2",
+          "shadow-utils",
+          "systemd"
+        ],
+        "postInstallScript": "bundle/linux/postinst.sh",
+        "preRemoveScript": "bundle/linux/prerm.sh"
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+# http {} context. Include only on the controlled canary origin.
+map $http_fracture_discovery $fracture_discovery_requested {
+    default 0;
+    "1"     1;
+}

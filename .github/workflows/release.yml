@@ -1,0 +1,287 @@
+name: Release packages
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: true
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+      FRACTURE_ANDROID_KEYSTORE_BASE64:
+        required: true
+      FRACTURE_ANDROID_KEYSTORE_PASSWORD:
+        required: true
+      FRACTURE_ANDROID_KEY_ALIAS:
+        required: true
+      FRACTURE_ANDROID_KEY_PASSWORD:
+        required: true
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the current stable version from public main
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Package ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, platform: macos, arch: arm64, bundles: dmg}
+          - {runner: windows-2025, platform: windows, arch: x64, bundles: msi}
+          - {runner: ubuntu-22.04, platform: linux, arch: amd64, bundles: 'deb,rpm,appimage'}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      FRACTURE_DESKTOP_PACKAGES: all
+      FRACTURE_UPDATER_PUBLIC_KEY: ${{ vars.FRACTURE_UPDATER_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          pnpm: 'true'
+          tauri-cli: 'true'
+          linux-gui-deps: ${{ matrix.platform == 'linux' }}
+          cache-key: release-${{ matrix.platform }}
+      - name: Apply version from semantic-release
+        if: inputs.version != ''
+        run: |
+          test -n "$FRACTURE_UPDATER_PUBLIC_KEY"
+          ./scripts/release/bump-version.sh --no-changelog "$RELEASE_VERSION"
+          ./scripts/ci/check-version.sh
+      - name: Verify pinned Xray submodules
+        run: ./scripts/release/verify-submodule.sh
+      - name: Install AppImage dependencies
+        if: matrix.platform == 'linux'
+        run: sudo apt-get install -y --no-install-recommends libfuse2 file
+      - name: Locate Windows EXE bundler
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS"
+          if (!(Test-Path "$nsis\makensis.exe")) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path "$nsis\makensis.exe")) { throw "makensis.exe was not installed" }
+          Add-Content -Path $env:GITHUB_PATH -Value $nsis
+      - name: Stage application and service
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          "./scripts/release/stage/$PLATFORM.sh"
+          ./build/xray/generate-manifest.sh
+      - name: Build native installers
+        working-directory: apps/fracture-multiplatform
+        env:
+          BUNDLES: ${{ matrix.bundles }}
+          APPLE_SIGNING_IDENTITY: ${{ matrix.platform == 'macos' && '-' || '' }}
+        run: |
+          umask 022
+          pnpm install --frozen-lockfile
+          cargo tauri build --bundles "$BUNDLES" --ci
+      - name: Validate and stage release assets
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ./scripts/release/package-artifacts.sh "$PLATFORM" "$ARCH" "$RELEASE_VERSION"
+          cp target/xray/manifest.json "target/release/dist/xray-manifest-$PLATFORM.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fracture-packages-${{ matrix.platform }}
+          path: target/release/dist/
+          if-no-files-found: error
+
+  build-android:
+    name: Package signed Android arm64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.2.12479018'
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup
+        with:
+          pnpm: 'true'
+          tauri-cli: 'true'
+          rust-targets: aarch64-linux-android
+          cache-key: release-android
+      - name: Apply version from semantic-release
+        if: inputs.version != ''
+        run: |
+          ./scripts/release/bump-version.sh --no-changelog "$RELEASE_VERSION"
+          ./scripts/ci/check-version.sh
+      - name: Build signed Android APK and AAB
+        env:
+          FRACTURE_ANDROID_KEYSTORE_BASE64: ${{ secrets.FRACTURE_ANDROID_KEYSTORE_BASE64 }}
+          FRACTURE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FRACTURE_ANDROID_KEYSTORE_PASSWORD }}
+          FRACTURE_ANDROID_KEY_ALIAS: ${{ secrets.FRACTURE_ANDROID_KEY_ALIAS }}
+          FRACTURE_ANDROID_KEY_PASSWORD: ${{ secrets.FRACTURE_ANDROID_KEY_PASSWORD }}
+          FRACTURE_ANDROID_REQUIRE_RELEASE_SIGNING: 'true'
+          FRACTURE_ANDROID_TARGET: aarch64
+        run: |
+          test -n "$FRACTURE_ANDROID_KEYSTORE_BASE64"
+          FRACTURE_ANDROID_KEYSTORE_PATH=$(mktemp "$RUNNER_TEMP/fracture-keystore.XXXXXX")
+          export FRACTURE_ANDROID_KEYSTORE_PATH
+          trap 'rm -f -- "$FRACTURE_ANDROID_KEYSTORE_PATH"' EXIT
+          printf '%s' "$FRACTURE_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$FRACTURE_ANDROID_KEYSTORE_PATH"
+          unset FRACTURE_ANDROID_KEYSTORE_BASE64
+          ./scripts/release/build/android.sh
+      - name: Verify and stage Android packages
+        shell: bash
+        run: |
+          ./scripts/release/package-artifacts.sh android arm64 "$RELEASE_VERSION"
+          shopt -s nullglob
+          apk=(target/release/dist/fracture-*-android-arm64.apk)
+          aab=(target/release/dist/fracture-*-android-arm64.aab)
+          test "${#apk[@]}" -eq 1 && test "${#aab[@]}" -eq 1
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "${apk[0]}"
+          jarsigner -verify "${aab[0]}" > "$RUNNER_TEMP/fracture-aab-verification.log"
+          grep -Fxq 'jar verified.' "$RUNNER_TEMP/fracture-aab-verification.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fracture-packages-android
+          path: target/release/dist/
+          if-no-files-found: error
+
+  prepare-release:
+    needs: [build, build-android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      SOURCE_SHA: ${{ inputs.source || github.sha }}
+    outputs:
+      version: ${{ steps.notes.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          go: 'false'
+          tauri-cli: 'true'
+          cache-key: release-metadata
+      - uses: actions/download-artifact@v8
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          name: fracture-release-plan
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          pattern: fracture-packages-*
+          merge-multiple: true
+      - name: Test release manifest and publication order
+        run: python3 -B scripts/release/publish/test_release.py
+      - name: Generate manifest and release notes
+        id: notes
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            REPO_ROOT="$GITHUB_WORKSPACE"
+            source scripts/release/stage/stamp.sh
+            RELEASE_VERSION="$(workspace_version)"
+            cp CHANGELOG.md release-assets/CHANGELOG.md
+          else
+            jq -e --arg version "$RELEASE_VERSION" --arg sha "$SOURCE_SHA" \
+              '.version == $version and .sha == $sha and (.notes | length > 0)' release-plan.json
+            jq -r .notes release-plan.json > release-assets/CHANGELOG.md
+          fi
+          ./scripts/release/generate-artifact-manifest.sh release-assets "$RELEASE_VERSION" "$SOURCE_SHA"
+          python3 scripts/release/publish/updates.py release-assets "$RELEASE_VERSION"
+          echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          {
+            printf '%s\n\n' '> macOS is ad-hoc signed. Windows is unsigned. The in-app updater verifies its own cryptographic signature.'
+            cat release-assets/CHANGELOG.md
+          } > release-notes.md
+      - name: Install update signature verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+      - name: Sign and verify update manifest
+        env:
+          FRACTURE_UPDATER_PUBLIC_KEY: ${{ vars.FRACTURE_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$FRACTURE_UPDATER_PUBLIC_KEY" && test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          manifest=release-assets/fracture-updates.json
+          cargo tauri signer sign "$manifest" > /dev/null
+          printf '%s' "$FRACTURE_UPDATER_PUBLIC_KEY" | base64 --decode > "$RUNNER_TEMP/updater.pub"
+          base64 --decode "$manifest.sig" > "$RUNNER_TEMP/updater.sig"
+          minisign -V -q -p "$RUNNER_TEMP/updater.pub" -x "$RUNNER_TEMP/updater.sig" -m "$manifest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fracture-ready-release
+          path: |
+            release-assets/
+            release-notes.md
+          if-no-files-found: error
+
+  publish:
+    if: >-
+      !github.event.repository.private &&
+      (github.event_name != 'workflow_dispatch' ||
+       (inputs.publish && github.ref == 'refs/heads/main'))
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+      SOURCE_SHA: ${{ inputs.source || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: fracture-ready-release
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/release/publish/github.sh release-assets release-notes.md "$RELEASE_VERSION" "$SOURCE_SHA"

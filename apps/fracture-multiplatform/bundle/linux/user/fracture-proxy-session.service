@@ -1,0 +1,14 @@
+[Unit]
+Description=Fracture GNOME proxy settings session
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/fracture/fracture-proxy-session
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,2 @@
+local_port = 12334
+managed_network_services = ["Wi-Fi"]

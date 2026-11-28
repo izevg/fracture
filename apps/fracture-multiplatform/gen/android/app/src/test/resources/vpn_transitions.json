@@ -1,0 +1,902 @@
+{
+  "events": [
+    "prepare_requested",
+    "permission_granted",
+    "permission_denied",
+    "start_requested",
+    "tunnel_established",
+    "core_ready",
+    "network_lost",
+    "network_restored",
+    "reconnect_gave_up",
+    "stop_requested",
+    "teardown_complete",
+    "revoked",
+    "start_failed"
+  ],
+  "plugin_permission_writes": [
+    "permission_required",
+    "permission_denied"
+  ],
+  "single_writer": "FractureVpnService",
+  "states": [
+    "disconnected",
+    "preparing",
+    "connecting",
+    "connected",
+    "reconnecting",
+    "disconnecting",
+    "permission_denied",
+    "permission_required",
+    "revoked",
+    "another_vpn_active",
+    "no_subscription",
+    "xray_runtime_missing",
+    "error"
+  ],
+  "transitions": [
+    {
+      "event": "prepare_requested",
+      "from": "disconnected",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "disconnected",
+      "to": "permission_denied"
+    },
+    {
+      "event": "start_requested",
+      "from": "disconnected",
+      "to": "connecting"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "teardown_complete",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "revoked",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "start_failed",
+      "from": "disconnected",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "preparing",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "preparing",
+      "to": "disconnected"
+    },
+    {
+      "event": "permission_denied",
+      "from": "preparing",
+      "to": "permission_denied"
+    },
+    {
+      "event": "start_requested",
+      "from": "preparing",
+      "to": "connecting"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "preparing",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "preparing",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "preparing",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "preparing",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "preparing",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "preparing",
+      "to": "disconnecting"
+    },
+    {
+      "event": "teardown_complete",
+      "from": "preparing",
+      "to": null
+    },
+    {
+      "event": "revoked",
+      "from": "preparing",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "preparing",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "connecting",
+      "to": null
+    },
+    {
+      "event": "permission_granted",
+      "from": "connecting",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "connecting",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "connecting",
+      "to": null
+    },
+    {
+      "event": "tunnel_established",
+      "from": "connecting",
+      "to": "connecting"
+    },
+    {
+      "event": "core_ready",
+      "from": "connecting",
+      "to": "connected"
+    },
+    {
+      "event": "network_lost",
+      "from": "connecting",
+      "to": "reconnecting"
+    },
+    {
+      "event": "network_restored",
+      "from": "connecting",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "connecting",
+      "to": "disconnected"
+    },
+    {
+      "event": "stop_requested",
+      "from": "connecting",
+      "to": "disconnecting"
+    },
+    {
+      "event": "teardown_complete",
+      "from": "connecting",
+      "to": null
+    },
+    {
+      "event": "revoked",
+      "from": "connecting",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "connecting",
+      "to": "error"
+    },
+    {
+      "event": "prepare_requested",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "permission_granted",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "tunnel_established",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "connected",
+      "to": "reconnecting"
+    },
+    {
+      "event": "network_restored",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "connected",
+      "to": "disconnecting"
+    },
+    {
+      "event": "teardown_complete",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "revoked",
+      "from": "connected",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "connected",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "reconnecting",
+      "to": null
+    },
+    {
+      "event": "permission_granted",
+      "from": "reconnecting",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "reconnecting",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "reconnecting",
+      "to": "connecting"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "reconnecting",
+      "to": "reconnecting"
+    },
+    {
+      "event": "core_ready",
+      "from": "reconnecting",
+      "to": "connected"
+    },
+    {
+      "event": "network_lost",
+      "from": "reconnecting",
+      "to": "reconnecting"
+    },
+    {
+      "event": "network_restored",
+      "from": "reconnecting",
+      "to": "connecting"
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "reconnecting",
+      "to": "disconnected"
+    },
+    {
+      "event": "stop_requested",
+      "from": "reconnecting",
+      "to": "disconnecting"
+    },
+    {
+      "event": "teardown_complete",
+      "from": "reconnecting",
+      "to": null
+    },
+    {
+      "event": "revoked",
+      "from": "reconnecting",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "reconnecting",
+      "to": "reconnecting"
+    },
+    {
+      "event": "prepare_requested",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "permission_granted",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "tunnel_established",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "disconnecting",
+      "to": "disconnecting"
+    },
+    {
+      "event": "teardown_complete",
+      "from": "disconnecting",
+      "to": "disconnected"
+    },
+    {
+      "event": "revoked",
+      "from": "disconnecting",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "disconnecting",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "permission_denied",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "permission_denied",
+      "to": "permission_required"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "teardown_complete",
+      "from": "permission_denied",
+      "to": "disconnected"
+    },
+    {
+      "event": "revoked",
+      "from": "permission_denied",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "permission_denied",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "permission_required",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "permission_required",
+      "to": "disconnected"
+    },
+    {
+      "event": "permission_denied",
+      "from": "permission_required",
+      "to": "permission_denied"
+    },
+    {
+      "event": "start_requested",
+      "from": "permission_required",
+      "to": "connecting"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "permission_required",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "permission_required",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "permission_required",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "permission_required",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "permission_required",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "permission_required",
+      "to": null
+    },
+    {
+      "event": "teardown_complete",
+      "from": "permission_required",
+      "to": "disconnected"
+    },
+    {
+      "event": "revoked",
+      "from": "permission_required",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "permission_required",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "revoked",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "revoked",
+      "to": "permission_required"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "teardown_complete",
+      "from": "revoked",
+      "to": "disconnected"
+    },
+    {
+      "event": "revoked",
+      "from": "revoked",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "revoked",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "another_vpn_active",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "another_vpn_active",
+      "to": "connecting"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "teardown_complete",
+      "from": "another_vpn_active",
+      "to": "disconnected"
+    },
+    {
+      "event": "revoked",
+      "from": "another_vpn_active",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "another_vpn_active",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "no_subscription",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "no_subscription",
+      "to": "connecting"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "teardown_complete",
+      "from": "no_subscription",
+      "to": "disconnected"
+    },
+    {
+      "event": "revoked",
+      "from": "no_subscription",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "no_subscription",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "xray_runtime_missing",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "xray_runtime_missing",
+      "to": "connecting"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "teardown_complete",
+      "from": "xray_runtime_missing",
+      "to": "disconnected"
+    },
+    {
+      "event": "revoked",
+      "from": "xray_runtime_missing",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "xray_runtime_missing",
+      "to": null
+    },
+    {
+      "event": "prepare_requested",
+      "from": "error",
+      "to": "preparing"
+    },
+    {
+      "event": "permission_granted",
+      "from": "error",
+      "to": null
+    },
+    {
+      "event": "permission_denied",
+      "from": "error",
+      "to": null
+    },
+    {
+      "event": "start_requested",
+      "from": "error",
+      "to": "connecting"
+    },
+    {
+      "event": "tunnel_established",
+      "from": "error",
+      "to": null
+    },
+    {
+      "event": "core_ready",
+      "from": "error",
+      "to": null
+    },
+    {
+      "event": "network_lost",
+      "from": "error",
+      "to": null
+    },
+    {
+      "event": "network_restored",
+      "from": "error",
+      "to": null
+    },
+    {
+      "event": "reconnect_gave_up",
+      "from": "error",
+      "to": null
+    },
+    {
+      "event": "stop_requested",
+      "from": "error",
+      "to": null
+    },
+    {
+      "event": "teardown_complete",
+      "from": "error",
+      "to": "disconnected"
+    },
+    {
+      "event": "revoked",
+      "from": "error",
+      "to": "revoked"
+    },
+    {
+      "event": "start_failed",
+      "from": "error",
+      "to": null
+    }
+  ],
+  "version": 1,
+  "writer_entries": [
+    {
+      "cause": "empty_config",
+      "state": "no_subscription",
+      "writer": "AndroidVpnPlugin.startVpn|FractureVpnService.onStartCommand"
+    },
+    {
+      "cause": "establish_failed",
+      "state": "another_vpn_active",
+      "writer": "FractureVpnService"
+    },
+    {
+      "cause": "runtime_not_bundled",
+      "state": "xray_runtime_missing",
+      "writer": "FractureVpnService|XrayRuntime"
+    }
+  ]
+}

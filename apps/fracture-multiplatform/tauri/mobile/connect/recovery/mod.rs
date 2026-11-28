@@ -1,0 +1,179 @@
+//! Rebuilds an explicitly authorized relay lease from Android's sealed discovery state.
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(any(target_os = "android", test))]
+pub(in crate::mobile) mod tracked;
+
+use proxy_core::config::mobile::XraySessionSpec;
+use proxy_core::relay::{
+    subscription_digest, BindingV1, PreparedRelay, RelayPath, TransportPolicy,
+};
+use serde::Serialize;
+
+use crate::mobile::discovery::{canonical_url_digest, plan, LoadedDiscoveryState};
+use crate::mobile::persistence::{RelayRecoveryGrant, RelaySessionIntent};
+use crate::mobile::{build_android_session_spec_for, AndroidRouting};
+
+struct RecoveryCandidate {
+    spec: XraySessionSpec,
+    tag: String,
+    binding: BindingV1,
+    lease_deadline_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryPlan {
+    session_id: String,
+    request_json: String,
+    prepare_deadline_ms: u64,
+    lease_deadline_ms: u64,
+}
+
+fn recovery_candidate(
+    snapshot: &LoadedDiscoveryState,
+    grant: &RelayRecoveryGrant,
+    routing: &AndroidRouting,
+    wall_unix_ms: u64,
+    boot_ms: u64,
+) -> Option<RecoveryCandidate> {
+    let stored = snapshot.subscription.as_ref()?;
+    let source = stored.subscription_url.as_deref()?;
+    if stored.source_kind != "url"
+        || canonical_url_digest(source) != grant.subscription_url_hash
+        || subscription_digest(stored.content.as_bytes()) != grant.subscription_digest
+    {
+        return None;
+    }
+    let now_unix = i64::try_from(wall_unix_ms / 1_000).ok()?;
+    let manifest = snapshot.usable_manifest_at(now_unix)?;
+    let policy = TransportPolicy::Require {
+        binding_id: grant.binding_id.clone(),
+    };
+    let planned = plan::plan_mobile_relay(
+        stored,
+        Some(&grant.profile_identity),
+        Some(&grant.outbound_digest),
+        Some(manifest),
+        &policy,
+        now_unix,
+    )
+    .ok()?;
+    let mut binding = planned.binding_for(&grant.binding_id)?.clone();
+    binding.expires_at = binding.expires_at.min(manifest.manifest.expires_at);
+    if binding.expires_at != grant.expires_at_unix_secs
+        || plan::binding_credentials_digest(&binding) != grant.binding_digest
+    {
+        return None;
+    }
+    let lease_deadline_ms = plan::binding_deadline_ms(
+        &binding,
+        snapshot.relay_clock_floor_unix(),
+        wall_unix_ms,
+        boot_ms,
+    )?;
+
+    let (spec, tag) = super::relay_candidate_tags(
+        stored.selected_profile_tag.as_deref(),
+        &stored.preview.capabilities.profiles,
+    )
+    .into_iter()
+    .find_map(|candidate_tag| {
+        let template = build_android_session_spec_for(
+            &stored.content,
+            stored.port,
+            candidate_tag,
+            routing,
+            None,
+        )
+        .ok()?;
+        let (tag, identity, digest, _) = plan::routed_outbound_fingerprint(
+            &template.config_json,
+            candidate_tag,
+            template.active_outbound.as_deref(),
+        )?;
+        if identity != grant.profile_identity || digest != grant.outbound_digest {
+            return None;
+        }
+        let spec =
+            build_android_session_spec_for(&stored.content, stored.port, Some(&tag), routing, None)
+                .ok()?;
+        Some((spec, tag))
+    })?;
+
+    Some(RecoveryCandidate {
+        spec,
+        tag,
+        binding,
+        lease_deadline_ms,
+    })
+}
+
+impl RecoveryCandidate {
+    fn prepare(&self, generation: u64, boot_ms: u64) -> Option<RecoveryPlan> {
+        let prepare_deadline_ms = self
+            .lease_deadline_ms
+            .min(boot_ms.checked_add(plan::prepare_budget_ms(self.binding.provider))?);
+        let budget = prepare_deadline_ms.checked_sub(boot_ms)?;
+        if generation == 0 || budget == 0 {
+            return None;
+        }
+        Some(RecoveryPlan {
+            session_id: self.spec.session_id.clone(),
+            request_json: plan::build_prepare_request_json(generation, &self.binding, budget)
+                .ok()?,
+            prepare_deadline_ms,
+            lease_deadline_ms: self.lease_deadline_ms,
+        })
+    }
+
+    fn patch(
+        mut self,
+        grant: RelayRecoveryGrant,
+        session_id: String,
+        generation: i64,
+        loopback_port: u16,
+        lease: i64,
+        attempt_id: i64,
+    ) -> Option<(XraySessionSpec, RelaySessionIntent)> {
+        let id = uuid::Uuid::parse_str(&session_id).ok()?;
+        if session_id != id.to_string() || generation <= 0 || lease <= 0 || attempt_id <= 0 {
+            return None;
+        }
+        let prepared = PreparedRelay {
+            generation: u64::try_from(generation).ok()?,
+            lease_id: lease.to_string(),
+            loopback_port,
+            physical_endpoints: Vec::new(),
+        };
+        let path = RelayPath::Relay {
+            binding_id: grant.binding_id.clone(),
+        };
+        self.spec.session_id.clone_from(&session_id);
+        let mut spec = plan::patch_session_spec_for_relay(
+            self.spec,
+            Some(&self.tag),
+            &grant.profile_identity,
+            &grant.outbound_digest,
+            &path,
+            Some(&prepared),
+        )
+        .ok()?;
+        super::configure_relay_egress_budget(&mut spec, self.binding.provider);
+        let intent = RelaySessionIntent {
+            version: 1,
+            session_id,
+            relay_required: true,
+            binding_id: Some(grant.binding_id.as_str().to_owned()),
+            attempt_id: Some(attempt_id),
+            generation: Some(generation.try_into().ok()?),
+            deadline_unix_secs: Some(grant.expires_at_unix_secs),
+            recovery_grant: Some(grant),
+        };
+        Some((spec, intent))
+    }
+}
+
+#[cfg(test)]
+mod tests;

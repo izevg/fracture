@@ -1,0 +1,12 @@
+{
+  "slug": "01-main-connection",
+  "screenId": "8a3ab73418ef4331999d3cada5a8259f",
+  "title": "Главный экран подключения",
+  "width": "780",
+  "height": "2048",
+  "deviceType": "MOBILE",
+  "files": {
+    "screenshot": "screenshot.png",
+    "html": "screen.html"
+  }
+}

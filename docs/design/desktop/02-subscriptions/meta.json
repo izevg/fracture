@@ -1,0 +1,12 @@
+{
+  "slug": "02-subscriptions",
+  "screenId": "1db06f2201c54b34af2440aa024f6a92",
+  "title": "Fracture Desktop - Подписки",
+  "width": "2560",
+  "height": "2048",
+  "deviceType": "DESKTOP",
+  "files": {
+    "screenshot": "screenshot.png",
+    "html": "screen.html"
+  }
+}

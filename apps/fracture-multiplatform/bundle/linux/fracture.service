@@ -1,0 +1,35 @@
+[Unit]
+Description=Fracture system service (Xray lifecycle, IPC, OS proxy/tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/fracture/fracture-service
+# Creates /run/fracture as root:fracture 0750 so group members can traverse to fracture.sock (0660 is the gate).
+RuntimeDirectory=fracture
+RuntimeDirectoryMode=0750
+Group=fracture
+Environment=FRACTURE_SOCKET_GROUP=fracture
+Environment=FRACTURE_XRAY=/usr/lib/fracture/xray
+# v1 runs as root; capabilities are declared so a later non-root switch needs no unit redesign.
+User=root
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+# Hardening (tun/route ops need /dev/net/tun and sysctl-free netlink, so no PrivateDevices/ProtectKernelTunables):
+NoNewPrivileges=yes
+# /usr + /boot read-only. Do NOT use ProtectSystem=full: it remounts /etc ro, and
+# ReadWritePaths=/etc does not reliably re-open it (EROFS on Ubuntu 24.04 systemd).
+# Service must write /etc/fracture/* and rewrite resolv.conf.
+ProtectSystem=true
+# no access to user home dirs
+ProtectHome=yes
+# private /tmp for the service and xray
+PrivateTmp=yes
+# unix IPC, inet, and netlink (routes) only
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

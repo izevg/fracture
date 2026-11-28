@@ -1,0 +1,18 @@
+{
+  "local_port": 12334,
+  "subscription_source": null,
+  "subscription_metadata": {
+    "profile_count": 0
+  },
+  "managed_network_services": ["Wi-Fi"],
+  "manage_winhttp": false,
+  "whitelist": [],
+  "bypass": [],
+  "android": {
+    "tun_stack": "gvisor",
+    "per_app_mode": false
+  },
+  "transport_tuning": {
+    "profile": "off"
+  }
+}

@@ -1,0 +1,583 @@
+//! Mode `tunnel`: xray `tun` inbound plus OS routes/DNS applied through
+//! [`proxy_os::TunnelRouteAdapter`]. Fracture only creates routes after the tun
+//! device exists and only restores what its snapshot recorded.
+
+use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
+
+use ipnet::IpNet;
+use proxy_core::state::status::{TunnelDnsDegraded, TunnelStatus};
+use proxy_core::{ConnectionMode, IpcErrorKind, ProxyError, XrayInboundProfile};
+use proxy_os::route::{parse_ip_addr_loose, validate_interface_name};
+use proxy_os::{DnsSnapshot, TunnelRouteAdapter, TunnelRoutePlan};
+
+use crate::error::tunnel_os_error;
+use crate::ops::connection;
+
+use super::{
+    ConnectError, ConnectProgress, ConnectionStrategy, PhysicalChange, ReconcileError, Reconciled,
+    StrategyEnv, XrayRuntime,
+};
+
+/// How long the tun device may take to appear after xray is Ready on its mixed inbound.
+pub const TUN_UP_BUDGET: Duration = Duration::from_secs(10);
+
+/// Whether a network interface exists.
+pub trait InterfaceProbe: Send + Sync {
+    fn exists(&self, name: &str) -> bool;
+}
+
+pub struct OsInterfaceProbe;
+
+impl InterfaceProbe for OsInterfaceProbe {
+    #[cfg(unix)]
+    fn exists(&self, name: &str) -> bool {
+        let Ok(name) = std::ffi::CString::new(name) else {
+            return false;
+        };
+        // SAFETY: `name` is a valid NUL-terminated string for the call's duration.
+        unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
+    }
+
+    /// IP Helper alias lookup: no process spawn, no localized `netsh` text, so it is
+    /// cheap enough for the per-tick connect poll.
+    #[cfg(windows)]
+    fn exists(&self, name: &str) -> bool {
+        proxy_os::interface_alias_exists(name)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn exists(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+/// One connect attempt's worth of facts, kept until the session ends.
+struct Session {
+    plan: TunnelRoutePlan,
+    mtu: u16,
+    status: TunnelStatus,
+}
+
+pub struct Tunnel {
+    adapter: Arc<dyn TunnelRouteAdapter>,
+    probe: Arc<dyn InterfaceProbe>,
+    /// Serializes route/DNS mutation (actor vs exit guard).
+    gate: Mutex<()>,
+    shutting_down: AtomicBool,
+    session: Mutex<Option<Session>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn invalid(code: &'static str, message: impl Into<String>) -> ProxyError {
+    ProxyError::new(IpcErrorKind::InvalidInput, code, message)
+}
+
+impl Tunnel {
+    pub fn new(adapter: Arc<dyn TunnelRouteAdapter>, probe: Arc<dyn InterfaceProbe>) -> Self {
+        Self {
+            adapter,
+            probe,
+            gate: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            session: Mutex::new(None),
+        }
+    }
+
+    /// Gate held by the returned guard; `None` when a stuck OS call outlived `wait`.
+    fn lock_gate(&self, wait: Option<Duration>) -> Option<MutexGuard<'_, ()>> {
+        let Some(wait) = wait else {
+            return Some(lock(&self.gate));
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.gate.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= deadline {
+                tracing::error!(?wait, "tunnel gate still held; restoring without it");
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn choose_interface(&self, env: &StrategyEnv) -> Result<String, ProxyError> {
+        if let Some(name) = env.tunnel.interface_name.as_deref() {
+            validate_interface_name(name).map_err(|error| {
+                invalid(
+                    "tunnel.invalid_interface",
+                    format!("Invalid tunnel interface: {error}"),
+                )
+            })?;
+            if cfg!(target_os = "macos") && !is_utun_name(name) {
+                return Err(invalid(
+                    "tunnel.invalid_interface",
+                    "On macOS the tunnel interface must be named utunN",
+                ));
+            }
+            return Ok(name.to_owned());
+        }
+        if cfg!(target_os = "macos") {
+            return (10..=255)
+                .map(|index| format!("utun{index}"))
+                .find(|name| !self.probe.exists(name))
+                .ok_or_else(|| {
+                    ProxyError::new(
+                        IpcErrorKind::OsAdapter,
+                        "tunnel.no_free_interface",
+                        "No free utun interface is available",
+                    )
+                });
+        }
+        Ok(if cfg!(windows) {
+            proxy_core::consts::service::TUN_INTERFACE_WINDOWS
+        } else {
+            proxy_core::consts::service::TUN_INTERFACE_LINUX
+        }
+        .to_owned())
+    }
+
+    fn build_plan(
+        &self,
+        env: &StrategyEnv,
+        tun: String,
+        links: &[String],
+    ) -> Result<TunnelRoutePlan, ProxyError> {
+        let server_ips = resolve_server_ips(links);
+        if server_ips.is_empty() {
+            return Err(invalid(
+                "tunnel.no_server_address",
+                "Could not resolve any proxy server address; check the subscription and DNS",
+            ));
+        }
+        let dns_servers = env
+            .tunnel
+            .dns_servers
+            .iter()
+            .map(|value| {
+                parse_ip_addr_loose(value).map_err(|_| {
+                    invalid(
+                        "tunnel.invalid_dns",
+                        format!("Invalid tunnel DNS server: {value}"),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bypass_cidrs = env
+            .tunnel
+            .bypass_cidrs
+            .iter()
+            .map(|value| {
+                value.parse::<IpNet>().map_err(|_| {
+                    invalid(
+                        "tunnel.invalid_bypass",
+                        format!("Invalid tunnel bypass CIDR: {value}"),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(TunnelRoutePlan {
+            tun_interface: tun,
+            server_ips,
+            dns_servers,
+            ipv6: env.tunnel.ipv6,
+            bypass_cidrs,
+            managed_services: env.managed_services.clone(),
+        })
+    }
+}
+
+/// Why DNS queries may still leave via the physical resolver, if they may.
+fn dns_degraded_reason(plan: &TunnelRoutePlan, dns_overridden: bool) -> Option<TunnelDnsDegraded> {
+    if dns_overridden {
+        return None;
+    }
+    let reason = if plan.dns_servers.is_empty() {
+        TunnelDnsDegraded::NoDnsServers
+    } else {
+        TunnelDnsDegraded::NoManagedService
+    };
+    tracing::warn!(?reason, "tunnel DNS degraded; system DNS is unchanged");
+    Some(reason)
+}
+
+fn is_utun_name(name: &str) -> bool {
+    name.strip_prefix("utun")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// `host` and `port` of a proxy link (`scheme://[user@]host[:port][/?#...]`).
+pub(crate) fn link_host_port(link: &str) -> Option<(String, u16)> {
+    let rest = link.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, tail)| tail);
+    let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']')?;
+        (host, tail.strip_prefix(':'))
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port {
+        Some(port) => port.parse().ok()?,
+        None => 443,
+    };
+    Some((host.to_owned(), port))
+}
+
+/// Unique addresses of every proxy server in `links`. Unresolvable hosts are skipped.
+pub(crate) fn resolve_server_ips(links: &[String]) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    for (host, port) in links.iter().filter_map(|link| link_host_port(link)) {
+        let resolved: Vec<IpAddr> = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => match (host.as_str(), port).to_socket_addrs() {
+                Ok(addrs) => addrs.map(|addr| addr.ip()).collect(),
+                Err(error) => {
+                    tracing::warn!(%host, %error, "proxy server did not resolve");
+                    continue;
+                }
+            },
+        };
+        for ip in resolved {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
+impl ConnectionStrategy for Tunnel {
+    fn mode(&self) -> ConnectionMode {
+        ConnectionMode::Tunnel
+    }
+
+    fn prepare(&self, env: &StrategyEnv, links: &[String]) -> Result<XrayRuntime, ProxyError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(ProxyError::new(
+                IpcErrorKind::Internal,
+                "engine.cancelled",
+                "Tunnel connect cancelled by shutdown",
+            ));
+        }
+        let tun = self.choose_interface(env)?;
+        let plan = self.build_plan(env, tun.clone(), links)?;
+        let physical = self
+            .adapter
+            .physical_default(None)
+            .map_err(tunnel_os_error)?;
+        let runtime = XrayRuntime {
+            profile: XrayInboundProfile::DesktopTun {
+                name: tun.clone(),
+                mtu: env.tunnel.mtu,
+                ipv6: env.tunnel.ipv6,
+            },
+            bind_interface: Some(physical.interface.clone()),
+            connect_overlay: None,
+        };
+        *lock(&self.session) = Some(Session {
+            plan,
+            mtu: env.tunnel.mtu,
+            status: TunnelStatus {
+                interface: Some(tun),
+                routes_applied: false,
+                dns_overridden: false,
+                physical_interface: Some(physical.interface),
+                last_error: None,
+                dns_degraded: None,
+            },
+        });
+        Ok(runtime)
+    }
+
+    fn connect(&self, env: &StrategyEnv) -> Result<ConnectProgress, ConnectError> {
+        let Some(plan) = lock(&self.session)
+            .as_ref()
+            .map(|session| session.plan.clone())
+        else {
+            return Err(ConnectError::Failed(ProxyError::new(
+                IpcErrorKind::Internal,
+                "tunnel.not_prepared",
+                "Tunnel connect without prepare",
+            )));
+        };
+        if !self.probe.exists(&plan.tun_interface) {
+            return Ok(ConnectProgress::WaitingForInterface);
+        }
+        let _gate = self.lock_gate(None);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(ConnectError::Cancelled);
+        }
+        let snapshot_path = env.tunnel_snapshot_path();
+        let applied = proxy_os::apply_tunnel_routes(self.adapter.as_ref(), &plan, &snapshot_path);
+        let snapshot = match applied {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                if let Some(session) = lock(&self.session).as_mut() {
+                    session.status.last_error = Some(error.to_string());
+                }
+                return Err(ConnectError::Failed(tunnel_os_error(error)));
+            }
+        };
+        if let Some(session) = lock(&self.session).as_mut() {
+            session.status.routes_applied = true;
+            session.status.dns_overridden =
+                !plan.dns_servers.is_empty() && !matches!(snapshot.dns, DnsSnapshot::Empty);
+            session.status.physical_interface = Some(snapshot.physical.interface.clone());
+            // Routes are up but DNS is not ours: connected-but-degraded, never silent.
+            session.status.last_error = None;
+            session.status.dns_degraded = dns_degraded_reason(&plan, session.status.dns_overridden);
+        }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            // Shutdown began while the OS call was in flight: undo it from the snapshot.
+            let _ = proxy_os::restore_tunnel_snapshot_file(self.adapter.as_ref(), &snapshot_path);
+            return Err(ConnectError::Cancelled);
+        }
+        Ok(ConnectProgress::Ready)
+    }
+
+    fn disconnect(&self, env: &StrategyEnv, wait: Option<Duration>) -> Result<(), ProxyError> {
+        let _gate = self.lock_gate(wait);
+        let result = proxy_os::restore_tunnel_snapshot_file(
+            self.adapter.as_ref(),
+            &env.tunnel_snapshot_path(),
+        );
+        let mut session = lock(&self.session);
+        match result {
+            Ok(()) => {
+                if let Some(session) = session.as_mut() {
+                    session.status.routes_applied = false;
+                    session.status.dns_overridden = false;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(session) = session.as_mut() {
+                    session.status.last_error = Some(error.to_string());
+                }
+                Err(tunnel_os_error(error))
+            }
+        }
+    }
+
+    fn reconcile_on_startup(&self, env: &StrategyEnv) -> Result<Reconciled, ReconcileError> {
+        let path = env.tunnel_snapshot_path();
+        if !path.exists() {
+            return Ok(Reconciled::Clean);
+        }
+        match self.disconnect(env, None) {
+            Ok(()) => {
+                connection::clear_startup_restore_attempts(&path);
+                Ok(Reconciled::Restored)
+            }
+            Err(error) => Err(ReconcileError {
+                quarantined: connection::note_startup_restore_failure(&path),
+                error,
+            }),
+        }
+    }
+
+    fn status(&self) -> Option<TunnelStatus> {
+        lock(&self.session)
+            .as_ref()
+            .map(|session| session.status.clone())
+    }
+
+    fn physical_change(&self) -> Option<PhysicalChange> {
+        let guard = lock(&self.session);
+        let session = guard.as_ref()?;
+        if !session.status.routes_applied {
+            return None;
+        }
+        let current = match self
+            .adapter
+            .physical_default(Some(session.plan.tun_interface.as_str()))
+        {
+            Ok(route) => route.interface,
+            Err(error) => {
+                // A momentary gap while switching networks; the next poll decides.
+                tracing::debug!(%error, "physical default route unavailable");
+                return None;
+            }
+        };
+        if session.status.physical_interface.as_deref() == Some(current.as_str()) {
+            return None;
+        }
+        tracing::info!(from = ?session.status.physical_interface, to = %current, "physical default route changed");
+        Some(PhysicalChange {
+            interface: current.clone(),
+            runtime: XrayRuntime {
+                profile: XrayInboundProfile::DesktopTun {
+                    name: session.plan.tun_interface.clone(),
+                    mtu: session.mtu,
+                    ipv6: session.plan.ipv6,
+                },
+                bind_interface: Some(current),
+                connect_overlay: None,
+            },
+        })
+    }
+
+    fn commit_physical(&self, interface: &str) {
+        if let Some(session) = lock(&self.session).as_mut() {
+            session.status.physical_interface = Some(interface.to_owned());
+        }
+    }
+
+    fn end_session(&self) {
+        *lock(&self.session) = None;
+    }
+
+    fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_host_port_forms() {
+        assert_eq!(
+            link_host_port("vless://uuid@example.com:8443?type=tcp#x"),
+            Some(("example.com".into(), 8443))
+        );
+        assert_eq!(
+            link_host_port("vless://uuid@[2001:db8::1]:443?a=b"),
+            Some(("2001:db8::1".into(), 443))
+        );
+        assert_eq!(
+            link_host_port("vless://uuid@1.2.3.4"),
+            Some(("1.2.3.4".into(), 443))
+        );
+        assert_eq!(link_host_port("not a link"), None);
+        assert_eq!(link_host_port("vless://uuid@:443"), None);
+    }
+
+    #[test]
+    fn dns_degraded_reason_only_when_not_overridden() {
+        let mut plan = TunnelRoutePlan {
+            tun_interface: "utun10".into(),
+            server_ips: vec![],
+            dns_servers: vec!["1.1.1.1".parse().unwrap()],
+            ipv6: false,
+            bypass_cidrs: vec![],
+            managed_services: vec![],
+        };
+        assert!(dns_degraded_reason(&plan, true).is_none());
+        assert_eq!(
+            dns_degraded_reason(&plan, false),
+            Some(TunnelDnsDegraded::NoManagedService)
+        );
+        plan.dns_servers.clear();
+        assert_eq!(
+            dns_degraded_reason(&plan, false),
+            Some(TunnelDnsDegraded::NoDnsServers)
+        );
+    }
+
+    #[test]
+    fn utun_names() {
+        assert!(is_utun_name("utun10"));
+        assert!(!is_utun_name("utun"));
+        assert!(!is_utun_name("fracture0"));
+    }
+
+    struct PhysicalOnly;
+
+    impl TunnelRouteAdapter for PhysicalOnly {
+        fn physical_default(
+            &self,
+            _exclude: Option<&str>,
+        ) -> Result<proxy_os::PhysicalRoute, proxy_os::OsProxyError> {
+            Ok(proxy_os::PhysicalRoute {
+                interface: "phys0".into(),
+                gateway_v4: Some("192.168.1.1".parse().unwrap()),
+                gateway_v6: None,
+            })
+        }
+
+        fn add_route(
+            &self,
+            _entry: &proxy_os::RouteEntry,
+        ) -> Result<proxy_os::route::RouteApplyResult, proxy_os::OsProxyError> {
+            unreachable!("prepare must not mutate routes")
+        }
+
+        fn delete_route(
+            &self,
+            _entry: &proxy_os::RouteEntry,
+        ) -> Result<proxy_os::route::RouteDeleteResult, proxy_os::OsProxyError> {
+            unreachable!("prepare must not mutate routes")
+        }
+
+        fn restore_dns(&self, _dns: &DnsSnapshot) -> Result<(), proxy_os::OsProxyError> {
+            unreachable!("prepare must not mutate DNS")
+        }
+    }
+
+    struct NothingExists;
+
+    impl InterfaceProbe for NothingExists {
+        fn exists(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    /// L2/W3: without a configured name, `prepare` yields a tun inbound on the shared
+    /// per-OS name and binds every outbound to the physical interface (no live VM needed).
+    #[test]
+    fn prepare_builds_desktop_tun_bound_to_physical_interface() {
+        let tunnel = Tunnel::new(Arc::new(PhysicalOnly), Arc::new(NothingExists));
+        let env = StrategyEnv::new(&proxy_core::AppConfig::default(), std::env::temp_dir());
+        let runtime = tunnel
+            .prepare(&env, &["vless://a@192.0.2.1:443".to_string()])
+            .expect("prepare");
+        let expected = if cfg!(target_os = "macos") {
+            "utun10"
+        } else if cfg!(windows) {
+            proxy_core::consts::service::TUN_INTERFACE_WINDOWS
+        } else {
+            proxy_core::consts::service::TUN_INTERFACE_LINUX
+        };
+        match &runtime.profile {
+            XrayInboundProfile::DesktopTun { name, .. } => assert_eq!(name, expected),
+            other => panic!("expected DesktopTun, got {other:?}"),
+        }
+        assert!(runtime.is_tunnel());
+        assert_eq!(runtime.bind_interface.as_deref(), Some("phys0"));
+    }
+
+    #[test]
+    fn resolve_dedups_ip_literals() {
+        let links = vec![
+            "vless://a@192.0.2.1:443".to_string(),
+            "vless://b@192.0.2.1:8443".to_string(),
+            "vless://c@[2001:db8::1]:443".to_string(),
+        ];
+
+        let resolved = resolve_server_ips(&links);
+
+        assert_eq!(
+            resolved,
+            ["192.0.2.1", "2001:db8::1"].map(|address| address.parse::<IpAddr>().unwrap())
+        );
+    }
+}

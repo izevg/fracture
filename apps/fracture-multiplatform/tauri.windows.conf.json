@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "bundle-staging/wintun.dll": "wintun.dll"
+    }
+  }
+}

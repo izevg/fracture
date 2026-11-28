@@ -1,0 +1,105 @@
+package io.fracture.client.vpn
+
+import io.fracture.client.vpn.store.VpnStatusStore
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Disconnect → reconnect crash contract.
+ *
+ * Falsifies: user disconnect calls stopSelf(), onDestroy later tears down the
+ * second ACTION_START (startGeneration++ / Xray stop / close TUN) and the app
+ * aborts a few seconds after the second connect.
+ */
+class VpnServiceLifecycleTest {
+    @Test
+    fun startSupersededByNewerOff_doesNotEstablish() {
+        // START seq 1, then OFF seq 2 reached the service before the START task ran.
+        assertFalse(VpnServiceLifecycle.shouldEstablish(1L, latestStopSeq = 2L, destroyRequested = false))
+        // OFF seq 2 then ON seq 3: the newer START establishes.
+        assertTrue(VpnServiceLifecycle.shouldEstablish(3L, latestStopSeq = 2L, destroyRequested = false))
+        // No OFF seen.
+        assertTrue(VpnServiceLifecycle.shouldEstablish(1L, latestStopSeq = 0L, destroyRequested = false))
+    }
+
+    @Test
+    fun startAfterDestroyRequested_doesNotEstablish() {
+        assertFalse(VpnServiceLifecycle.shouldEstablish(5L, latestStopSeq = 0L, destroyRequested = true))
+    }
+
+    @Test
+    fun giveUpAfterRejectedStart_removesForegroundAndStops() {
+        val pending = PendingStartTracker()
+        // START 1 becomes the session; START 2 is rejected (session exists); STOP 3 follows.
+        pending.onDelivered(1); pending.enqueueStart(1)
+        pending.onDelivered(2); pending.enqueueStart(2)
+        pending.retireStart(1) // started
+        pending.retireStart(2) // rejected: retired on the executor
+        pending.onDelivered(3) // user STOP
+        assertFalse(pending.hasPendingStarts())
+        assertTrue(VpnServiceLifecycle.shouldRemoveForegroundAfterStop(pending.hasPendingStarts()))
+        assertEquals(3, VpnServiceLifecycle.stopSelfId(pending.hasPendingStarts(), pending.latestDelivered(), stopStartId = 1))
+    }
+
+    @Test
+    fun pendingStart_keepsForegroundUntilRetired() {
+        val pending = PendingStartTracker()
+        pending.onDelivered(1); pending.enqueueStart(1)
+        pending.onDelivered(2); pending.enqueueStart(2)
+        pending.retireStart(1)
+        assertTrue(pending.hasPendingStarts())
+        assertFalse(VpnServiceLifecycle.shouldRemoveForegroundAfterStop(pending.hasPendingStarts()))
+        assertEquals(1, VpnServiceLifecycle.stopSelfId(true, pending.latestDelivered(), stopStartId = 1))
+    }
+
+    @Test
+    fun rejectedStartWithNoSessionAndNoPending_finishesStop() {
+        assertTrue(VpnServiceLifecycle.shouldFinishAfterRejectedStart(hasPendingStarts = false, hasSession = false))
+        assertFalse(VpnServiceLifecycle.shouldFinishAfterRejectedStart(hasPendingStarts = false, hasSession = true))
+        assertFalse(VpnServiceLifecycle.shouldFinishAfterRejectedStart(hasPendingStarts = true, hasSession = false))
+    }
+
+    @Test
+    fun revokeQueuedBeforeDestroy_keepsRevokedAndClearsDesire() {
+        assertEquals(
+            VpnStatusStore.State.REVOKED,
+            VpnServiceLifecycle.destroyStatusAfter(revokePending = true, state = VpnStatusStore.State.CONNECTED),
+        )
+        assertEquals(
+            VpnStatusStore.State.REVOKED,
+            VpnServiceLifecycle.destroyStatusAfter(revokePending = true, state = VpnStatusStore.State.REVOKED),
+        )
+        assertEquals(
+            VpnStatusStore.State.DISCONNECTED,
+            VpnServiceLifecycle.destroyStatusAfter(revokePending = false, state = VpnStatusStore.State.CONNECTED),
+        )
+        assertNull(VpnServiceLifecycle.destroyStatusAfter(revokePending = false, state = VpnStatusStore.State.DISCONNECTED))
+        assertTrue(VpnServiceLifecycle.shouldClearDesireOnDestroy(revokePending = true))
+        assertFalse(VpnServiceLifecycle.shouldClearDesireOnDestroy(revokePending = false))
+    }
+
+    @Test
+    fun destroyCleanup_ignoresForeignRuntime() {
+        // Global xray running (a newer instance) is not an input at all.
+        assertFalse(VpnServiceLifecycle.shouldCleanupTunnelOnDestroy(hasTun = false, holdsRuntimeOwner = false))
+        assertTrue(VpnServiceLifecycle.shouldCleanupTunnelOnDestroy(hasTun = true, holdsRuntimeOwner = false))
+        assertTrue(VpnServiceLifecycle.shouldCleanupTunnelOnDestroy(hasTun = false, holdsRuntimeOwner = true))
+    }
+
+    @Test
+    fun metricsTick_throwingTickKeepsChainAlive_viaGenerationOnly() {
+        // The chain continues while the generation is current, regardless of tick outcome.
+        assertTrue(VpnServiceLifecycle.shouldRescheduleMetricsTick(7L, 7L))
+        assertFalse(VpnServiceLifecycle.shouldRescheduleMetricsTick(8L, 7L))
+    }
+
+    @Test
+    fun lifecycleTask_isNoOpAfterDestroyOrShutdown() {
+        assertFalse(VpnServiceLifecycle.shouldRunLifecycleTask(executorShutdown = true, destroyed = false))
+        assertFalse(VpnServiceLifecycle.shouldRunLifecycleTask(executorShutdown = false, destroyed = true))
+        assertTrue(VpnServiceLifecycle.shouldRunLifecycleTask(executorShutdown = false, destroyed = false))
+    }
+}

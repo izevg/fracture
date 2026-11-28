@@ -1,0 +1,16 @@
+# Layout guard exemptions. One glob per line, each with a one-line justification after '#'.
+# Semantics: `*` matches within one path segment; `dir/**` matches dir and its whole subtree.
+# Do not add lines without maintainer approval.
+.  # repo root: Cargo.toml, README, LICENSE and other mandatory top-level files
+apps/fracture-multiplatform  # Vite/Tauri/TS tool-mandated manifests and configs
+crates/*  # each crate root holds Cargo.toml, README and build.rs
+apps/fracture-multiplatform/gen/android  # Gradle project root files required by the Android toolchain
+apps/fracture-multiplatform/gen/android/gradle/wrapper  # Gradle wrapper files fixed by Gradle
+apps/fracture-multiplatform/gen/android/buildSrc/**  # Gradle buildSrc convention plugins, tool-mandated layout
+apps/fracture-multiplatform/src/types/generated  # generated TypeScript contract output
+apps/fracture-multiplatform/gen/schemas  # generated Tauri capability schemas
+apps/fracture-multiplatform/icons/**  # platform-mandated icon asset sets
+apps/fracture-multiplatform/gen/android/app/src/main/res/**  # Android resource directories required by the platform
+docs/design/**  # design exports, flat by nature
+third_party/**  # vendored submodules, not ours to restructure
+.github/workflows  # GitHub requires workflow files in this one directory

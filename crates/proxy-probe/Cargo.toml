@@ -1,0 +1,22 @@
+[package]
+name = "proxy-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Connection-carousel probe runner: the only probe I/O (reqwest socks5h through loopback probe inbounds)"
+
+[lib]
+name = "proxy_probe"
+path = "src/lib.rs"
+
+[dependencies]
+proxy-core = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

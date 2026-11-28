@@ -1,0 +1,10 @@
+# Fracture quality harness for hookah 0.5.0.
+# https://github.com/izevg/hookah — configuration.md: only [env] is applied.
+# Unknown keys are ignored, so tool commands stay on auto-detection.
+# Map, owners, and stage entry points: docs/quality.md.
+
+[env]
+# Tool processes only. Budgets (HOOKAH_TEST_BUDGET, HOOKAH_MUTATION_MAX_*)
+# are read from the hook process, not from this table.
+CARGO_TERM_COLOR = "always"
+RUST_BACKTRACE = "1"

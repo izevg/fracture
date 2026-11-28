@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WiX fragment: Fracture production layout (service, Xray, ProgramData, IPC helpers).
+  Built with Tauri MSI; paths match docs/architecture/overview.md §7 Windows.
+  Tauri runs candle with only `-arch <x64|arm64>` and `-dSourceDir`: do not reference other
+  preprocessor variables (component bitness follows -arch). Sources resolve from this file's dir
+  because candle/light run in target/release/wix/<arch>. `xmlns:util` makes Tauri pass WixUtilExtension.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Directory Id="FRACTUREBIN" Name="bin" />
+      <Directory Id="FRACTURESCRIPTS" Name="scripts" />
+    </DirectoryRef>
+
+    <DirectoryRef Id="TARGETDIR">
+      <Directory Id="SystemFolder" />
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="FractureDataDir" Name="Fracture">
+          <Directory Id="FractureLogsDir" Name="logs" />
+          <Directory Id="FractureStateDir" Name="state" />
+        </Directory>
+      </Directory>
+    </DirectoryRef>
+
+    <ComponentGroup Id="FractureProductionComponents">
+      <Component Id="Cmp_FractureServiceExe" Guid="*" Directory="FRACTUREBIN">
+        <File
+          Id="FractureServiceExe"
+          Name="fracture-service.exe"
+          Source="$(sys.SOURCEFILEDIR)..\..\bundle-staging\fracture-service.exe"
+          KeyPath="yes" />
+        <ServiceInstall
+          Id="FractureServiceInstaller"
+          Name="FractureService"
+          DisplayName="Fracture Service"
+          Description="Fracture system service: Xray engine lifecycle, IPC, and OS proxy management."
+          Type="ownProcess"
+          Start="auto"
+          Vital="yes"
+          Arguments="--service"
+          ErrorControl="normal"
+          Account="LocalSystem">
+          <util:ServiceConfig
+            FirstFailureActionType="restart"
+            SecondFailureActionType="restart"
+            ThirdFailureActionType="restart"
+            ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl
+          Id="FractureServiceController"
+          Name="FractureService"
+          Start="install"
+          Stop="both"
+          Remove="uninstall"
+          Wait="yes" />
+      </Component>
+
+      <Component Id="Cmp_FractureXrayExe" Guid="*" Directory="FRACTUREBIN">
+        <File
+          Id="FractureXrayExe"
+          Name="xray.exe"
+          Source="$(sys.SOURCEFILEDIR)..\..\bundle-staging\xray.exe"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="Cmp_FractureWintunDll" Guid="*" Directory="FRACTUREBIN">
+        <File
+          Id="FractureWintunDll"
+          Name="wintun.dll"
+          Source="$(sys.SOURCEFILEDIR)..\..\bundle-staging\wintun.dll"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="Cmp_FractureIpcDisableScript" Guid="*" Directory="FRACTURESCRIPTS">
+        <File
+          Id="FractureIpcDisableScript"
+          Name="ipc-disable-proxy.ps1"
+          Source="$(sys.SOURCEFILEDIR)ipc-disable-proxy.ps1"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="Cmp_FractureDataRoot" Guid="*" Directory="FractureDataDir">
+        <CreateFolder>
+          <util:PermissionEx User="Users" GenericRead="yes" GenericWrite="yes" />
+        </CreateFolder>
+        <RegistryValue
+          Root="HKLM"
+          Key="Software\io.fracture\Fracture"
+          Name="DataDir"
+          Type="string"
+          Value="[FractureDataDir]"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="Cmp_FractureLogsDir" Guid="*" Directory="FractureLogsDir">
+        <CreateFolder>
+          <util:PermissionEx User="Users" GenericRead="yes" GenericWrite="yes" />
+        </CreateFolder>
+        <RegistryValue
+          Root="HKLM"
+          Key="Software\io.fracture\Fracture\logs"
+          Name="installed"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="Cmp_FractureStateDir" Guid="*" Directory="FractureStateDir">
+        <CreateFolder>
+          <util:PermissionEx User="Users" GenericRead="yes" GenericWrite="yes" />
+        </CreateFolder>
+        <RegistryValue
+          Root="HKLM"
+          Key="Software\io.fracture\Fracture\state"
+          Name="installed"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="Cmp_FractureDefaultConfig" Guid="*" Directory="FractureDataDir" NeverOverwrite="yes" Permanent="yes">
+        <File
+          Id="FractureConfigFile"
+          Name="config.toml"
+          Source="$(sys.SOURCEFILEDIR)default-config.toml"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <CustomAction
+      Id="DisableLegacyProxyOnInstall"
+      Directory="INSTALLDIR"
+      ExeCommand="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;&amp; { $env:ACCESS_PROXY_IPC='AccessProxy'; &amp; '[INSTALLDIR]scripts\ipc-disable-proxy.ps1' }&quot;"
+      Execute="deferred"
+      Impersonate="yes"
+      Return="ignore" />
+
+    <CustomAction
+      Id="DisableFractureProxyOnUninstall"
+      Directory="INSTALLDIR"
+      ExeCommand="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]scripts\ipc-disable-proxy.ps1&quot;"
+      Execute="deferred"
+      Impersonate="yes"
+      Return="ignore" />
+
+    <CustomAction
+      Id="RemoveLegacyAccessProxyService"
+      Directory="SystemFolder"
+      ExeCommand="cmd.exe /c sc stop AccessProxyService &amp; sc delete AccessProxyService"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <!-- Same fragment as the referenced ComponentGroup: light drops unreferenced fragments. -->
+    <InstallExecuteSequence>
+      <Custom Action="RemoveLegacyAccessProxyService" Before="StopServices">NOT REMOVE</Custom>
+      <Custom Action="DisableFractureProxyOnUninstall" Before="StopServices">REMOVE</Custom>
+      <Custom Action="DisableLegacyProxyOnInstall" After="InstallFiles">NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

@@ -1,0 +1,400 @@
+{
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 40100,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "probe-pass",
+            "user": "probe-user"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "tag": "probe-in-0"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 40101,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "probe-pass",
+            "user": "probe-user"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "tag": "probe-in-1"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 40102,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "probe-pass",
+            "user": "probe-user"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "tag": "probe-in-2"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 40103,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "probe-pass",
+            "user": "probe-user"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "tag": "probe-in-3"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 40104,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "probe-pass",
+            "user": "probe-user"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "tag": "probe-in-4"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 40105,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "probe-pass",
+            "user": "probe-user"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "tag": "probe-in-5"
+    }
+  ],
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xh.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-1111-1111-1111-111111111111"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "kXaExRkDbOe9iLXO3AZpsNyvKbwNyCGWNuGNeDtII1Y",
+          "serverName": "xh.example.com",
+          "shortId": "ab12cd34",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "xhttpSettings": {
+          "host": "xh.example.com",
+          "mode": "stream-up",
+          "path": "/stream/v1"
+        }
+      },
+      "tag": "probe-0"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xh.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-1111-1111-1111-111111111111"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "kXaExRkDbOe9iLXO3AZpsNyvKbwNyCGWNuGNeDtII1Y",
+          "serverName": "xh.example.com",
+          "shortId": "ab12cd34",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "sockopt": {
+          "dialerProxy": "frag-1"
+        },
+        "xhttpSettings": {
+          "host": "xh.example.com",
+          "mode": "stream-up",
+          "path": "/stream/v1"
+        }
+      },
+      "tag": "probe-1"
+    },
+    {
+      "protocol": "freedom",
+      "settings": {
+        "fragment": {
+          "interval": "10-20",
+          "length": "100-200",
+          "packets": "tlshello"
+        }
+      },
+      "tag": "frag-1"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xh.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-1111-1111-1111-111111111111"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "kXaExRkDbOe9iLXO3AZpsNyvKbwNyCGWNuGNeDtII1Y",
+          "serverName": "xh.example.com",
+          "shortId": "ab12cd34",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "sockopt": {
+          "tcpKeepAliveIdle": 20,
+          "tcpKeepAliveInterval": 10
+        },
+        "xhttpSettings": {
+          "extra": {
+            "xmux": {
+              "cMaxReuseTimes": "32-64",
+              "hKeepAlivePeriod": 20,
+              "hMaxRequestTimes": "600-900",
+              "maxConcurrency": "4-8"
+            }
+          },
+          "host": "xh.example.com",
+          "mode": "stream-up",
+          "path": "/stream/v1"
+        }
+      },
+      "tag": "probe-2"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xh.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-1111-1111-1111-111111111111"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "realitySettings": {
+          "fingerprint": "firefox",
+          "publicKey": "kXaExRkDbOe9iLXO3AZpsNyvKbwNyCGWNuGNeDtII1Y",
+          "serverName": "xh.example.com",
+          "shortId": "ab12cd34",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "xhttpSettings": {
+          "host": "xh.example.com",
+          "mode": "stream-up",
+          "path": "/stream/v1"
+        }
+      },
+      "tag": "probe-3"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xh.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-1111-1111-1111-111111111111"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "realitySettings": {
+          "fingerprint": "firefox",
+          "publicKey": "kXaExRkDbOe9iLXO3AZpsNyvKbwNyCGWNuGNeDtII1Y",
+          "serverName": "xh.example.com",
+          "shortId": "ab12cd34",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "sockopt": {
+          "dialerProxy": "frag-4"
+        },
+        "xhttpSettings": {
+          "host": "xh.example.com",
+          "mode": "stream-up",
+          "path": "/stream/v1"
+        }
+      },
+      "tag": "probe-4"
+    },
+    {
+      "protocol": "freedom",
+      "settings": {
+        "fragment": {
+          "interval": "10-20",
+          "length": "100-200",
+          "packets": "tlshello"
+        }
+      },
+      "tag": "frag-4"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xh.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-1111-1111-1111-111111111111"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "realitySettings": {
+          "fingerprint": "safari",
+          "publicKey": "kXaExRkDbOe9iLXO3AZpsNyvKbwNyCGWNuGNeDtII1Y",
+          "serverName": "xh.example.com",
+          "shortId": "ab12cd34",
+          "spiderX": "/"
+        },
+        "security": "reality",
+        "xhttpSettings": {
+          "host": "xh.example.com",
+          "mode": "stream-up",
+          "path": "/stream/v1"
+        }
+      },
+      "tag": "probe-5"
+    },
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "inboundTag": [
+          "probe-in-0"
+        ],
+        "outboundTag": "probe-0",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "probe-in-1"
+        ],
+        "outboundTag": "probe-1",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "probe-in-2"
+        ],
+        "outboundTag": "probe-2",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "probe-in-3"
+        ],
+        "outboundTag": "probe-3",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "probe-in-4"
+        ],
+        "outboundTag": "probe-4",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "probe-in-5"
+        ],
+        "outboundTag": "probe-5",
+        "type": "field"
+      }
+    ]
+  }
+}

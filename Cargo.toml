@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/proxy-core",
+  "crates/proxy-ipc",
+  "crates/proxy-os",
+  "crates/proxy-probe",
+  "crates/proxy-service",
+  "crates/relay-publisher",
+  "apps/fracture-multiplatform",
+]
+
+[workspace.package]
+version = "1.1.0"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/izevg/fracture"
+authors = ["Fracture"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+ipnet = { version = "2" }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+proxy-core = { path = "crates/proxy-core" }
+proxy-ipc = { path = "crates/proxy-ipc" }
+proxy-os = { path = "crates/proxy-os" }
+proxy-probe = { path = "crates/proxy-probe" }
+
+[patch.crates-io]
+# alloc-stdlib 0.2.3 on crates.io resolves alloc-no-stdlib 3.0.0, conflicting with brotli-decompressor (<3).
+alloc-no-stdlib = { git = "https://github.com/dropbox/rust-alloc-no-stdlib", tag = "0.2.3" }
+alloc-stdlib = { git = "https://github.com/dropbox/rust-alloc-no-stdlib", tag = "0.2.3" }

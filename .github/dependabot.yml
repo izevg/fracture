@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: npm
+    directory: /apps/fracture-multiplatform
+    schedule:
+      interval: weekly
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: gradle
+    directory: /apps/fracture-multiplatform/gen/android
+    schedule:
+      interval: monthly
+    ignore:
+      # Parked: Gradle 9.x embeds Kotlin 2.4 and needs AGP 9; requires migrating
+      # buildSrc/tauri-generated scripts (kotlinOptions, kotlin-android). Tracked separately.
+      - dependency-name: gradle-wrapper
+        update-types: [version-update:semver-major]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

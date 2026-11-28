@@ -1,0 +1,28 @@
+[Unit]
+Description=Fracture subscription capabilities publisher
+After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+DynamicUser=yes
+LoadCredential=publisher.json:/etc/fracture/relay/publisher/config.json
+LoadCredential=ticket-key:/etc/fracture/relay/publisher/ticket-key
+ExecStart=/usr/local/libexec/fracture/relay-publisher
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

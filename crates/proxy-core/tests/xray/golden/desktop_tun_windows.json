@@ -1,0 +1,276 @@
+{
+  "burstObservatory": {
+    "pingConfig": {
+      "connectivity": "https://www.apple.com/library/test/success.html",
+      "destination": "https://connectivitycheck.gstatic.com/generate_204",
+      "httpMethod": "HEAD",
+      "interval": "30s",
+      "sampling": 3,
+      "timeout": "5s"
+    },
+    "subjectSelector": [
+      "proxy-"
+    ]
+  },
+  "dns": {
+    "queryStrategy": "UseIP",
+    "servers": [
+      {
+        "address": "1.1.1.1",
+        "domains": [
+          "full:reality.example.com",
+          "full:ws.example.com"
+        ],
+        "skipFallback": true
+      },
+      {
+        "address": "8.8.8.8",
+        "domains": [
+          "full:reality.example.com",
+          "full:ws.example.com"
+        ],
+        "skipFallback": true
+      },
+      {
+        "address": "tcp://1.1.1.1:53",
+        "skipFallback": false
+      },
+      {
+        "address": "tcp://8.8.8.8:53",
+        "skipFallback": false
+      }
+    ],
+    "tag": "dns-internal"
+  },
+  "inbounds": [
+    {
+      "protocol": "tun",
+      "settings": {
+        "MTU": 1400,
+        "name": "Fracture"
+      },
+      "sniffing": {
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "enabled": true
+      },
+      "tag": "tun-in"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 12334,
+      "protocol": "mixed",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "enabled": true
+      },
+      "tag": "mixed-in"
+    }
+  ],
+  "log": {
+    "loglevel": "info"
+  },
+  "metrics": {
+    "listen": "127.0.0.1:12435",
+    "tag": "fracture-metrics"
+  },
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "reality.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-1111-1111-1111-111111111111"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "kXaExRkDbOe9iLXO3AZpsNyvKbwNyCGWNuGNeDtII1Y",
+          "serverName": "reality.example.com"
+        },
+        "security": "reality",
+        "sockopt": {
+          "interface": "Ethernet"
+        }
+      },
+      "tag": "proxy-reality-1"
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "ws.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "tls",
+        "sockopt": {
+          "interface": "Ethernet"
+        },
+        "tlsSettings": {
+          "allowInsecure": false,
+          "serverName": "ws.example.com"
+        },
+        "wsSettings": {
+          "host": "ws.example.com",
+          "path": "/ws"
+        }
+      },
+      "tag": "proxy-ws-1"
+    },
+    {
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "interface": "Ethernet"
+        }
+      },
+      "tag": "direct"
+    },
+    {
+      "protocol": "blackhole",
+      "tag": "block"
+    },
+    {
+      "protocol": "dns",
+      "streamSettings": {
+        "sockopt": {
+          "interface": "Ethernet"
+        }
+      },
+      "tag": "dns-out"
+    }
+  ],
+  "policy": {
+    "system": {
+      "statsInboundDownlink": true,
+      "statsInboundUplink": true,
+      "statsOutboundDownlink": true,
+      "statsOutboundUplink": true
+    }
+  },
+  "routing": {
+    "balancers": [
+      {
+        "fallbackTag": "proxy-reality-1",
+        "selector": [
+          "proxy-"
+        ],
+        "strategy": {
+          "settings": {
+            "costs": [
+              {
+                "match": "^proxy-reality-",
+                "regexp": true,
+                "value": 0.0
+              },
+              {
+                "match": "^proxy-xhttp-",
+                "regexp": true,
+                "value": 1000.0
+              },
+              {
+                "match": "^proxy-ws-",
+                "regexp": true,
+                "value": 2000.0
+              }
+            ],
+            "expected": 1,
+            "maxRTT": "3s"
+          },
+          "type": "leastLoad"
+        },
+        "tag": "proxy-auto"
+      }
+    ],
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "balancerTag": "proxy-auto",
+        "inboundTag": [
+          "dns-internal"
+        ],
+        "network": "tcp",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "dns-internal"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "tun-in"
+        ],
+        "network": "tcp,udp",
+        "outboundTag": "dns-out",
+        "port": "53",
+        "type": "field"
+      },
+      {
+        "domain": [
+          "domain:local"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      },
+      {
+        "ip": [
+          "10.0.0.0/8",
+          "10.10.0.0/16",
+          "127.0.0.0/8",
+          "169.254.0.0/16",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "::1/128",
+          "fc00::/7",
+          "fe80::/10"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      },
+      {
+        "balancerTag": "proxy-auto",
+        "inboundTag": [
+          "tun-in",
+          "mixed-in"
+        ],
+        "type": "field"
+      }
+    ]
+  },
+  "stats": {}
+}

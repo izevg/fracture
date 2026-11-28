@@ -1,0 +1,6 @@
+[submodule "third_party/xray-core"]
+	path = third_party/xray-core
+	url = https://github.com/XTLS/Xray-core.git
+[submodule "third_party/libXray"]
+	path = third_party/libXray
+	url = https://github.com/XTLS/libXray.git

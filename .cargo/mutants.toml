@@ -1,0 +1,24 @@
+# cargo-mutants configuration for the Fracture Rust workspace.
+# Aligned with official Hookah docs (https://github.com/izevg/hookah):
+#   - Shared cache directory `target/hookah-mutants` so manual/wrapper runs and
+#     `hookah` stop hooks share one `--iterate` cache.
+#   - `[profile.mutants]` in root Cargo.toml (debug = "none", inherits = "test")
+#     is intentionally not enabled here until manifest edits are coordinated.
+
+output = "target/hookah-mutants"
+
+# Give mutants headroom under parallel load (matches Hookah's Rust runner).
+timeout_multiplier = 3
+minimum_test_timeout = 60
+
+# Portable exclusions for non-unit-mutable targets:
+#   - apps/fracture-multiplatform: Tauri/Android shell (requires staged binaries & frontend dist)
+#   - examples, benches, build scripts: not runtime unit-test targets (matches Hookah policy)
+#   - proxy-os/src/unsupported.rs: fallback adapter only compiled on non-macOS/non-Windows hosts
+exclude_globs = [
+    "apps/fracture-multiplatform/**",
+    "**/examples/**",
+    "**/benches/**",
+    "**/build.rs",
+    "crates/proxy-os/src/unsupported.rs",
+]
