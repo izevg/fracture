@@ -15,6 +15,13 @@ use tokio::{net::TcpListener, task::JoinHandle};
 const TARGET: &str = "/sub/fixture";
 const BODY: &[u8] = b"\nfixture subscription\r\n";
 
+fn expected_digest(body: &[u8]) -> String {
+    Sha256::digest(body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 struct Fixture {
     origin: String,
     publisher: JoinHandle<Result<(), relay_publisher::Error>>,
@@ -59,7 +66,7 @@ impl Fixture {
                 "target": TARGET,
                 "revision": 3,
                 "expires_at": expires_at,
-                "subscription_digest": format!("{:x}", Sha256::digest(&body)),
+                "subscription_digest": expected_digest(&body),
                 "profiles": profiles,
             }],
         });
@@ -451,10 +458,7 @@ async fn companion_publishes_a_manifest_for_the_rechecked_subscription() {
         serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
     assert_eq!(manifest["schema_version"], 1);
     assert_eq!(manifest["revision"], 3);
-    assert_eq!(
-        manifest["subscription_digest"],
-        format!("{:x}", Sha256::digest(BODY))
-    );
+    assert_eq!(manifest["subscription_digest"], expected_digest(BODY));
     assert_eq!(manifest["profiles"], json!([]));
     assert_eq!(fixture.fetched.load(Ordering::Relaxed), 2);
 }

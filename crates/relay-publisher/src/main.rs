@@ -18,6 +18,11 @@ fn run() -> Result<(), relay_publisher::Error> {
     let check = match args.as_slice() {
         [] => false,
         [arg] if arg == "--check" => true,
+        [arg, file] if arg == "--describe-subscription" => {
+            let file =
+                fs::File::open(file).map_err(|_| relay_publisher::Error::SubscriptionInput)?;
+            return relay_publisher::describe_subscription(file, std::io::stdout().lock());
+        }
         _ => return Err(relay_publisher::Error::Config),
     };
     let directory = std::env::var_os("CREDENTIALS_DIRECTORY")

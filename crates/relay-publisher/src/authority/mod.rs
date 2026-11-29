@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use hyper::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, HOST, USER_AGENT,
 };
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TICKETS: usize = 1024;
 
 pub struct Upstream {
@@ -193,7 +193,12 @@ impl Tickets {
         }
         let mut signer = self.signer.clone();
         signer.update(Uuid::new_v4().as_bytes());
-        let token = format!("{:x}", signer.finalize().into_bytes());
+        let token: String = signer
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         tickets.insert(
             token.clone(),
             Ticket {

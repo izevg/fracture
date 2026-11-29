@@ -1,25 +1,29 @@
 {{ define "main" }}
+{{ $ru := eq .Language.Lang "ru" }}
 <div class="wrap">
   <section class="hero" aria-labelledby="home-title">
     <div class="hero-text">
       <h1 id="home-title">Fracture</h1>
       <p>{{ .Description }}</p>
       <div class="actions">
-        {{ with .Site.GetPage "/guide/install" }}<a class="button primary" href="{{ .RelPermalink }}">{{ .Title }}</a>{{ end }}
-        <a class="button" href="https://github.com/izevg/fracture/releases/latest">{{ if eq .Language.Lang "ru" }}Скачать{{ else }}Download{{ end }}</a>
+        <a class="button primary" href="https://github.com/izevg/fracture/releases/latest">{{ if $ru }}Скачать{{ else }}Download{{ end }} <span aria-hidden="true">↓</span></a>
+        {{ with .Site.GetPage "/guide/install" }}<a class="button" href="{{ .RelPermalink }}">{{ .Title }}</a>{{ end }}
       </div>
+      <p class="platforms">macOS <span>·</span> Windows <span>·</span> Linux <span>·</span> Android</p>
     </div>
-    <img class="hero-art" src="{{ "media/fracture-hero.webp" | relURL }}" alt="" fetchpriority="high">
+    <figure class="preview">
+      <img src="{{ "media/fracture-dashboard.webp" | relURL }}" width="512" height="337" alt="{{ if $ru }}Экран подключения Fracture с активным профилем и графиком трафика{{ else }}Fracture connection screen with an active profile and traffic chart{{ end }}" fetchpriority="high">
+      <figcaption>{{ if $ru }}Экран подключения · макет с демоданными{{ else }}Connection screen · design preview with demo data{{ end }}</figcaption>
+    </figure>
   </section>
   <div class="listing">
     {{ range .Site.Sections.ByWeight }}
     <section class="group">
       <h2><a href="{{ .RelPermalink }}">{{ .Title }}</a></h2>
       <p>{{ .Description }}</p>
-      {{ range .Pages.ByWeight }}<a class="entry" href="{{ .RelPermalink }}">{{ .Title }} <span aria-hidden="true">↗</span></a>{{ end }}
+      {{ range .Pages.ByWeight }}<a class="entry" href="{{ .RelPermalink }}">{{ .Title }} <span aria-hidden="true">→</span></a>{{ end }}
     </section>
     {{ end }}
   </div>
-  <div class="home-details prose">{{ .Content }}</div>
 </div>
 {{ end }}

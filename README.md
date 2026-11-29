@@ -18,6 +18,10 @@ If the server advertises a Telemost relay, you can opt in when Direct is unavail
 [English documentation](https://izevg.github.io/fracture/) ·
 [Документация на русском](https://izevg.github.io/fracture/ru/)
 
+[Set up Xray or 3x-ui](https://izevg.github.io/fracture/server/first-server/) ·
+[Add a relay to your subscription](https://izevg.github.io/fracture/server/relay-discovery/) ·
+[DPI and TSPU research](https://izevg.github.io/fracture/research/dpi-tspu/)
+
 </div>
 
 ## Install

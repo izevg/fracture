@@ -66,6 +66,38 @@ fn check_rejects_an_invalid_ticket_key() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid publisher ticket key"));
 }
 
+#[test]
+fn describes_a_subscription_with_an_eligible_profile_without_emitting_its_link() {
+    let directory = tempdir().unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../proxy-core/tests/relay/fixture_v1.json"
+    ))
+    .unwrap();
+    let body = fixture["raw_subscription_body"].as_str().unwrap();
+    let subscription = directory.path().join("subscription");
+    fs::write(&subscription, body).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_relay-publisher"))
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .arg("--describe-subscription")
+        .arg(subscription)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let description: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        description,
+        json!({
+            "subscription_digest": fixture["subscription_digest"],
+            "profiles": [{
+                "profile_identity": fixture["profile_identity"],
+                "outbound_digest": fixture["outbound_digest"],
+            }],
+        })
+    );
+}
+
 struct RunningPublisher(Child);
 
 impl Drop for RunningPublisher {

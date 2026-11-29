@@ -7,6 +7,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::io;
+
+pub use inventory::describe_subscription;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +26,10 @@ pub enum Error {
     Upstream,
     #[error("could not serialize manifest")]
     Manifest,
+    #[error("could not open or read subscription input (limit: 2 MiB)")]
+    SubscriptionInput,
+    #[error("could not write subscription fingerprints")]
+    SubscriptionOutput,
     #[error("publisher listener unavailable")]
     Listener(#[from] io::Error),
 }

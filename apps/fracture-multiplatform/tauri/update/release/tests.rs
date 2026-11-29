@@ -44,6 +44,24 @@ fn staged_package_is_revalidated_before_installing() {
 }
 
 #[test]
+fn staged_package_verification_hashes_each_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive");
+    let mut bytes = vec![1; 65_537];
+    let asset = Asset {
+        name: "archive".to_owned(),
+        size: bytes.len() as u64,
+        digest: Sha256::digest(&bytes).into(),
+    };
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert_eq!(asset.verify_file(&path), Ok(()));
+    bytes[65_536] = 0;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(asset.verify_file(&path), Err(Error::InvalidAsset));
+}
+
+#[test]
 fn tampered_metadata_wrong_platform_and_replayed_signature_are_rejected() {
     let manifest = manifest();
     let version = Version::new(2, 0, 0);
