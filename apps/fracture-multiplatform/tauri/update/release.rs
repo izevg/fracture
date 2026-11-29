@@ -147,9 +147,21 @@ pub(super) struct Asset {
 impl Asset {
     pub(super) fn verify_file(&self, path: &Path) -> Result<(), Error> {
         let file = File::open(path).map_err(|_| Error::InvalidAsset)?;
+        let mut input = file.take(self.size + 1);
         let mut digest = Sha256::new();
-        let size = io::copy(&mut file.take(self.size + 1), &mut digest)
-            .map_err(|_| Error::InvalidAsset)?;
+        let mut size = 0;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            match input.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    digest.update(&buffer[..count]);
+                    size += count as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Error::InvalidAsset),
+            }
+        }
         self.validate(size, digest)
     }
 
