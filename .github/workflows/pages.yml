@@ -47,7 +47,10 @@ jobs:
           for route in server/first-server server/telemost server/relay-discovery research/dpi-tspu; do
             test -s "public/$route/index.html" && test -s "public/ru/$route/index.html"
           done
-          test -s public/media/fracture-dashboard.webp
+          test -s public/media/fracture-connection.webp
+          cmp static/media/fracture-app.png public/media/fracture-app.png
+          grep -Fq "media/fracture-app.png" public/index.html
+          grep -Fq "media/fracture-app.png" public/ru/index.html
           test -s public/fonts/geist-cyrillic.woff2
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

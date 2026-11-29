@@ -287,8 +287,9 @@ publish_windows() {
       trap 'rm -rf -- "$installer_dir"' EXIT
       cp "$msi" "$installer_dir/input.msi"
       cp "${SCRIPT_DIR}/installer/windows.nsi" "$installer_dir/installer.nsi"
+      cp "${REPO_ROOT}/apps/fracture-multiplatform/icons/icon.ico" "$installer_dir/application.ico"
       cd "$installer_dir"
-      makensis -DINPUT_MSI=input.msi -DOUTPUT_EXE=setup.exe installer.nsi
+      makensis -DAPP_ICON=application.ico -DINPUT_MSI=input.msi -DOUTPUT_EXE=setup.exe installer.nsi
       publish "$installer_dir/setup.exe" "fracture-${VERSION}-windows-${ARCH}.exe"
     )
   fi

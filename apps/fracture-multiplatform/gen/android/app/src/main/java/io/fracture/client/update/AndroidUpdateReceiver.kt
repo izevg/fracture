@@ -89,7 +89,7 @@ class AndroidUpdateReceiver : BroadcastReceiver() {
     notifications.notify(
       CHANNEL, id,
       NotificationCompat.Builder(context, CHANNEL)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle(context.getString(title))
         .setContentText(context.getString(text))
         .setContentIntent(open)

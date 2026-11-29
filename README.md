@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/site/static/media/fracture-icon.png" width="144" alt="Fracture logo">
+<img src="docs/site/static/media/fracture-app.png" width="144" alt="Fracture logo">
 
 # Fracture
 

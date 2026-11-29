@@ -8,6 +8,7 @@ import { wizardStepIndex } from "@/features/onboarding";
 
 import {
   NeoBadge,
+  NeoBrandMark,
   NeoButton,
   NeoConnectionToggle,
   NeoInputFrame,
@@ -568,7 +569,7 @@ export function MobileSetupWizardScreen({ app }: MobileSetupWizardScreenProps) {
           data-screen-heading=""
           className="neo-focus-ring font-display text-display tracking-tighter text-primary-fixed neo-text-glow-primary"
         >
-          Fracture
+          <NeoBrandMark showWordmark wordmarkClassName="truncate" />
         </h1>
         <p className="mt-2 font-code-sm text-code-sm uppercase tracking-widest text-on-surface-variant">
           Первичная настройка
