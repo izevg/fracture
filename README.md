@@ -1,59 +1,63 @@
+<div align="center">
+
+<img src="docs/site/static/media/fracture-icon.png" width="144" alt="Fracture logo">
+
 # Fracture
 
-Cross-platform system proxy with a tray UI. Fracture runs an [Xray](https://github.com/XTLS/Xray-core) mixed inbound and configures the operating system's HTTP, HTTPS and SOCKS proxy to use it, with a tunnel (VPN) mode in progress. Desktop (macOS, Windows, Linux) and Android.
+An open-source Xray client for macOS, Windows, Linux, and Android.
 
-![Fracture main screen](docs/design/desktop/01-main/screenshot.png)
+Use a system proxy or a VPN tunnel with the Xray or 3x-ui subscription you already have.
+If the server advertises a Telemost relay, you can opt in when Direct is unavailable.
 
-## Why
+[![CI](https://github.com/izevg/fracture/actions/workflows/ci.yml/badge.svg)](https://github.com/izevg/fracture/actions/workflows/ci.yml)
+[![Documentation](https://github.com/izevg/fracture/actions/workflows/pages.yml/badge.svg)](https://izevg.github.io/fracture/)
+[![Release](https://img.shields.io/github/v/release/izevg/fracture)](https://github.com/izevg/fracture/releases/latest)
+[![License MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 
-- One subscription URL, one switch: the privileged service installs the proxy settings and restores them when you disconnect, quit or crash.
-- Small trust boundary: the UI is unprivileged and talks to a root/LocalSystem service over authenticated local IPC.
-- Pinned, reproducible Xray builds shipped inside the installer.
+[Download](https://github.com/izevg/fracture/releases/latest) ·
+[English documentation](https://izevg.github.io/fracture/) ·
+[Документация на русском](https://izevg.github.io/fracture/ru/)
+
+</div>
 
 ## Install
 
-Download the latest build from [GitHub Releases](https://github.com/izevg/fracture/releases) and verify it against `SHA256SUMS`.
+| Platform | Package |
+| --- | --- |
+| macOS, Apple Silicon | DMG |
+| Windows, x64 | EXE or MSI |
+| Linux, amd64 | DEB or RPM. AppImage uses the service from either package. |
+| Android, arm64 | Signed APK. AAB for app-store distribution. |
 
-| Platform | Artifact | Install guide |
-| --- | --- | --- |
-| macOS (arm64) | `.dmg` | [docs/packaging/macos.md](docs/packaging/macos.md) |
-| Windows (x64) | `.msi` | [docs/packaging/windows.md](docs/packaging/windows.md) |
-| Linux | `.deb` | [docs/packaging/](docs/packaging/) |
-| Android | universal `.apk` | [docs/packaging/android.md](docs/packaging/android.md) |
-
-Do not commit subscription URLs or credentials; configure them only in the app.
-
-## Build from source
+On macOS, drag **Fracture.app** into **Applications**. If the official ad-hoc-signed build is blocked, use **Privacy & Security → Open Anyway** or run the following commands on the installed app.
 
 ```bash
-# repository root
-git submodule update --init --recursive
-cargo build --workspace
-pnpm -C apps/fracture-multiplatform install
-./scripts/check.sh
+xattr -dr com.apple.quarantine "/Applications/Fracture.app"
+open "/Applications/Fracture.app"
 ```
 
-Dev install, running the tray app and troubleshooting: [docs/development/setup.md](docs/development/setup.md).
+When prompted, select **Install service** and confirm the macOS administrator request. Import your subscription, select a profile and connect. [Install in English](https://izevg.github.io/fracture/guide/install/) · [Установка на русском](https://izevg.github.io/fracture/ru/guide/install/)
 
-## Architecture
+## Connection modes
 
+| Mode | Use it when |
+| --- | --- |
+| **Proxy** | Your desktop applications honor system proxy settings or use the local HTTP/SOCKS listener. |
+| **Tunnel** | You want desktop traffic routed through a virtual interface. |
+| **Android VPN** | You want Android to route traffic through Fracture using its VPN API. |
+| **Telemost relay** | Direct fails and your operator's HTTPS subscription offers a matching relay. Available in desktop Proxy and Android VPN. |
+
+The optional Telemost relay keeps the existing Xray endpoint and normal subscription working for ordinary clients. The Fracture client discovers the relay through the operator's HTTPS subscription and uses it with your consent. [Architecture](docs/architecture/overview.md) · [Telemost setup](https://izevg.github.io/fracture/server/telemost/)
+
+## Contribute
+
+Start with the [development setup](docs/development/setup.md) and [contribution guide](CONTRIBUTING.md). Build the bilingual documentation locally from `docs/site` with Hugo 0.157.0 and Node.js 24.
+
+```bash
+cd docs/site
+npm ci --ignore-scripts
+npm run build
+npm run preview
 ```
- tray app (Tauri + React, unprivileged)
-        |  authenticated local IPC (Unix socket / named pipe)
-        v
- fracture-service (root / LocalSystem)
-        |-- proxy-os: OS proxy and route adapters (snapshot -> apply -> restore)
-        '-- xray (pinned) : mixed inbound, optional tun inbound
 
- Android: WebView UI -> Tauri plugin -> VpnService -> libXray
-```
-
-Crates: `proxy-core` (domain types and contracts), `proxy-ipc` (transport), `proxy-os` (platform adapters), `proxy-service` (daemon). The app lives in `apps/fracture-multiplatform`. Details: [docs/architecture/overview.md](docs/architecture/overview.md).
-
-## Documentation
-
-[docs/README.md](docs/README.md) indexes everything. See also [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).
-
-## License
-
-[MPL-2.0](LICENSE). Vendored Xray-core and libXray are MPL-2.0 under `third_party/`.
+Fracture is distributed under the [Mozilla Public License 2.0](LICENSE). See [relay notices](build/relay/NOTICE.md) for bundled relay components.

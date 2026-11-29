@@ -1,0 +1,25 @@
+{{ define "main" }}
+<div class="wrap">
+  <section class="hero" aria-labelledby="home-title">
+    <div class="hero-text">
+      <h1 id="home-title">Fracture</h1>
+      <p>{{ .Description }}</p>
+      <div class="actions">
+        {{ with .Site.GetPage "/guide/install" }}<a class="button primary" href="{{ .RelPermalink }}">{{ .Title }}</a>{{ end }}
+        <a class="button" href="https://github.com/izevg/fracture/releases/latest">{{ if eq .Language.Lang "ru" }}Скачать{{ else }}Download{{ end }}</a>
+      </div>
+    </div>
+    <img class="hero-art" src="{{ "media/fracture-hero.webp" | relURL }}" alt="" fetchpriority="high">
+  </section>
+  <div class="listing">
+    {{ range .Site.Sections.ByWeight }}
+    <section class="group">
+      <h2><a href="{{ .RelPermalink }}">{{ .Title }}</a></h2>
+      <p>{{ .Description }}</p>
+      {{ range .Pages.ByWeight }}<a class="entry" href="{{ .RelPermalink }}">{{ .Title }} <span aria-hidden="true">↗</span></a>{{ end }}
+    </section>
+    {{ end }}
+  </div>
+  <div class="home-details prose">{{ .Content }}</div>
+</div>
+{{ end }}

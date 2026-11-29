@@ -2,7 +2,7 @@
 
 Scope: MacOS production install, signing and DMG.
 
-Production users install a signed **Fracture.app** (and optional **.dmg**), not `scripts/dev/install/macos.sh`.
+Download the macOS arm64 **DMG** from [GitHub Releases](https://github.com/izevg/fracture/releases/latest) and copy **Fracture.app** into **Applications**. Public packages are ad-hoc signed.
 
 ## Artifact
 
@@ -17,7 +17,14 @@ Registration uses **SMAppService** (`SMAppService.daemon(plistName: "io.fracture
 
 ## User flow
 
-1. Open Fracture from `.dmg` / `.app` (no Rust, Homebrew, or shell scripts).
+1. Open the installed **Fracture.app** from **Applications**. If Gatekeeper blocks the first launch, use **System Settings → Privacy & Security → Open Anyway**. For the official download, the Terminal equivalent is:
+
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/Fracture.app"
+   open "/Applications/Fracture.app"
+   ```
+
+   See the [macOS user installation guide](https://izevg.github.io/fracture/guide/install/) and [Apple's instructions](https://support.apple.com/en-us/102445).
 2. If the service is not reachable, Fracture opens the **Start the Fracture background service** wizard.
 3. Click **Register service**.
 4. If status is **requires approval**, click **Open Login Items**, then enable `io.fracture.service` in System Settings → General → Login Items.

@@ -1,0 +1,12 @@
+{{ define "main" }}
+<div class="wrap landing">
+  <h1>{{ .Title }}</h1>
+  <p class="lede">{{ .Description }}</p>
+  {{ with .Content }}<div class="prose">{{ . }}</div>{{ end }}
+  <div class="listing">
+    {{ range .Pages.ByWeight }}
+      <article class="group"><h2><a href="{{ .RelPermalink }}">{{ .Title }}</a></h2><p>{{ .Description }}</p></article>
+    {{ end }}
+  </div>
+</div>
+{{ end }}

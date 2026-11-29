@@ -1,0 +1,20 @@
+{{ define "main" }}
+<div class="wrap reader">
+  <nav class="sidebar" aria-label="{{ if eq .Language.Lang "ru" }}Разделы документации{{ else }}Documentation sections{{ end }}">
+    {{ range .Site.Sections.ByWeight }}
+    <div class="sidebar-group">
+      <a class="section-title" href="{{ .RelPermalink }}">{{ .Title }}</a>
+      {{ range .Pages.ByWeight }}<a href="{{ .RelPermalink }}" {{ if $.Eq . }}aria-current="page"{{ end }}>{{ .Title }}</a>{{ end }}
+    </div>
+    {{ end }}
+  </nav>
+  <article class="prose">
+    <h1>{{ .Title }}</h1>
+    {{ with .Description }}<p class="lede">{{ . }}</p>{{ end }}
+    {{ .Content }}
+  </article>
+  {{ if in .TableOfContents "<li>" }}
+    <aside class="page-toc"><p>{{ if eq .Language.Lang "ru" }}На этой странице{{ else }}On this page{{ end }}</p>{{ .TableOfContents }}</aside>
+  {{ end }}
+</div>
+{{ end }}

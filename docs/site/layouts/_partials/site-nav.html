@@ -1,0 +1,13 @@
+<header class="navigation">
+  <div class="wrap topbar">
+    <a class="brand" href="{{ .Site.Home.RelPermalink }}"><img src="{{ "media/fracture-icon.png" | relURL }}" width="34" height="34" alt="">Fracture</a>
+    <nav aria-label="{{ if eq .Language.Lang "ru" }}Основная навигация{{ else }}Primary navigation{{ end }}">
+      {{ range .Site.Sections.ByWeight }}
+        <a href="{{ .RelPermalink }}" {{ if or ($.Eq .) (.IsAncestor $) }}aria-current="location"{{ end }}>{{ .LinkTitle }}</a>
+      {{ end }}
+    </nav>
+    <div class="languages">
+      {{ range .Translations }}<a href="{{ .RelPermalink }}" hreflang="{{ .Language.Lang }}" lang="{{ .Language.Lang }}">{{ .Language.LanguageName }}</a>{{ end }}
+    </div>
+  </div>
+</header>
