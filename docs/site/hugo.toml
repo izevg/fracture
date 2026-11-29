@@ -52,3 +52,15 @@ target = "static/fonts/space-grotesk.woff2"
 [[module.mounts]]
 source = "node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2"
 target = "static/fonts/jetbrains-mono.woff2"
+
+[[module.mounts]]
+source = "node_modules/@fontsource-variable/geist/LICENSE"
+target = "static/fonts/licenses/geist.txt"
+
+[[module.mounts]]
+source = "node_modules/@fontsource-variable/space-grotesk/LICENSE"
+target = "static/fonts/licenses/space-grotesk.txt"
+
+[[module.mounts]]
+source = "node_modules/@fontsource-variable/jetbrains-mono/LICENSE"
+target = "static/fonts/licenses/jetbrains-mono.txt"
