@@ -25,3 +25,5 @@ On desktop, switch to **Proxy** for relay fallback in v1.1.0. Android uses the r
 Use the operator's HTTPS subscription URL to let Fracture discover supported relay bindings. Enable **Bypass blocking** in the connection settings, or accept **Try bypassing blocking** when Direct fails and Fracture offers a relay. The main Connect switch still controls the session. If the operator has no matching active binding or the subscription origin is unreachable on a fresh device, use a working network to refresh the subscription or ask the operator for access.
 
 The room link and client credentials come from the operator's authorized subscription service. A raw VLESS URI is enough for Direct. See [Telemost server setup]({{< relref "/server/telemost" >}}).
+
+Server operators can follow the [subscription discovery setup]({{< relref "/server/relay-discovery" >}}) to publish a binding.

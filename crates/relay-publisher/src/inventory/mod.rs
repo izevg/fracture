@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod profile;
+pub use profile::describe_subscription;
 use profile::{eligible_profiles, ProfileKey};
 
 #[cfg(test)]
