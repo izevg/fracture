@@ -1,13 +1,42 @@
 use proxy_core::protocol::subscription_body::parse_subscription;
 use proxy_core::relay::{
     canonical_outbound_from_link, inspect_raw_panel_json_eligibility,
-    inspect_raw_vless_eligibility, outbound_digest, Digest256,
+    inspect_raw_vless_eligibility, outbound_digest, subscription_digest, Digest256,
 };
 use proxy_core::xray::connect::plan::profile_identity;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+
+use crate::{authority::MAX_BODY_BYTES, Error};
 
 pub(super) type ProfileKey = (String, Digest256);
+
+/// Describes the exact subscription body using the publisher's own eligibility rules.
+pub fn describe_subscription(input: impl Read, output: impl Write) -> Result<(), Error> {
+    let mut body = Vec::new();
+    input
+        .take(MAX_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| Error::SubscriptionInput)?;
+    if body.len() > MAX_BODY_BYTES || std::str::from_utf8(&body).is_err() {
+        return Err(Error::SubscriptionInput);
+    }
+
+    let mut eligible: Vec<_> = eligible_profiles(&body).into_iter().collect();
+    eligible.sort_unstable();
+    let profiles: Vec<_> = eligible
+        .into_iter()
+        .map(
+            |(identity, digest)| json!({ "profile_identity": identity, "outbound_digest": digest }),
+        )
+        .collect();
+    serde_json::to_writer_pretty(
+        output,
+        &json!({ "subscription_digest": subscription_digest(&body), "profiles": profiles }),
+    )
+    .map_err(|_| Error::SubscriptionOutput)
+}
 
 pub(super) fn eligible_profiles(body: &[u8]) -> HashSet<ProfileKey> {
     let Ok(raw) = std::str::from_utf8(body) else {

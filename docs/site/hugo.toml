@@ -32,3 +32,23 @@ target = "assets"
 [[module.mounts]]
 source = "node_modules/mermaid/dist/mermaid.min.js"
 target = "assets/node_modules/mermaid/dist/mermaid.min.js"
+
+[[module.mounts]]
+source = "static"
+target = "static"
+
+[[module.mounts]]
+source = "node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2"
+target = "static/fonts/geist-latin.woff2"
+
+[[module.mounts]]
+source = "node_modules/@fontsource-variable/geist/files/geist-cyrillic-wght-normal.woff2"
+target = "static/fonts/geist-cyrillic.woff2"
+
+[[module.mounts]]
+source = "node_modules/@fontsource-variable/space-grotesk/files/space-grotesk-latin-wght-normal.woff2"
+target = "static/fonts/space-grotesk.woff2"
+
+[[module.mounts]]
+source = "node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2"
+target = "static/fonts/jetbrains-mono.woff2"
