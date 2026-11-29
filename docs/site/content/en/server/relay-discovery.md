@@ -64,7 +64,7 @@ The digest covers the exact response body, including line breaks and Base64 wrap
 
 ## 3. Generate and install the publisher config
 
-The command below writes a complete inventory entry. Make `revision` greater than the last revision for this subscriber on every update. Keep the enrollment and binding expiry equal, at most 24 hours ahead and within the room and credential lifetimes. The example uses one hour.
+The command below writes a complete inventory entry. Make `revision` greater than the last revision for this subscriber on every update. Keep the enrollment and binding expiry equal, at most 24 hours ahead and within the room and credential lifetimes. The example uses one hour. Starting the service at boot leaves the expiry unchanged. For ongoing use, schedule inventory regeneration with a higher revision before expiry. Expired enrollments leave Direct subscriptions usable.
 
 ```bash
 expires_at=$(( $(date +%s) + 3600 ))
@@ -126,6 +126,7 @@ map $http_fracture_discovery $fracture_discovery {
 # Existing HTTPS server { ... } for subs.example.net
 location = /sub/REPLACE_SUBSCRIBER_TOKEN {
     access_log off;
+    error_log /dev/null crit;
     proxy_cache off;
     gzip off;
     error_page 418 = @fracture_discovery;
@@ -134,6 +135,7 @@ location = /sub/REPLACE_SUBSCRIBER_TOKEN {
     proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Proto https;
     proxy_hide_header Fracture-Capabilities;
+    proxy_ignore_headers X-Accel-Redirect;
 }
 
 location @fracture_discovery {
@@ -148,6 +150,7 @@ location @fracture_discovery {
 
 location ^~ /_fracture/v1/capabilities/ {
     access_log off;
+    error_log /dev/null crit;
     error_log /dev/null crit;
     proxy_cache off;
     gzip off;
