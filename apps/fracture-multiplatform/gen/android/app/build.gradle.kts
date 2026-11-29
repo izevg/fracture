@@ -3,6 +3,7 @@ import java.util.Properties
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import org.gradle.api.GradleException
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
@@ -88,9 +89,6 @@ android {
             }
         }
     }
-    kotlinOptions {
-        jvmTarget = "1.8"
-    }
     buildFeatures {
         buildConfig = true
     }
@@ -148,3 +146,8 @@ dependencies {
 }
 
 apply(from = "tauri.build.gradle.kts")
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_1_8)
+    }
+}
