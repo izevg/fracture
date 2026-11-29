@@ -1,0 +1,11 @@
+{
+  "name": "fracture-docs",
+  "private": true,
+  "scripts": {
+    "build": "hugo --gc --minify --panicOnWarning",
+    "preview": "hugo server"
+  },
+  "dependencies": {
+    "mermaid": "12.4.0"
+  }
+}

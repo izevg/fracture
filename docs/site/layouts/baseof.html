@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="{{ .Language.Lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>{{ if .IsHome }}Fracture{{ else }}{{ .Title }} · Fracture{{ end }}</title>
+  {{ with .Description }}<meta name="description" content="{{ . }}">{{ end }}
+  <link rel="canonical" href="{{ .Permalink }}">
+  {{ range .AllTranslations }}<link rel="alternate" hreflang="{{ .Language.Lang }}" href="{{ .Permalink }}">{{ end }}
+  <link rel="icon" href="{{ "media/fracture-icon.png" | relURL }}">
+  {{ $styles := resources.Get "site.css" | minify | fingerprint }}
+  <link rel="stylesheet" href="{{ $styles.RelPermalink }}" integrity="{{ $styles.Data.Integrity }}">
+</head>
+<body>
+  <a class="skip" href="#content">{{ if eq .Language.Lang "ru" }}К содержанию{{ else }}Skip to content{{ end }}</a>
+  {{ partial "site-nav.html" . }}
+  <main id="content" tabindex="-1">{{ block "main" . }}{{ end }}</main>
+  <footer class="footer wrap">
+    <a href="{{ .Site.Home.RelPermalink }}">Fracture</a>
+    <a href="https://github.com/izevg/fracture">GitHub</a>
+    <a href="https://github.com/izevg/fracture/releases">{{ if eq .Language.Lang "ru" }}Релизы{{ else }}Releases{{ end }}</a>
+  </footer>
+  {{ if .HasShortcode "mermaid" | or (strings.Contains .RawContent "```mermaid") }}
+    {{ $mermaid := resources.Get "node_modules/mermaid/dist/mermaid.min.js" }}
+    {{ if not $mermaid }}{{ errorf "Mermaid is missing. Run npm ci in docs/site." }}{{ end }}
+    {{ $mermaid = $mermaid | fingerprint }}
+    <script defer src="{{ $mermaid.RelPermalink }}" integrity="{{ $mermaid.Data.Integrity }}"></script>
+    {{ $script := resources.Get "diagrams.js" | minify | fingerprint }}
+    <script defer src="{{ $script.RelPermalink }}" integrity="{{ $script.Data.Integrity }}"></script>
+  {{ end }}
+</body>
+</html>
