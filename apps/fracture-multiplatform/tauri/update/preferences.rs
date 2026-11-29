@@ -94,7 +94,7 @@ async fn check_if_enabled(app: &AppHandle) -> Result<(), Error> {
         return Ok(());
     }
     let state = app.state::<UpdateState>();
-    let result = super::check(&state).await?;
+    let result = super::check(app, &state, true).await?;
     let notice = match result {
         update @ DesktopUpdate::Available { .. } => Some(update),
         _ => None,

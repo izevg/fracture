@@ -29,16 +29,14 @@ describe("macosServiceUpgrade", () => {
       service_build: null,
       app_build: { version: "1.0.6", git_sha: "abc1234" },
     });
-    expect(copy.primaryAction).toBe("upgrade_unsigned");
-    expect(copy.primaryLabel).toBe("Обновить");
     expect(copy.body).toBe(
-      "Служба устарела. Обновите, чтобы команды работали.",
+      "Fracture перезапустит службу и восстановит активное подключение.",
     );
     expect(copy.body).not.toMatch(/\b(IPC|legacy|SMAppService|unsigned)\b/i);
     expect(macosServiceInstallKindLabel("unsigned_launchd")).toContain(
-      "osascript",
+      "LaunchDaemon",
     );
-    expect(copy.detail).toContain("osascript");
+    expect(copy.detail).toContain("LaunchDaemon");
   });
 
   it("keeps technical install labels out of main body for signed installs", () => {
@@ -50,7 +48,6 @@ describe("macosServiceUpgrade", () => {
       service_build: null,
       app_build: { version: "1.0.6", git_sha: "abc1234" },
     });
-    expect(copy.primaryLabel).toBe("Обновить");
     expect(copy.body).not.toMatch(/\b(IPC|SMAppService|signed-служб)\b/i);
     expect(copy.detail).toContain("SMAppService");
   });
@@ -65,13 +62,12 @@ describe("macosServiceUpgrade build mismatch", () => {
     app_build: { version: "1.0.6", git_sha: "b6eaed8" },
   };
 
-  it("shows banner and wizard action on mismatch even when mtime is fresh", () => {
+  it("shows running and bundled versions on mismatch even when mtime is fresh", () => {
     const f = { ...base, service_build: { version: "1.0.5", git_sha: "5b1e76b" } };
     expect(shouldShowMacosServiceUpgradeBanner(f)).toBe(true);
     const copy = macosServiceUpgradeCopy(f);
-    expect(copy.primaryAction).toBe("open_setup_wizard");
-    expect(copy.body).toContain("1.0.6 (b6eaed8)");
-    expect(copy.body).toContain("1.0.5 (5b1e76b)");
+    expect(copy.detail).toContain("1.0.6 (b6eaed8)");
+    expect(copy.detail).toContain("1.0.5 (5b1e76b)");
   });
 
   it("hides banner on match and on unknown service build", () => {

@@ -8,6 +8,7 @@
 #   3. bundle-staging/STAMP == "<workspace version> <git HEAD>"
 #   4. New builds contain the staged, executable fracture-relay sidecar
 #   5. Installed users can read the bundle metadata and run its executables
+#   6. Strict builds use the packaged Fracture application icon
 # Checks 2 and 3 print "skipped" when bundle-staging is absent, unless --strict (always used by
 # package-artifacts.sh): then a missing staged fracture-service or STAMP is an error. Override the staging dir with
 # FRACTURE_BUNDLE_STAGING and the HEAD sha with FRACTURE_STAMP_HEAD (proof runs on old commits).
@@ -71,6 +72,14 @@ for directory in "${APP}" "${APP}/Contents" "${APP}/Contents/MacOS" "${APP}/Cont
   require_mode "${directory}" "$((055))"
 done
 require_mode "${APP}/Contents/Info.plist" "$((044))"
+
+if [[ "${STRICT}" -eq 1 ]]; then
+  ICON_FILE="$(plutil -extract CFBundleIconFile raw -o - "${APP}/Contents/Info.plist" 2>/dev/null || true)"
+  [[ "${ICON_FILE}" == "icon.icns" || "${ICON_FILE}" == "icon" ]] \
+    || fail "plist CFBundleIconFile" "icon.icns" "${ICON_FILE:-<none>}"
+  cmp -s "${APP}/Contents/Resources/icon.icns" "${REPO_ROOT}/apps/fracture-multiplatform/icons/icon.icns" \
+    || fail "bundle icon" "approved application icon" "missing or different"
+fi
 
 PLIST_VER="$(plutil -extract CFBundleShortVersionString raw -o - "${APP}/Contents/Info.plist" 2>/dev/null || true)"
 [[ "${PLIST_VER}" == "${EXPECTED}" ]] || fail "plist CFBundleShortVersionString" "${EXPECTED}" "${PLIST_VER:-<none>}"

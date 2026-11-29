@@ -1,5 +1,6 @@
 Unicode true
 Name "Fracture"
+Icon "${APP_ICON}"
 OutFile "${OUTPUT_EXE}"
 RequestExecutionLevel admin
 SilentInstall silent

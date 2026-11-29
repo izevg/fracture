@@ -322,9 +322,7 @@ export function useDesktopApp() {
     try {
       const view = await api.installUnsignedMacosDaemon();
       setMacosDaemon(view);
-      await loadInitial(() => api.updateSubscription());
-      await api.restartEngine();
-      toast.success("Системный сервис обновлён, конфиг Xray пересобран");
+      toast.success("Служба Fracture установлена.");
       await retryBootstrapSources();
     } catch (err) {
       const message = String(err);
@@ -334,7 +332,20 @@ export function useDesktopApp() {
     } finally {
       setBusy(false);
     }
-  }, [loadInitial, openSetupWizard, retryBootstrapSources]);
+  }, [openSetupWizard, retryBootstrapSources]);
+
+  const upgradeMacosService = useCallback(async () => {
+    setBusy(true);
+    try {
+      const reconnected = await api.upgradeMacosService();
+      toast.success(reconnected ? "Служба обновлена. Подключение восстановлено." : "Служба обновлена.");
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      await Promise.all([refreshMacosDaemon(), refreshStatus()]);
+      setBusy(false);
+    }
+  }, [refreshMacosDaemon, refreshStatus]);
 
   const openMacosLoginItems = useCallback(async () => {
     await api.openMacosLoginItemsSettings();
@@ -1045,7 +1056,7 @@ export function useDesktopApp() {
     connectionPhase: connection.displayPhase,
     connectionPolicy: {
       ...connection.policy,
-      disabled: connection.policy.disabled ||
+      disabled: connection.policy.disabled || busy ||
         (connection.policy.intent === "start" && relayFallback.saving),
     },
     subscriptionProgress,
@@ -1089,6 +1100,7 @@ export function useDesktopApp() {
     retryBootstrap,
     registerMacosDaemon,
     installUnsignedMacosDaemon,
+    upgradeMacosService,
     openMacosLoginItems,
     openWindowsServices,
     openLogs,

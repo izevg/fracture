@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use reqwest::{redirect, Client, Response, StatusCode, Url};
+use reqwest::{redirect, Client, Proxy, Response, StatusCode, Url};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -15,8 +15,8 @@ use super::release::{
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(600);
 
-pub(super) fn client() -> Result<Client, Error> {
-    Client::builder()
+pub(super) fn client(local_proxy: Option<u16>) -> Result<Client, Error> {
+    let mut builder = Client::builder()
         .https_only(true)
         .user_agent(concat!("Fracture/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
@@ -26,9 +26,13 @@ pub(super) fn client() -> Result<Client, Error> {
             } else {
                 attempt.error("unexpected release redirect")
             }
-        }))
-        .build()
-        .map_err(network_error)
+        }));
+    if let Some(port) = local_proxy {
+        let host = proxy_core::consts::net::LOOPBACK_HOST;
+        let proxy = Proxy::all(format!("http://{host}:{port}")).map_err(network_error)?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(network_error)
 }
 
 fn allowed_redirect(url: &Url) -> bool {
@@ -157,6 +161,40 @@ fn network_error(error: reqwest::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn loopback_proxy_receives_https_connect_for_the_release_host() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let client = client(Some(listener.local_addr().unwrap().port())).unwrap();
+
+        let proxy_request = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            line
+        };
+        let request = client
+            .get("https://updates.invalid/package")
+            .timeout(Duration::from_secs(2))
+            .send();
+        let (line, response) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(proxy_request, request)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(line, "CONNECT updates.invalid:443 HTTP/1.1\r\n");
+        assert!(response.is_err());
+    }
 
     #[test]
     fn redirects_stay_on_https_github_asset_hosts() {

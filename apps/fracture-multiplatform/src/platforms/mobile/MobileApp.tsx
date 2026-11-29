@@ -4,13 +4,13 @@ import {
   Route,
   Rss,
   Settings2,
-  Signal,
   Wrench,
 } from "lucide-react";
 
 import {
   NeoBadge,
   NeoBottomNav,
+  NeoBrandMark,
   NeoButton,
   NeoNavRail,
   NeoScreenFrame,
@@ -210,19 +210,13 @@ export function MobileApp() {
     first?.focus();
   }, []);
 
-  const headerTitle =
-    screen === "connection" || screen === "subscriptions" ? (
-      <div className="flex items-center gap-2">
-        <Signal className="size-6 shrink-0 text-primary-fixed" aria-hidden />
-        <span className="truncate font-display text-headline-lg-mobile tracking-tighter text-primary-fixed md:text-headline-lg neo-text-glow-primary">
-          Fracture
-        </span>
-      </div>
-    ) : isWizard ? undefined : (
-      <span className="truncate font-display text-headline-lg-mobile tracking-tighter text-primary-fixed md:text-headline-lg neo-text-glow-primary">
-        Fracture
-      </span>
-    );
+  const headerTitle = isWizard ? undefined : (
+    <NeoBrandMark
+      className="gap-2"
+      showWordmark
+      wordmarkClassName="truncate font-display text-headline-lg-mobile tracking-tighter text-primary-fixed md:text-headline-lg neo-text-glow-primary"
+    />
+  );
 
   const headerActions = (
     <div className="flex items-center gap-2">

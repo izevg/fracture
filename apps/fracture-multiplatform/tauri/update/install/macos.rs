@@ -9,7 +9,7 @@ use std::process::Command;
 use semver::Version;
 use tempfile::TempDir;
 
-use super::{Installation, Package, SignedManifest};
+use super::{Asset, Download, Installation, Package, SignedManifest};
 
 const APP: &str = "Fracture.app";
 const IDENTIFIER: &str = "io.fracture.client";
@@ -32,13 +32,19 @@ pub(super) fn detect() -> Option<Installation> {
     })
 }
 
+pub(super) fn check_package(path: &Path, version: &Version) -> io::Result<()> {
+    let image = MountedImage::attach(path)?;
+    validate_bundle(&image.bundle()?, version)
+}
+
 pub(super) fn apply(
     installation: &Installation,
-    _download_dir: TempDir,
+    _download_dir: &TempDir,
     path: &Path,
     _manifest: &SignedManifest,
     version: &Version,
-) -> io::Result<()> {
+    _asset: &Asset,
+) -> io::Result<Download> {
     let target = &installation.target;
     let parent = target
         .parent()
@@ -52,13 +58,10 @@ pub(super) fn apply(
         .tempdir_in(parent)?;
     let replacement = staged.path().join(APP);
     let image = MountedImage::attach(path)?;
-    let bundle = image.mount.path().join(APP);
-    if !fs::symlink_metadata(&bundle)?.is_dir() {
-        return Err(Error::other("missing Fracture bundle"));
-    }
     checked(
         Command::new("/usr/bin/ditto")
-            .arg(&bundle)
+            .arg("--qtn")
+            .arg(image.bundle()?)
             .arg(&replacement),
     )?;
     validate_bundle(&replacement, version)?;
@@ -70,9 +73,18 @@ pub(super) fn apply(
             "the installed Fracture executable changed during the update",
         ));
     }
+    replace_and_launch(target, staged, launch_bundle)?;
+    Ok(Download::Remove)
+}
+
+fn replace_and_launch(
+    target: &Path,
+    staged: TempDir,
+    launch: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let replacement = staged.path().join(APP);
     swap(target, &replacement)?;
-    let launch = checked(Command::new("/usr/bin/open").args(["-n", "-a"]).arg(target));
-    if let Err(error) = launch {
+    if let Err(error) = launch(target) {
         // Preserve the old bundle on the installation volume if the rollback itself fails.
         if let Err(rollback) = swap(target, &replacement) {
             let backup = staged.keep();
@@ -84,6 +96,25 @@ pub(super) fn apply(
         return Err(error);
     }
     Ok(())
+}
+
+fn launch_bundle(bundle: &Path) -> io::Result<()> {
+    // LaunchServices and Gatekeeper make the normal launch decision for this bundle.
+    let result = Command::new("/usr/bin/open")
+        .args(["-n", "-a"])
+        .arg(bundle)
+        .output()?;
+    if result.status.success() {
+        return Ok(());
+    }
+    Err(Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "macOS refused to launch Fracture ({}): {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        ),
+    ))
 }
 
 fn validate_bundle(bundle: &Path, version: &Version) -> io::Result<()> {
@@ -150,6 +181,14 @@ impl MountedImage {
         )?;
         Ok(mounted)
     }
+
+    fn bundle(&self) -> io::Result<PathBuf> {
+        let bundle = self.mount.path().join(APP);
+        if !fs::symlink_metadata(&bundle)?.is_dir() {
+            return Err(Error::other("missing Fracture bundle"));
+        }
+        Ok(bundle)
+    }
 }
 
 impl Drop for MountedImage {
@@ -198,5 +237,29 @@ mod tests {
 
         assert_eq!(installed_after_update, b"new");
         assert_eq!(installed_after_rollback, b"old");
+    }
+    #[test]
+    fn native_launch_refusal_restores_the_old_bundle() {
+        let parent = tempfile::tempdir().unwrap();
+        let installed = parent.path().join(APP);
+        let staged = tempfile::tempdir_in(parent.path()).unwrap();
+        let replacement = staged.path().join(APP);
+        fs::create_dir(&installed).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        fs::write(installed.join("marker"), b"old").unwrap();
+        fs::write(replacement.join("marker"), b"new").unwrap();
+
+        let error = replace_and_launch(&installed, staged, |path| {
+            assert_eq!(fs::read(path.join("marker")).unwrap(), b"new");
+            Err(Error::new(
+                io::ErrorKind::PermissionDenied,
+                "launch refused",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(installed.join("marker")).unwrap(), b"old");
+        assert!(!replacement.exists());
     }
 }

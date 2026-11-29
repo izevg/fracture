@@ -51,6 +51,7 @@ pub fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<(TrayIcon<R>,
     let tray = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .icon(Image::from_bytes(TRAY_ICON_BYTES)?)
+        .icon_as_template(cfg!(target_os = "macos"))
         .tooltip("Fracture")
         .show_menu_on_left_click(true)
         .build(app)?;

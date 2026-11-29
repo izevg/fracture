@@ -159,6 +159,10 @@ describe("DesktopSetupWizardScreen machine wiring", () => {
     });
     expect(ref.current?.onboardingViewStep).toBe("permissions");
     expect(container.textContent).toContain("Подготовка среды");
+    const actions = Array.from(container.querySelectorAll("button"))
+      .filter((button) => !button.closest("details"));
+    expect(actions.filter((button) => button.textContent === "Обновить службу")).toHaveLength(1);
+    expect(actions.some((button) => button.textContent?.includes("Снять регистрацию"))).toBe(false);
     vi.restoreAllMocks();
   });
 });

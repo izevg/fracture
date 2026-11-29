@@ -26,6 +26,7 @@ pub(super) enum Package {
     LinuxDeb,
     LinuxRpm,
     LinuxAppImage,
+    AndroidArm64Apk,
 }
 
 impl Package {
@@ -36,6 +37,7 @@ impl Package {
             ("linux", "x86_64", "deb") => Some(Self::LinuxDeb),
             ("linux", "x86_64", "rpm") => Some(Self::LinuxRpm),
             ("linux", "x86_64", "appimage") => Some(Self::LinuxAppImage),
+            ("android", "aarch64", "apk") => Some(Self::AndroidArm64Apk),
             _ => None,
         }
     }
@@ -47,6 +49,7 @@ impl Package {
             Self::LinuxDeb => "linux-x64-deb",
             Self::LinuxRpm => "linux-x64-rpm",
             Self::LinuxAppImage => "linux-x64-appimage",
+            Self::AndroidArm64Apk => "android-arm64-apk",
         }
     }
 
@@ -57,6 +60,7 @@ impl Package {
             Self::LinuxDeb => "linux-amd64.deb",
             Self::LinuxRpm => "linux-amd64.rpm",
             Self::LinuxAppImage => "linux-amd64.AppImage",
+            Self::AndroidArm64Apk => "android-arm64.apk",
         };
         format!("fracture-{version}-{suffix}")
     }
@@ -108,11 +112,12 @@ impl Release {
         &self.version
     }
 
-    pub(super) fn view(&self, can_install: bool) -> DesktopUpdate {
+    pub(super) fn view(&self, can_install: bool, staged: bool) -> DesktopUpdate {
         DesktopUpdate::Available {
             version: self.version.to_string(),
             notes: self.notes.clone(),
             can_install,
+            staged,
         }
     }
 
@@ -145,6 +150,14 @@ pub(super) struct Asset {
 }
 
 impl Asset {
+    #[cfg(target_os = "windows")]
+    pub(super) fn sha256_hex(&self) -> String {
+        self.digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     pub(super) fn verify_file(&self, path: &Path) -> Result<(), Error> {
         let file = File::open(path).map_err(|_| Error::InvalidAsset)?;
         let mut input = file.take(self.size + 1);

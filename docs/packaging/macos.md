@@ -47,12 +47,12 @@ Use the macOS block in the [local release build procedure](../release/RELEASING.
 
 Tauri copies `bundle.resources` only into `Contents/Resources/`. LaunchDaemon plists for SMAppService must use `bundle.macos.files`, which copies paths relative to `Contents/`.
 
-## Signing and notarization (required for public release)
+## Developer ID and notarization
 
 | Component | Requirement |
 |-----------|-------------|
 | Fracture.app | Developer ID Application, Hardened Runtime |
-| Embedded `fracture-service`, `xray` | Same signing team, nested in app signature |
+| Embedded `fracture-service`, `xray`, `fracture-relay` | Same signing team, nested in app signature |
 | LaunchDaemon plist | Signed as part of app bundle (`Code Sign On Copy`) |
 | DMG | Notarize + staple |
 
@@ -63,7 +63,9 @@ codesign --verify --deep --strict path/to/Fracture.app
 xcrun stapler validate path/to/Fracture.dmg
 ```
 
-CI release workflow (10.9) will add `APPLE_SIGNING_*` secrets with skip behavior when unset.
+The GitHub workflow currently builds an ad-hoc signed DMG. For standard Gatekeeper acceptance outside the Mac App Store, build with a **Developer ID Application** certificate from an Apple Developer Program team, enable Hardened Runtime and secure timestamps for the app and its executables, submit the distribution using `xcrun notarytool`, then staple the accepted ticket to the DMG before publishing. Verify with Gatekeeper on a fresh Mac. [Developer ID](https://developer.apple.com/developer-id/) · [Notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
+The signature on the Fracture update manifest authenticates the downloaded installer independently of Gatekeeper. macOS applies its normal launch checks to the installed app.
 
 ## Config and logs
 

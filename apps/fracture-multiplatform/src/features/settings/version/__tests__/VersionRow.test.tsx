@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MacosServiceUpgradeBanner } from "@/design-system/neo";
 import {
@@ -12,7 +12,7 @@ import {
 
 import { VersionRow } from "../VersionRow";
 
-async function mount(root: Root) {
+async function mount(root: Root, onUpgrade: () => void = () => {}) {
   const [app, freshness] = [await getAppBuild(), await getMacosServiceFreshness()];
   await act(async () => {
     root.render(
@@ -20,9 +20,7 @@ async function mount(root: Root) {
         <VersionRow appBuild={app} serviceBuild={freshness.service_build} />
         <MacosServiceUpgradeBanner
           freshness={freshness}
-          onUpgradeUnsigned={() => undefined}
-          onRegisterSigned={() => undefined}
-          onOpenSetupWizard={() => undefined}
+          onUpgrade={onUpgrade}
         />
       </>,
     );
@@ -53,13 +51,19 @@ describe("VersionRow + mismatch banner with mock IPC", () => {
     expect(container.querySelector('[role="status"]')).toBeNull();
   });
 
-  it("mismatch: both builds shown, banner offers the setup wizard", async () => {
+  it("updates a mismatched service from the banner without opening the wizard", async () => {
     __setMockMacosService({ buildScenario: "mismatch" });
-    await mount(root);
-    expect(container.textContent).toContain("Service 1.0.5 (5b1e76b)");
+    const upgrade = vi.fn();
+    await mount(root, upgrade);
+
     const banner = container.querySelector('[role="status"]');
-    expect(banner?.textContent).toContain("Переустановите службу");
-    expect(banner?.textContent).toContain("Открыть мастер настройки");
+    const button = banner?.querySelector("button");
+    await act(async () => { button?.click(); });
+
+    expect(container.textContent).toContain("Service 1.0.5 (5b1e76b)");
+    expect(button?.textContent).toBe("Обновить службу");
+    expect(upgrade).toHaveBeenCalledOnce();
+    expect(banner?.querySelectorAll("button")).toHaveLength(1);
   });
 
   it("unknown: service shown as unavailable, no banner", async () => {

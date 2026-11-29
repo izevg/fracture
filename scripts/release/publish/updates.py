@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 ASSETS = {
+    "android-arm64-apk": "android-arm64.apk",
     "macos-arm64-dmg": "macos-arm64.dmg",
     "windows-x64-exe": "windows-x64.exe",
     "linux-x64-deb": "linux-amd64.deb",

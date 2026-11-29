@@ -267,6 +267,26 @@ mod platform {
     }
 
     pub fn install_unsigned_daemon() -> Result<MacosDaemonRegistrationView, String> {
+        install_unsigned(true)
+    }
+
+    pub fn refresh_daemon(kind: MacosServiceInstallKind) -> Result<(), String> {
+        match kind {
+            MacosServiceInstallKind::UnsignedLaunchd => install_unsigned(false).map(|_| ()),
+            MacosServiceInstallKind::Signed => run_admin_script(
+                "Fracture service restart",
+                &format!(
+                    "/bin/launchctl kickstart -k system/{}",
+                    proxy_core::consts::service::LAUNCHD_LABEL,
+                ),
+            ),
+            MacosServiceInstallKind::Missing | MacosServiceInstallKind::Unknown => {
+                Err("Не удалось определить способ установки службы Fracture.".to_owned())
+            }
+        }
+    }
+
+    fn install_unsigned(migrate_legacy: bool) -> Result<MacosDaemonRegistrationView, String> {
         let resources = app_resources_dir()?;
         let service = resources.join("fracture-service");
         let xray = resources.join("xray");
@@ -279,7 +299,7 @@ mod platform {
             ));
         }
 
-        let script = unsigned_install_script(&service, &xray, &relay);
+        let script = unsigned_install_script(&service, &xray, &relay, migrate_legacy);
         run_admin_script("Fracture unsigned service install", &script)?;
         Ok(get_registration_status())
     }
@@ -375,7 +395,12 @@ mod platform {
         format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
     }
 
-    fn unsigned_install_script(service: &Path, xray: &Path, relay: &Path) -> String {
+    fn unsigned_install_script(
+        service: &Path,
+        xray: &Path,
+        relay: &Path,
+        migrate_legacy: bool,
+    ) -> String {
         format!(
             r#"set -euo pipefail
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
@@ -418,10 +443,12 @@ if [[ ! -d "${{RELAY_DIR}}" ]]; then
 fi
 /usr/bin/install -o root -g wheel -m 0755 "${{RELAY_SRC}}" "${{RELAY_BIN}}"
 
-if /bin/launchctl print "system/${{LEGACY_LABEL}}" >/dev/null 2>&1; then
-  /bin/launchctl bootout system "${{LEGACY_PLIST}}" || true
+if [[ "{migrate_legacy}" == true ]]; then
+  if /bin/launchctl print "system/${{LEGACY_LABEL}}" >/dev/null 2>&1; then
+    /bin/launchctl bootout system "${{LEGACY_PLIST}}" || true
+  fi
+  /bin/rm -f "${{LEGACY_PLIST}}" "${{LEGACY_BINARY}}" "${{LEGACY_SOCKET}}"
 fi
-/bin/rm -f "${{LEGACY_PLIST}}" "${{LEGACY_BINARY}}" "${{LEGACY_SOCKET}}"
 
 if /bin/launchctl print "system/${{LABEL}}" >/dev/null 2>&1; then
   /bin/launchctl bootout system "${{PLIST}}" || true
@@ -528,6 +555,7 @@ fi
                 &resources.join("fracture-service"),
                 &resources.join("xray"),
                 &resources.join("fracture-relay"),
+                true,
             );
 
             let validation = script
@@ -613,6 +641,9 @@ mod platform {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use platform::refresh_daemon;
 
 pub use platform::{
     get_registration_status, get_service_freshness, install_unsigned_daemon,
