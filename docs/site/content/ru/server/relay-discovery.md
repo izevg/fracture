@@ -64,7 +64,7 @@ jq -e '.profiles | length == 1' fingerprints.json
 
 ## 3. Соберите и установите конфиг publisher
 
-Команда ниже создаёт полный конфиг с одной привязкой. При обновлении увеличивайте `revision` относительно последней опубликованной ревизии пользователя. Срок действия записи и привязки должен совпадать и укладываться в 24 часа, срок действия комнаты и ключей. В примере привязка действует один час.
+Команда ниже создаёт полный конфиг с одной привязкой. При обновлении увеличивайте `revision` относительно последней опубликованной ревизии пользователя. Срок действия записи и привязки должен совпадать и укладываться в 24 часа, срок действия комнаты и ключей. В примере привязка действует один час. Автозапуск службы срок действия не продлевает. Для постоянной эксплуатации запланируйте пересборку конфига и обновление ревизии до истечения записи. При просроченной записи подписка продолжит работать напрямую.
 
 ```bash
 expires_at=$(( $(date +%s) + 3600 ))
@@ -126,6 +126,7 @@ map $http_fracture_discovery $fracture_discovery {
 # Existing HTTPS server { ... } for subs.example.net
 location = /sub/REPLACE_SUBSCRIBER_TOKEN {
     access_log off;
+    error_log /dev/null crit;
     proxy_cache off;
     gzip off;
     error_page 418 = @fracture_discovery;
@@ -134,6 +135,7 @@ location = /sub/REPLACE_SUBSCRIBER_TOKEN {
     proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Proto https;
     proxy_hide_header Fracture-Capabilities;
+    proxy_ignore_headers X-Accel-Redirect;
 }
 
 location @fracture_discovery {
@@ -148,6 +150,7 @@ location @fracture_discovery {
 
 location ^~ /_fracture/v1/capabilities/ {
     access_log off;
+    error_log /dev/null crit;
     error_log /dev/null crit;
     proxy_cache off;
     gzip off;
