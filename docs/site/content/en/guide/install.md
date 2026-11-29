@@ -10,6 +10,8 @@ Download the package and `SHA256SUMS` from the same [GitHub release](https://git
 
 1. On Apple Silicon, open the `macos-arm64.dmg` and drag **Fracture.app** into **Applications**. Close a running Fracture window and quit the tray app before replacing a previous version.
 2. Open Fracture. If Gatekeeper blocks this ad-hoc-signed release, use **System Settings → Privacy & Security → Open Anyway** after the first launch attempt. [Apple instructions](https://support.apple.com/en-us/102445)
+
+For Gatekeeper to accept downloaded builds without manual approval, the publisher needs a **Developer ID Application** signature and Apple notarization. Fracture's update signature authenticates the download. Gatekeeper checks whether macOS can launch the installed app. [Developer ID and notarization](https://developer.apple.com/macos/distribution)
 3. For the official DMG, you can also remove the quarantine flag from the installed app and open it from Terminal.
 
    ```bash

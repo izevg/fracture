@@ -71,7 +71,7 @@ export function NeoButton({
   return (
     <Button
       asChild={asChild}
-      variant="ghost"
+      variant={null}
       size={size === "icon" ? "default" : size}
       className={cn(neoButtonVariants({ variant, size, wrap }), className)}
       {...props}

@@ -119,6 +119,7 @@ jobs:
     timeout-minutes: 60
     env:
       RELEASE_VERSION: ${{ inputs.version }}
+      FRACTURE_UPDATER_PUBLIC_KEY: ${{ vars.FRACTURE_UPDATER_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -150,6 +151,7 @@ jobs:
       - name: Apply version from semantic-release
         if: inputs.version != ''
         run: |
+          test -n "$FRACTURE_UPDATER_PUBLIC_KEY"
           ./scripts/release/bump-version.sh --no-changelog "$RELEASE_VERSION"
           ./scripts/ci/check-version.sh
       - name: Build signed Android APK and AAB

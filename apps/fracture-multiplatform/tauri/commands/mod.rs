@@ -2,6 +2,7 @@
 
 pub mod compat;
 pub mod health;
+pub mod macos_update;
 
 use proxy_core::profile::features::SubscriptionCapabilities;
 use proxy_core::{
@@ -46,6 +47,21 @@ pub async fn connect(
     app: tauri::AppHandle,
     allow_relay_fallback: Option<bool>,
 ) -> Result<(), String> {
+    let _lease = connection_lease(&app)?;
+    connect_with_existing_lease(app, allow_relay_fallback).await
+}
+
+pub(crate) fn connection_lease(
+    app: &AppHandle,
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    crate::update::connection_lease(app)
+        .map_err(|_| "Дождитесь завершения обновления и повторите.".into())
+}
+
+pub(crate) async fn connect_with_existing_lease(
+    app: AppHandle,
+    allow_relay_fallback: Option<bool>,
+) -> Result<(), String> {
     // `mode: None`: the service starts the persisted `AppConfig.connection_mode` and never
     // rewrites it. Unsupported modes come back as a typed error with nothing started.
     let allow_relay_fallback = match allow_relay_fallback {
@@ -75,7 +91,12 @@ pub async fn connect(
 }
 
 #[tauri::command]
-pub async fn disable_proxy() -> Result<(), String> {
+pub async fn disable_proxy(app: AppHandle) -> Result<(), String> {
+    let _lease = connection_lease(&app)?;
+    disable_proxy_with_existing_lease().await
+}
+
+pub(crate) async fn disable_proxy_with_existing_lease() -> Result<(), String> {
     let responses = ipc_call(IpcCommand::DisableProxy)
         .await
         .map_err(TrayError::into_message)?;
@@ -84,7 +105,8 @@ pub async fn disable_proxy() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn restart_engine() -> Result<(), String> {
+pub async fn restart_engine(app: AppHandle) -> Result<(), String> {
+    let _lease = connection_lease(&app)?;
     let responses = ipc_call(IpcCommand::RestartEngine)
         .await
         .map_err(TrayError::into_message)?;
@@ -104,7 +126,8 @@ pub async fn get_config() -> Result<AppConfig, String> {
 }
 
 #[tauri::command]
-pub async fn save_config(config: AppConfig) -> Result<(), String> {
+pub async fn save_config(app: AppHandle, config: AppConfig) -> Result<(), String> {
+    let _lease = connection_lease(&app)?;
     let new_mode = config.connection_mode;
     // Best effort: a failed pre-read only skips the user-layer sync.
     let previous = previous_mode_and_connected().await;
@@ -376,9 +399,10 @@ pub async fn install_unsigned_macos_daemon() -> Result<service::MacosDaemonRegis
 }
 
 #[tauri::command]
-pub async fn unregister_macos_daemon() -> Result<(), String> {
+pub async fn unregister_macos_daemon(app: AppHandle) -> Result<(), String> {
+    let _lease = connection_lease(&app)?;
     // Disable proxy before unregistering the privileged daemon.
-    disable_proxy().await.map_err(|error| {
+    disable_proxy_with_existing_lease().await.map_err(|error| {
         format!(
             "Could not disable proxy before unregistering the background service: {error}. \
              Disable proxy manually, then retry unregister."

@@ -6,4 +6,9 @@
     <string name="vpn_notification_title">Fracture VPN</string>
     <string name="vpn_notification_text_connecting">Connecting VPN tunnel…</string>
     <string name="vpn_notification_text_connected">VPN connected</string>
+    <string name="update_notification_channel">Fracture updates</string>
+    <string name="update_notification_title">Fracture has been updated</string>
+    <string name="update_notification_open">Tap to open Fracture.</string>
+    <string name="update_notification_confirm">Tap to confirm the Fracture update.</string>
+    <string name="update_failed">Android could not install the Fracture update.</string>
 </resources>

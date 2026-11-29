@@ -69,7 +69,7 @@ pub(super) fn installed_format(path: &Path) -> Option<&'static str> {
 
 pub(super) fn request(
     installation: &Installation,
-    dir: TempDir,
+    dir: &TempDir,
     asset: &Path,
     manifest: &SignedManifest,
     version: &Version,
@@ -89,6 +89,11 @@ pub(super) fn request(
         .status()?;
     if status.success() {
         Ok(())
+    } else if matches!(status.code(), Some(126 | 127)) {
+        Err(Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Polkit authorization exited {status}"),
+        ))
     } else {
         Err(Error::other(format!("package update exited {status}")))
     }

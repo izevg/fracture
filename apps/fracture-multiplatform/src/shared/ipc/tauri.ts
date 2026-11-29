@@ -531,6 +531,17 @@ export async function getMacosDaemonStatus(): Promise<MacosDaemonRegistrationVie
   return invoke<MacosDaemonRegistrationView>("get_macos_daemon_status");
 }
 
+export async function upgradeMacosService(): Promise<boolean> {
+  if (useMockIpc()) {
+    return (await mockApi()).upgradeMacosService();
+  }
+  const reconnected = await invoke<unknown>("upgrade_macos_service");
+  if (typeof reconnected !== "boolean") {
+    throw new Error("Invalid service upgrade response");
+  }
+  return reconnected;
+}
+
 export async function getMacosServiceFreshness(): Promise<MacosServiceFreshnessView> {
   if (useMockIpc()) {
     return (await mockApi()).getMacosServiceFreshness();
@@ -669,7 +680,8 @@ function isDesktopUpdate(update: unknown): update is DesktopUpdate {
   return update.status === "up_to_date" || update.status === "unavailable"
     || (update.status === "available" && "version" in update && typeof update.version === "string"
       && "notes" in update && typeof update.notes === "string"
-      && "can_install" in update && typeof update.can_install === "boolean");
+      && "can_install" in update && typeof update.can_install === "boolean"
+      && "staged" in update && typeof update.staged === "boolean");
 }
 
 export async function installDesktopUpdate(version: string): Promise<void> {

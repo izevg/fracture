@@ -10,6 +10,8 @@ import {
 } from "@/shared/ipc/tauri";
 import type { DesktopUpdate, DesktopUpdateError } from "@/types";
 
+import { ReleaseNotes } from "./ReleaseNotes";
+
 type Offer = Extract<DesktopUpdate, { status: "available" }>;
 type State =
   | { status: "idle" | "checking" }
@@ -34,9 +36,19 @@ const errorMessage = {
   invalid_asset: "Файл обновления не прошёл проверку.",
   release_changed: "Версия или способ установки изменились. Проверьте обновления ещё раз.",
   disconnect_first: "Пакет проверен. Отключите Fracture, оставив его сервис запущенным, и повторите установку.",
+  disconnect_failed: "Не удалось отключить Fracture. Отключите соединение и повторите установку.",
+  permission_required: "Разрешите Fracture устанавливать приложения из этого источника в настройках Android, затем повторите установку.",
   service_update_required: "Сначала установите системный сервис этой версии из DEB или RPM, затем обновите AppImage.",
   install_failed: "Не удалось установить обновление. Проверьте разрешения и попробуйте ещё раз.",
 } satisfies Record<DesktopUpdateError, string>;
+
+const stagedAfterError: Partial<Record<DesktopUpdateError, boolean>> = {
+  disconnect_first: true,
+  disconnect_failed: true,
+  permission_required: true,
+  service_update_required: true,
+  invalid_asset: false,
+};
 
 function reduce(state: State, event: Event): State {
   switch (event.type) {
@@ -52,7 +64,10 @@ function reduce(state: State, event: Event): State {
       return {
         status: "error",
         error: event.error,
-        offer: state.status === "installing" ? state.offer : undefined,
+        offer: state.status === "installing" ? {
+          ...state.offer,
+          staged: stagedAfterError[event.error] ?? state.offer.staged,
+        } : undefined,
       };
   }
 }
@@ -61,7 +76,13 @@ function isUpdateError(error: unknown): error is DesktopUpdateError {
   return typeof error === "string" && Object.hasOwn(errorMessage, error);
 }
 
-export function UpdatePanel({ automaticOffer = null }: { automaticOffer?: Offer | null }) {
+export function UpdatePanel({
+  automaticOffer = null,
+  isAndroid = false,
+}: {
+  automaticOffer?: Offer | null;
+  isAndroid?: boolean;
+}) {
   const [state, send] = useReducer(reduce, { status: "idle" });
   const [automaticChecks, setAutomaticChecks] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
@@ -144,15 +165,15 @@ export function UpdatePanel({ automaticOffer = null }: { automaticOffer?: Offer 
         />
       </div>
       <div className="flex flex-wrap gap-2">
-        <NeoButton variant="secondary" disabled={busy} onClick={() => void check()}>
+        <NeoButton variant="secondary" className="min-h-11" disabled={busy} onClick={() => void check()}>
           Проверить обновления
         </NeoButton>
         {offer && canInstall ? (
-          <NeoButton disabled={busy} onClick={() => void install(offer)}>
-            Скачать и установить
+          <NeoButton className="min-h-11" disabled={busy} onClick={() => void install(offer)}>
+            {offer.staged ? "Установить и перезапустить" : "Скачать и установить"}
           </NeoButton>
         ) : null}
-        <NeoButton variant="secondary" disabled={busy} onClick={() => void openReleases()}>
+        <NeoButton variant="secondary" className="min-h-11" disabled={busy} onClick={() => void openReleases()}>
           Релизы на GitHub
         </NeoButton>
       </div>
@@ -160,7 +181,9 @@ export function UpdatePanel({ automaticOffer = null }: { automaticOffer?: Offer 
         {state.status === "checking" ? <p>Проверяем релизы GitHub…</p> : null}
         {result?.status === "up_to_date" ? <p>Установлена актуальная версия.</p> : null}
         {result?.status === "unavailable" ? <p>Публичных стабильных релизов пока нет.</p> : null}
-        {state.status === "installing" ? <p>Скачиваем и проверяем обновление…</p> : null}
+        {state.status === "installing" ? (
+          <p>{state.offer.staged ? "Передаём обновление установщику…" : "Скачиваем и проверяем обновление…"}</p>
+        ) : null}
         {state.status === "installed" ? <p>Обновление передано установщику.</p> : null}
         {state.status === "error" ? <p>{errorMessage[state.error]}</p> : null}
       </div>
@@ -172,14 +195,18 @@ export function UpdatePanel({ automaticOffer = null }: { automaticOffer?: Offer 
               Для этой установки загрузите пакет на GitHub.
             </p>
           ) : null}
+          {canInstall && offer.staged ? (
+            <p className="text-sm text-on-surface-variant">Пакет скачан и проверен.</p>
+          ) : null}
+          {isAndroid && canInstall ? (
+            <p className="text-sm text-on-surface-variant">Подтвердите установку в системном окне Android.</p>
+          ) : null}
           {offer.notes ? (
             <details>
-              <summary className="flex min-h-11 cursor-pointer items-center text-on-surface neo-focus-ring">
+              <summary className="neo-focus-ring min-h-11 cursor-pointer py-3 text-on-surface">
                 Что изменилось
               </summary>
-              <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words text-sm text-on-surface-variant">
-                {offer.notes}
-              </pre>
+              <ReleaseNotes notes={offer.notes} />
             </details>
           ) : null}
         </div>

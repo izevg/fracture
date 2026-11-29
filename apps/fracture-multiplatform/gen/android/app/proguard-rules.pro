@@ -46,3 +46,4 @@
 # Stable FQNs referenced from AndroidManifest.xml.
 -keep class io.fracture.client.MainActivity { *; }
 -keep class io.fracture.client.FractureVpnService { *; }
+-keep class io.fracture.client.update.AndroidUpdateReceiver { *; }

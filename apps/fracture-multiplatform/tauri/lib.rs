@@ -21,6 +21,9 @@ mod tray;
 mod types;
 #[cfg(desktop)]
 mod update;
+#[cfg(target_os = "android")]
+#[path = "update/android/mod.rs"]
+mod update;
 #[cfg(desktop)]
 mod windows;
 
@@ -106,6 +109,7 @@ pub fn run() {
                 update::preferences::get_desktop_update_notice,
                 commands::register_macos_daemon,
                 commands::install_unsigned_macos_daemon,
+                commands::macos_update::upgrade_macos_service,
                 commands::unregister_macos_daemon,
                 commands::open_macos_login_items_settings,
                 commands::open_windows_services,
@@ -127,13 +131,30 @@ pub fn run() {
     #[cfg(mobile)]
     {
         android::logger::init();
-        tauri::Builder::default()
+        let builder = tauri::Builder::default()
             .plugin(android::settings_plugin::init())
-            .plugin(android::vpn_plugin::init())
+            .plugin(android::vpn_plugin::init());
+        #[cfg(target_os = "android")]
+        let builder = builder
+            .plugin(android::update::init())
+            .manage(update::UpdateState::default());
+        builder
             .setup(setup_mobile)
             .invoke_handler(tauri::generate_handler![
                 relay_preferences::get_allow_relay_fallback,
                 relay_preferences::set_allow_relay_fallback,
+                #[cfg(target_os = "android")]
+                update::check_desktop_update,
+                #[cfg(target_os = "android")]
+                update::install_desktop_update,
+                #[cfg(target_os = "android")]
+                update::open_desktop_releases,
+                #[cfg(target_os = "android")]
+                update::preferences::get_automatic_update_checks,
+                #[cfg(target_os = "android")]
+                update::preferences::set_automatic_update_checks,
+                #[cfg(target_os = "android")]
+                update::preferences::get_desktop_update_notice,
                 mobile::get_mobile_runtime_status,
                 mobile::get_android_permission_status,
                 mobile::open_android_settings,
@@ -223,6 +244,7 @@ fn setup_desktop(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
 
     let app_handle = app.handle().clone();
     update::preferences::start_automatic_checks(app_handle.clone());
+    tauri::async_runtime::spawn(update::resume_connection_after_update(app_handle.clone()));
     spawn_status_poller(app_handle);
     register_menu_events(app.handle());
 
@@ -232,6 +254,8 @@ fn setup_desktop(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
 #[cfg(mobile)]
 fn setup_mobile(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(mobile::MobileFoundationState::default());
+    #[cfg(target_os = "android")]
+    update::preferences::start_automatic_checks(app.handle().clone());
 
     if let Ok(Some(stored)) = mobile::discovery::load_subscription(&app.handle()) {
         if let Some(state) = app.try_state::<mobile::MobileFoundationState>() {
@@ -301,7 +325,9 @@ async fn poll_and_update_status_with_wake(app: &tauri::AppHandle, reset_cooldown
                 .expect("recovery state lock")
                 .record_healthy();
         }
-    } else if let Some(kind) = recovery_kind {
+    } else if let Ok(_lease) = commands::connection_lease(app) {
+        status = fetch_status_view().await;
+        let recovery_kind = commands::health::assess_health(&status.snapshot);
         let should_attempt = app
             .try_state::<AppState>()
             .map(|app_state| {
@@ -309,16 +335,14 @@ async fn poll_and_update_status_with_wake(app: &tauri::AppHandle, reset_cooldown
                     .recovery_state
                     .lock()
                     .expect("recovery state lock");
-                if recovery.should_attempt() {
-                    recovery.begin_attempt(kind);
-                    true
-                } else {
-                    false
-                }
+                recovery_kind
+                    .filter(|_| recovery.should_attempt())
+                    .map(|kind| recovery.begin_attempt(kind))
+                    .is_some()
             })
             .unwrap_or(false);
 
-        if should_attempt {
+        if let Some(kind) = recovery_kind.filter(|_| should_attempt) {
             attempted_recovery = true;
             if let Some(app_state) = app.try_state::<AppState>() {
                 let recovery = app_state
@@ -398,15 +422,18 @@ fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
     match id {
         "toggle" => {
             tauri::async_runtime::spawn(async move {
+                let Ok(_lease) = commands::connection_lease(&app) else {
+                    return;
+                };
                 let enabled = match commands::get_status().await {
                     Ok(status) => status.proxy_enabled(),
                     Err(_) => false,
                 };
 
                 let result = if enabled {
-                    commands::disable_proxy().await
+                    commands::disable_proxy_with_existing_lease().await
                 } else {
-                    commands::connect(app.clone(), None).await
+                    commands::connect_with_existing_lease(app.clone(), None).await
                 };
 
                 if let Err(error) = result {
@@ -426,7 +453,7 @@ fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
         }
         "restart" => {
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = commands::restart_engine().await {
+                if let Err(error) = commands::restart_engine(app.clone()).await {
                     eprintln!("restart engine failed: {error}");
                 }
                 poll_and_update_status(&app).await;

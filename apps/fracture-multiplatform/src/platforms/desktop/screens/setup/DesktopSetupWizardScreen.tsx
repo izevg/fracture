@@ -3,17 +3,14 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
-  ExternalLink,
   RefreshCw,
   Shield,
   Wifi,
 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
-import type { ReactNode } from "react";
 
 import { RelayFallbackControls } from "@/features/connection";
 import {
-  NeoBadge,
   NeoButton,
   NeoConnectionToggle,
   NeoInputFrame,
@@ -25,7 +22,6 @@ import {
 } from "@/design-system/neo";
 import { ProfileSelector } from "@/features/profile";
 import type { DesktopAppState } from "@/platforms/desktop/useDesktopApp";
-import { formatMacosDaemonStatus } from "@/platforms/desktop/useDesktopApp";
 import {
   connectionPhaseLabel,
   isConnectingVisual,
@@ -37,25 +33,17 @@ import {
   wizardStepState,
 } from "@/features/onboarding";
 import { cn } from "@/shared/ui/utils";
-import type { MacosDaemonRegistrationView, SubscriptionProgressPhase } from "@/types";
-import { LAUNCHD_LABEL } from "@/shared/constants";
+import type { SubscriptionProgressPhase } from "@/types";
+
+import { DesktopServiceSetup, type DesktopServiceSetupProps } from "./DesktopServiceSetup";
 
 type Props = Pick<
   DesktopAppState,
-  | "platform"
-  | "isMac"
-  | "isWin"
   | "bootstrapError"
   | "displayError"
-  | "macosDaemon"
   | "busy"
-  | "registerMacosDaemon"
-  | "installUnsignedMacosDaemon"
-  | "openMacosLoginItems"
-  | "openWindowsServices"
   | "openLogs"
   | "retryBootstrap"
-  | "handleUnregisterMacosDaemon"
   | "onboardingReadiness"
   | "onboardingPersistence"
   | "dismissOnboarding"
@@ -88,62 +76,7 @@ type Props = Pick<
   | "relayFallback"
   | "status"
   | "refreshStatus"
->;
-
-function WizardStep({
-  done = false,
-  active = false,
-  title,
-  children,
-}: {
-  done?: boolean;
-  active?: boolean;
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <li className="relative flex gap-4 pb-8 last:pb-0">
-      <div
-        className={cn(
-          "absolute left-[11px] top-6 h-[calc(100%-12px)] w-px last:hidden",
-          active ? "bg-primary-fixed/40 neo-wizard-progress-fill" : "bg-outline-variant/30",
-        )}
-      />
-      <div className="relative z-10 mt-0.5 shrink-0">
-        {done ? (
-          <Check className="size-6 text-primary-fixed neo-text-glow-primary neo-verified-pulse" />
-        ) : (
-          <span
-            className={cn(
-              "flex size-6 items-center justify-center rounded-full border text-xs",
-              active
-                ? "border-primary-fixed bg-primary-container/10 text-primary-fixed neo-connected-glow-reduced"
-                : "border-outline-variant/50 text-on-surface-variant",
-            )}
-          />
-        )}
-      </div>
-      <div className="min-w-0 flex-1 space-y-1">
-        <div
-          className={cn(
-            "font-label-caps text-label-caps uppercase tracking-widest",
-            active || done ? "text-primary-fixed" : "text-on-surface",
-          )}
-        >
-          {title}
-        </div>
-        <div className="font-body-md text-body-md text-on-surface-variant">{children}</div>
-      </div>
-    </li>
-  );
-}
-
-function macosPrimaryAction(status: MacosDaemonRegistrationView["status"] | undefined) {
-  if (status === "requires_approval") return "open_login_items";
-  if (status === "enabled") return "retry";
-  if (status === "not_found" || status === "not_registered") return "install_unsigned";
-  return "register";
-}
+> & Omit<DesktopServiceSetupProps, "ready" | "error">;
 
 function ReadinessStatusPanel({
   blockers,
@@ -176,20 +109,11 @@ function ReadinessStatusPanel({
 }
 
 export function DesktopSetupWizardScreen({
-  platform,
-  isMac,
-  isWin,
   bootstrapError,
   displayError,
-  macosDaemon,
   busy,
-  registerMacosDaemon,
-  installUnsignedMacosDaemon,
-  openMacosLoginItems,
-  openWindowsServices,
   openLogs,
   retryBootstrap,
-  handleUnregisterMacosDaemon,
   onboardingReadiness,
   dismissOnboarding,
   completeOnboarding,
@@ -218,6 +142,7 @@ export function DesktopSetupWizardScreen({
   handleConnectionToggle,
   relayFallback,
   refreshStatus,
+  ...service
 }: Props) {
   const readinessIndex = resolveWizardReadinessIndex(onboardingReadiness.phase);
   const viewStepIndex = wizardStepIndex(onboardingViewStep);
@@ -250,151 +175,9 @@ export function DesktopSetupWizardScreen({
       : Math.round((readinessIndex / (ONBOARDING_WIZARD_STEPS.length - 1)) * 100);
 
   const error = bootstrapError ?? displayError;
-  const macosAction = macosPrimaryAction(macosDaemon?.status);
-  const daemonEnabled = macosDaemon?.status === "enabled";
   const currentStep =
     ONBOARDING_WIZARD_STEPS[viewStepIndex] ?? ONBOARDING_WIZARD_STEPS[0];
   const toggleLabel = connectionPhaseLabel(connectionPhase);
-
-  const renderPermissionsSubsection = () => (
-    <div className="space-y-4">
-      {error && (
-        <NeoPanel className="border-error/40 bg-error-container/10 p-4" role="alert">
-          <p className="font-code-sm text-code-sm text-error">{error}</p>
-        </NeoPanel>
-      )}
-
-      {isMac && macosDaemon && (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-outline-variant/20 bg-surface-container-low p-4">
-          <span className="font-body-md text-body-md">Регистрация службы macOS:</span>
-          <NeoBadge variant={daemonEnabled ? "success" : "default"}>
-            {formatMacosDaemonStatus(macosDaemon.status)}
-          </NeoBadge>
-          <span className="font-code-sm text-code-sm text-on-surface-variant">
-            {macosDaemon.message}
-          </span>
-        </div>
-      )}
-
-      <ol className="space-y-0">
-        {isMac && (
-          <>
-            <WizardStep title="Регистрация фоновой службы" done={daemonEnabled} active={!daemonEnabled}>
-              Нажмите <strong>Зарегистрировать службу</strong>. macOS может запросить подтверждение
-              для{" "}
-              <code className="rounded bg-surface-container px-1 font-code-sm">
-                {LAUNCHD_LABEL}
-              </code>
-              .
-            </WizardStep>
-            <WizardStep
-              title="Подтверждение в Login Items"
-              done={daemonEnabled}
-              active={macosDaemon?.status === "requires_approval"}
-            >
-              Если статус <strong>requires approval</strong>, откройте System Settings → General →
-              Login Items и включите фоновый элемент Fracture.
-            </WizardStep>
-            <WizardStep title="Вернуться в Fracture и повторить" active={daemonEnabled}>
-              После подтверждения нажмите <strong>Повторить подключение</strong>.
-            </WizardStep>
-            <WizardStep title="Альтернативная установка службы">
-              Если обычная регистрация недоступна, используйте установку ниже. macOS запросит пароль
-              администратора, затем Fracture установит службу и Xray в{" "}
-              <code className="rounded bg-surface-container px-1">/usr/local/bin</code>.
-            </WizardStep>
-          </>
-        )}
-
-        {isWin && (
-          <>
-            <WizardStep title="Открыть службы Windows" active>
-              Найдите <strong>Fracture Service</strong> / <strong>FractureService</strong>.
-            </WizardStep>
-            <WizardStep title="Запустить или перезапустить службу">
-              Если остановлена — запустите. Если отсутствует — переустановите MSI, т.к. компонент
-              службы не зарегистрирован.
-            </WizardStep>
-            <WizardStep title="Повторить из Fracture">
-              Вернитесь в приложение и нажмите <strong>Повторить подключение</strong>.
-            </WizardStep>
-          </>
-        )}
-
-        {!isMac && !isWin && (
-          <>
-            <WizardStep title="Запустить службу Fracture" active>
-              Запустите фоновую службу Fracture — она управляет подключением и системным прокси.
-            </WizardStep>
-            <WizardStep title="Повторить из Fracture">
-              Вернитесь в приложение и нажмите <strong>Повторить подключение</strong>.
-            </WizardStep>
-          </>
-        )}
-      </ol>
-
-      {(bootstrapError || !onboardingReadiness.permissions_ready) && (
-        <div className="flex flex-wrap gap-2">
-          <NeoButton variant="secondary" disabled={busy} onClick={() => void openLogs()}>
-            Открыть логи
-          </NeoButton>
-          {isMac && (
-            <>
-              <NeoButton
-                variant={macosAction === "install_unsigned" ? "primary" : "secondary"}
-                disabled={busy}
-                onClick={() => void installUnsignedMacosDaemon()}
-              >
-                Установить службу
-              </NeoButton>
-              <NeoButton
-                variant={macosAction === "register" ? "primary" : "secondary"}
-                disabled={busy || macosDaemon?.status === "not_found"}
-                onClick={() => void registerMacosDaemon()}
-              >
-                Зарегистрировать службу
-              </NeoButton>
-              <NeoButton
-                variant={macosAction === "open_login_items" ? "primary" : "secondary"}
-                disabled={busy}
-                onClick={() => void openMacosLoginItems()}
-              >
-                <ExternalLink className="size-4" />
-                Login Items
-              </NeoButton>
-              <NeoButton
-                variant="ghost"
-                disabled={busy}
-                onClick={() => void handleUnregisterMacosDaemon()}
-              >
-                Снять регистрацию
-              </NeoButton>
-            </>
-          )}
-          {isWin && (
-            <NeoButton disabled={busy} onClick={() => void openWindowsServices()}>
-              <ExternalLink className="size-4" />
-              Службы Windows
-            </NeoButton>
-          )}
-          <NeoButton
-            variant={macosAction === "retry" || !isMac ? "primary" : "secondary"}
-            disabled={busy}
-            onClick={() => void retryBootstrap()}
-          >
-            <RefreshCw className="size-4" />
-            Повторить подключение
-          </NeoButton>
-        </div>
-      )}
-
-      {platform === "other" && (
-        <p className="text-sm text-on-surface-variant">
-          Платформа: {platform}. Следуйте документации по установке службы для вашей ОС.
-        </p>
-      )}
-    </div>
-  );
 
   const renderStepContent = () => {
     if (!currentStep) {
@@ -455,7 +238,14 @@ export function DesktopSetupWizardScreen({
                 системным прокси. Настройте её один раз — дальше Fracture будет работать из трея.
               </p>
             </div>
-            {renderPermissionsSubsection()}
+            <DesktopServiceSetup
+              {...service}
+              busy={busy}
+              openLogs={openLogs}
+              retryBootstrap={retryBootstrap}
+              ready={!bootstrapError && onboardingReadiness.permissions_ready}
+              error={error ?? null}
+            />
           </div>
         );
 

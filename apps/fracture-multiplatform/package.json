@@ -20,7 +20,7 @@
     "test": "vitest run --config vite.config.ts",
     "storybook": "storybook dev -p 6006",
     "build-storybook": "storybook build",
-    "test:storybook": "vitest run --config .storybook/vitest.config.ts"
+    "test:storybook": "vitest run --config .storybook/vitest.config.ts && vitest run --config .storybook/browser.config.ts"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
@@ -38,6 +38,8 @@
     "lucide-react": "^0.469.0",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
     "sonner": "^1.7.4",
     "tailwind-merge": "^3.7.0"
   },

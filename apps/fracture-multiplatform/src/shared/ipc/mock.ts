@@ -1247,6 +1247,14 @@ export function mockServiceBuild(): BuildInfo | null {
   }
 }
 
+export async function upgradeMacosService(): Promise<boolean> {
+  const connected = ensureState().status.snapshot.engine.running;
+  if (connected) await disconnect();
+  __setMockMacosService({ stale: false, unreachable: false, buildScenario: "match" });
+  if (connected) await connect();
+  return connected;
+}
+
 export async function getMacosServiceFreshness(): Promise<MacosServiceFreshnessView> {
   const serviceBuild = mockServiceBuild();
   const differs =
@@ -1327,6 +1335,7 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdate> {
     version: "2.0.0",
     notes: "Улучшена стабильность соединения.",
     can_install: true,
+    staged: false,
   };
 }
 
@@ -1356,7 +1365,9 @@ export async function setAutomaticUpdateChecks(enabled: boolean): Promise<void> 
 }
 
 export async function getDesktopUpdateNotice(): Promise<DesktopUpdate | null> {
-  return mockAutomaticUpdateChecks ? checkDesktopUpdate() : null;
+  if (!mockAutomaticUpdateChecks) return null;
+  const check = await checkDesktopUpdate();
+  return check.status === "available" ? { ...check, staged: check.can_install } : null;
 }
 
 export async function listenDesktopUpdateNotice(

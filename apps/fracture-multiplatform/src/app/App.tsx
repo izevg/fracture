@@ -100,13 +100,11 @@ export function DesktopApp() {
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {app.isMac && (
+        {app.isMac && app.activeScreen !== "setup-wizard" && (
           <MacosServiceUpgradeBanner
             freshness={app.macosServiceFreshness}
-            busy={app.busy}
-            onUpgradeUnsigned={() => void app.installUnsignedMacosDaemon()}
-            onRegisterSigned={() => void app.registerMacosDaemon()}
-            onOpenSetupWizard={app.navigateToSetupWizard}
+            busy={app.busy || app.connectionBusy}
+            onUpgrade={app.upgradeMacosService}
           />
         )}
         {updateNotice && app.activeScreen !== "advanced" ? (

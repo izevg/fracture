@@ -42,7 +42,7 @@ From the repository root:
 | `typecheck` | `pnpm install --frozen-lockfile` and `pnpm typecheck` (`tsc --noEmit`). If `pnpm --version` is not the `packageManager` pin, the stage uses `corepack pnpm` so the lockfile major matches | `~/orca/bin/heavy` when installed |
 | `architecture` | `cargo test -p proxy-core --features ts`, then a clean diff of `src/types/generated` and the Kotlin `consts.json` fixture. That is the enforced contract. Layering (`app/` → `platforms/` → `features/` → `design-system/` + `shared/`) has no dependency-cruiser config | heavy for Cargo |
 | `unit` | `pnpm test` (Vitest). Story files are not in `test.include`. A `corepack pnpm` fallback is unclassified and takes the heavy slot | heavy classifies plain `pnpm test` as light |
-| `unit-storybook` | `pnpm test:storybook` runs the separate [Storybook Vitest config](../apps/fracture-multiplatform/.storybook/vitest.config.ts) in headless Chromium | heavy |
+| `unit-storybook` | `pnpm test:storybook` runs [Storybook interaction tests](../apps/fracture-multiplatform/.storybook/vitest.config.ts) and [native pointer and keyboard tests](../apps/fracture-multiplatform/.storybook/browser.config.ts) in headless Chromium | heavy |
 | `unit-rust` | `FRACTURE_REQUIRE_XRAY_TESTS=1 cargo test --workspace -- --test-threads=1` (same as `scripts/check.sh`) | heavy |
 | `unit-android` | `./gradlew :app:testUniversalDebugUnitTest --no-daemon` | heavy |
 | `mutation` | `hookah check --changed --root <repo>`. File selection, the 3-file/150-line budget, cargo-mutants, and Stryker stay inside hookah | heavy |

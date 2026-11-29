@@ -8,7 +8,7 @@ use std::process::Command;
 use semver::Version;
 use tempfile::TempDir;
 
-use super::{Installation, Package, SignedManifest};
+use super::{Asset, Download, Installation, Package, SignedManifest};
 pub(in crate::update) use packages::maybe_run_package_helper;
 
 pub(super) fn detect() -> Option<Installation> {
@@ -27,21 +27,22 @@ pub(super) fn detect() -> Option<Installation> {
 
 pub(super) fn apply(
     installation: &Installation,
-    dir: TempDir,
+    dir: &TempDir,
     path: &Path,
     manifest: &SignedManifest,
     version: &Version,
-) -> io::Result<()> {
+    _asset: &Asset,
+) -> io::Result<Download> {
     match installation.package {
-        Package::LinuxAppImage => appimage::replace(&installation.target, path),
+        Package::LinuxAppImage => appimage::replace(&installation.target, path)?,
         Package::LinuxDeb | Package::LinuxRpm => {
             packages::request(installation, dir, path, manifest, version)?;
             Command::new(&installation.target)
                 .env_remove("APPIMAGE")
                 .env_remove("APPDIR")
                 .spawn()?;
-            Ok(())
         }
-        _ => Err(io::Error::other("unsupported Linux package")),
+        _ => return Err(io::Error::other("unsupported Linux package")),
     }
+    Ok(Download::Remove)
 }

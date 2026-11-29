@@ -7,6 +7,7 @@ import {
 
 import { NeoBadge, NeoButton, NeoMetricTile, NeoPanel } from "@/design-system/neo";
 import { NeoTelemetryCharts, NeoTerminal } from "@/features/telemetry";
+import { UpdatePanel, useDesktopUpdateNotice } from "@/features/settings";
 import { FeatureGateRow } from "@/features/profile";
 import {
   vpnPhaseBadgeLabel,
@@ -92,6 +93,7 @@ function TransportPresetCard({
 }
 
 export function MobileAdvancedScreen({ app }: MobileAdvancedScreenProps) {
+  const updateNotice = useDesktopUpdateNotice();
   const {
     runtime,
     preview,
@@ -150,6 +152,7 @@ export function MobileAdvancedScreen({ app }: MobileAdvancedScreenProps) {
         <p className="mt-2 text-sm text-on-surface-variant/90">
           Транспорт здесь справочный. Основные действия — на экране Подключение.
         </p>
+        <UpdatePanel automaticOffer={updateNotice} isAndroid />
       </header>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

@@ -67,11 +67,31 @@ class ReleaseTest(unittest.TestCase):
 
         self.assertFalse((self.root / "fracture-updates.json").exists())
 
+    def test_manifest_authenticates_the_sideload_apk(self):
+        apk = self.asset("android-arm64.apk")
+        apk.write_bytes(b"signed APK fixture")
+        self.asset("android-arm64.aab").write_bytes(b"app bundle fixture")
+
+        write_manifest(self.root, VERSION)
+
+        manifest = json.loads((self.root / "fracture-updates.json").read_text())
+        self.assertEqual(
+            manifest["assets"]["android-arm64-apk"],
+            {
+                "name": apk.name,
+                "size": apk.stat().st_size,
+                "sha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
+            },
+        )
+        self.assertNotIn(
+            self.asset("android-arm64.aab").name,
+            {entry["name"] for entry in manifest["assets"].values()},
+        )
+
     def publish(self, tip=SOURCE, upload_status=0):
         write_manifest(self.root, VERSION)
         for extra in [
             self.asset("windows-x64.msi").name,
-            self.asset("android-arm64.apk").name,
             self.asset("android-arm64.aab").name,
             "fracture-artifacts-manifest.json",
             "fracture-updates.json.sig",

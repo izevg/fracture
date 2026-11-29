@@ -4,7 +4,7 @@ use proxy_core::update::DesktopUpdateError as Error;
 use semver::Version;
 use tempfile::TempDir;
 
-use super::release::{Package, SignedManifest};
+use super::release::{Asset, Package, SignedManifest};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -39,18 +39,47 @@ pub(super) fn detect() -> Option<Installation> {
     platform::detect()
 }
 
-pub(super) fn apply(
-    installation: &Installation,
-    dir: TempDir,
-    path: &Path,
-    manifest: &SignedManifest,
-    version: &Version,
-) -> Result<(), Error> {
+pub(super) enum Download {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    Remove,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Keep,
+}
+
+pub(super) fn check_target(installation: &Installation) -> Result<(), Error> {
     if detect().as_ref() != Some(installation) {
         return Err(Error::ReleaseChanged);
     }
-    platform::apply(installation, dir, path, manifest, version).map_err(|error| {
-        log::warn!("[fracture] Desktop update installation failed: {error}");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_package(path: &Path, version: &Version) -> Result<(), Error> {
+    macos::check_package(path, version).map_err(install_error)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn check_package(_: &Path, _: &Version) -> Result<(), Error> {
+    Ok(())
+}
+
+pub(super) fn apply(
+    installation: &Installation,
+    dir: &TempDir,
+    path: &Path,
+    manifest: &SignedManifest,
+    version: &Version,
+    asset: &Asset,
+) -> Result<Download, Error> {
+    check_target(installation)?;
+    platform::apply(installation, dir, path, manifest, version, asset).map_err(install_error)
+}
+
+fn install_error(error: std::io::Error) -> Error {
+    log::warn!("[fracture] Desktop update installation failed: {error}");
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        Error::PermissionRequired
+    } else {
         Error::InstallFailed
-    })
+    }
 }
