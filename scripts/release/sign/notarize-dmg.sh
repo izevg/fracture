@@ -21,12 +21,18 @@ else
   AUTH=(--key "${WORK}/notary.p8" --key-id "${APPLE_API_KEY}" --issuer "${APPLE_API_ISSUER}")
 fi
 
-if ! xcrun notarytool submit "${DMG}" "${AUTH[@]}" --wait --timeout 25m \
+if ! xcrun notarytool submit "${DMG}" "${AUTH[@]}" --no-wait \
+  --output-format json > "${WORK}/submission.json" 2>"${WORK}/error.log"; then
+  echo "error: Apple notarization upload failed" >&2
+  exit 1
+fi
+submission="$(jq -er '.id | select(type == "string" and test("^[a-fA-F0-9-]{36}$"))' "${WORK}/submission.json")"
+printf 'Submitted DMG to Apple for notarization. Submission: %s\n' "${submission}"
+
+if ! xcrun notarytool wait "${submission}" "${AUTH[@]}" --timeout 60m \
   --output-format json > "${WORK}/result.json" 2>"${WORK}/error.log" \
   || ! jq -e '.status == "Accepted"' "${WORK}/result.json" >/dev/null; then
-  echo "error: notarization did not return Accepted" >&2
-  jq -r '.id | select(type == "string" and test("^[a-fA-F0-9-]{36}$")) | "Submission: \(.)"' \
-    "${WORK}/result.json" >&2 || true
+  printf 'error: notarization did not return Accepted\nSubmission: %s\n' "${submission}" >&2
   exit 1
 fi
 
