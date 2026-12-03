@@ -61,7 +61,7 @@ require_mode() {
 developer_id_team() {
   local path="$1" details team
   codesign --verify --strict \
-    -R 'anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
+    -R '=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
     "${path}" >/dev/null 2>&1 || fail "signature" "valid Developer ID Application" "${path##*/}"
   details="$(codesign --display --verbose=4 "${path}" 2>&1)"
   team="$(sed -n 's/^TeamIdentifier=//p' <<< "${details}")"

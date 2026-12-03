@@ -52,6 +52,20 @@ case "${1:-}" in
       -P "${APPLE_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign >/dev/null
     unset APPLE_CERTIFICATE_PASSWORD
     rm -f -- "${certificate}"
+
+    # A Keychain Access export can omit the intermediate. Install Apple's
+    # public G2 certificate in the CI keychain using default trust settings.
+    developer_id_g2_sha256=f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
+    if ! security find-certificate -a -Z -c 'Developer ID Certification Authority' "${KEYCHAIN}" \
+      | grep -Fi "SHA-256 hash: ${developer_id_g2_sha256}" >/dev/null; then
+      intermediate="${KEYCHAIN_DIR}/DeveloperIDG2CA.cer"
+      curl --proto '=https' --fail --silent --show-error --max-time 30 --retry 2 \
+        --output "${intermediate}" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+      printf '%s  %s\n' "${developer_id_g2_sha256}" "${intermediate}" \
+        | shasum -a 256 --check >/dev/null
+      security import "${intermediate}" -k "${KEYCHAIN}" -t cert -f x509 >/dev/null
+    fi
+
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
       -k "${password}" "${KEYCHAIN}" >/dev/null
     unset password
