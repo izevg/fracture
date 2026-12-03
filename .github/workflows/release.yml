@@ -22,6 +22,18 @@ on:
         required: true
       FRACTURE_ANDROID_KEY_PASSWORD:
         required: true
+      # These optional entries describe the secrets supplied by the job environment.
+      # The caller does not forward Apple credentials.
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_API_KEY:
+        required: false
+      APPLE_API_ISSUER:
+        required: false
+      APPLE_API_KEY_P8:
+        required: false
   workflow_dispatch:
     inputs:
       publish:
@@ -41,7 +53,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: macos-15, platform: macos, arch: arm64, bundles: dmg}
           - {runner: windows-2025, platform: windows, arch: x64, bundles: msi}
           - {runner: ubuntu-22.04, platform: linux, arch: amd64, bundles: 'deb,rpm,appimage'}
     defaults:
@@ -95,7 +106,6 @@ jobs:
         working-directory: apps/fracture-multiplatform
         env:
           BUNDLES: ${{ matrix.bundles }}
-          APPLE_SIGNING_IDENTITY: ${{ matrix.platform == 'macos' && '-' || '' }}
         run: |
           umask 022
           pnpm install --frozen-lockfile
@@ -110,6 +120,65 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fracture-packages-${{ matrix.platform }}
+          path: target/release/dist/
+          if-no-files-found: error
+
+  build-macos:
+    name: Package notarized macOS arm64
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 85
+    environment: macos-signing
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      FRACTURE_UPDATER_PUBLIC_KEY: ${{ vars.FRACTURE_UPDATER_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          pnpm: 'true'
+          tauri-cli: 'true'
+          cache-key: release-macos
+      - name: Apply version from semantic-release
+        if: inputs.version != ''
+        shell: bash
+        run: |
+          test -n "$FRACTURE_UPDATER_PUBLIC_KEY"
+          ./scripts/release/bump-version.sh --no-changelog "$RELEASE_VERSION"
+          ./scripts/ci/check-version.sh
+      - name: Build application and bundled executables
+        shell: bash
+        run: |
+          umask 022
+          ./scripts/release/verify-submodule.sh
+          ./scripts/release/stage/macos.sh
+          ./build/xray/generate-manifest.sh
+          cd apps/fracture-multiplatform
+          pnpm install --frozen-lockfile
+          cargo tauri build --no-bundle --ci
+      - name: Sign application, bundled executables and DMG
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: ./scripts/release/sign/macos-bundle.sh --ci-keychain
+      - name: Notarize, validate and stage DMG
+        shell: bash
+        env:
+          FRACTURE_MACOS_NOTARIZE: '1'
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          ./scripts/release/package-artifacts.sh macos arm64 "$RELEASE_VERSION"
+          cp target/xray/manifest.json target/release/dist/xray-manifest-macos.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fracture-packages-macos
           path: target/release/dist/
           if-no-files-found: error
 
@@ -188,7 +257,7 @@ jobs:
           if-no-files-found: error
 
   prepare-release:
-    needs: [build, build-android]
+    needs: [build, build-macos, build-android]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -235,7 +304,7 @@ jobs:
           python3 scripts/release/publish/updates.py release-assets "$RELEASE_VERSION"
           echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
           {
-            printf '%s\n\n' '> macOS is ad-hoc signed. Windows is unsigned. The in-app updater verifies its own cryptographic signature.'
+            printf '%s\n\n' '> The macOS DMG is Developer ID signed and notarized. Windows is unsigned. The in-app updater verifies its own cryptographic signature.'
             cat release-assets/CHANGELOG.md
           } > release-notes.md
       - name: Install update signature verifier

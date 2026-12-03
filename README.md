@@ -33,7 +33,7 @@ If the server advertises a Telemost relay, you can opt in when Direct is unavail
 | Linux, amd64 | DEB or RPM. AppImage uses the service from either package. |
 | Android, arm64 | Signed APK. AAB for app-store distribution. |
 
-On macOS, drag **Fracture.app** into **Applications**. If the official ad-hoc-signed build is blocked, use **Privacy & Security → Open Anyway** or run the following commands on the installed app.
+On macOS, drag **Fracture.app** into **Applications**. If an older official ad-hoc-signed build is blocked, use **Privacy & Security → Open Anyway** or run the following commands on the installed app.
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/Fracture.app"

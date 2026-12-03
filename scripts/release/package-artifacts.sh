@@ -5,6 +5,7 @@
 # macOS DMGs are mounted read-only and verified (scripts/release/verify/dmg.sh) before publishing.
 # Usage: package-artifacts.sh <platform> <arch> [version] | --self-test
 #   FRACTURE_DESKTOP_PACKAGES=all also requires the Windows EXE and Linux RPM/AppImage.
+#   FRACTURE_MACOS_NOTARIZE=1 requires Developer ID signatures and notarizes the DMG before copying.
 #   platform: macos | windows | linux | android
 #   arch: arm64 | x64 | x86_64 | amd64 | universal (x64 in macos/windows names, amd64 in linux names)
 #   version: file-name version; default $FRACTURE_VERSION, else the root Cargo.toml workspace version.
@@ -269,9 +270,16 @@ publish() {
 # macOS: verify the DMG content before anything is written to dist.
 publish_macos() {
   local src out
+  local verify_args=(--strict)
   src="$(find_one "$(source_pattern macos "${BUNDLE_VERSION}")")"
-  out="$("${SCRIPT_DIR}/verify/dmg.sh" --strict "${src}" "${BUNDLE_VERSION}")" || exit 1
+  if [[ "${FRACTURE_MACOS_NOTARIZE:-}" == 1 ]]; then
+    verify_args+=(--developer-id)
+  fi
+  out="$("${SCRIPT_DIR}/verify/dmg.sh" "${verify_args[@]}" "${src}" "${BUNDLE_VERSION}")" || exit 1
   printf '%s\n' "${out}" | sed '$d'
+  if [[ "${FRACTURE_MACOS_NOTARIZE:-}" == 1 ]]; then
+    "${SCRIPT_DIR}/sign/notarize-dmg.sh" "${src}"
+  fi
   # last line: "ok plist=<ver> service_sha=<16hex>"
   PUBLISH_EXTRA=" $(printf '%s\n' "${out}" | tail -n1 | sed 's/^ok //')"
   publish "${src}" "fracture-${VERSION}-macos-${ARCH}.dmg"

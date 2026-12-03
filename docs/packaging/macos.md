@@ -2,7 +2,7 @@
 
 Scope: MacOS production install, signing and DMG.
 
-Download the macOS arm64 **DMG** from [GitHub Releases](https://github.com/izevg/fracture/releases/latest) and copy **Fracture.app** into **Applications**. Public packages are ad-hoc signed.
+Download the macOS arm64 **DMG** from [GitHub Releases](https://github.com/izevg/fracture/releases/latest) and copy **Fracture.app** into **Applications**. Releases built with Developer ID signing and notarization use the standard Gatekeeper launch flow.
 
 ## Artifact
 
@@ -17,7 +17,7 @@ Registration uses **SMAppService** (`SMAppService.daemon(plistName: "io.fracture
 
 ## User flow
 
-1. Open the installed **Fracture.app** from **Applications**. If Gatekeeper blocks the first launch, use **System Settings → Privacy & Security → Open Anyway**. For the official download, the Terminal equivalent is:
+1. Open the installed **Fracture.app** from **Applications**. For a verified older ad-hoc release or a local ad-hoc build, use **System Settings → Privacy & Security → Open Anyway** if Gatekeeper blocks it. The Terminal equivalent for those builds is:
 
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Fracture.app"
@@ -52,9 +52,9 @@ Tauri copies `bundle.resources` only into `Contents/Resources/`. LaunchDaemon pl
 | Component | Requirement |
 |-----------|-------------|
 | Fracture.app | Developer ID Application, Hardened Runtime |
-| Embedded `fracture-service`, `xray`, `fracture-relay` | Same signing team, nested in app signature |
-| LaunchDaemon plist | Signed as part of app bundle (`Code Sign On Copy`) |
-| DMG | Notarize + staple |
+| Embedded `fracture-service`, `xray`, `fracture-relay` | Same signing team, Hardened Runtime and secure timestamps |
+| LaunchDaemon plist | Sealed as part of the app bundle signature |
+| DMG | Developer ID Application, secure timestamp and stapled Apple notarization ticket |
 
 Verify locally:
 
@@ -63,7 +63,17 @@ codesign --verify --deep --strict path/to/Fracture.app
 xcrun stapler validate path/to/Fracture.dmg
 ```
 
-The GitHub workflow currently builds an ad-hoc signed DMG. For standard Gatekeeper acceptance outside the Mac App Store, build with a **Developer ID Application** certificate from an Apple Developer Program team, enable Hardened Runtime and secure timestamps for the app and its executables, submit the distribution using `xcrun notarytool`, then staple the accepted ticket to the DMG before publishing. Verify with Gatekeeper on a fresh Mac. [Developer ID](https://developer.apple.com/developer-id/) · [Notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+The local signing command selects a **Developer ID Application** identity from the keychain. If several are available, set `FRACTURE_MACOS_IDENTITY` to the certificate fingerprint. The Apple Developer Program account holder can create the identity in Xcode under **Settings → Accounts → Manage Certificates**, or issue it in the Apple Developer portal using a certificate signing request from this Mac. [Developer ID certificates](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)
+
+Create a Team API key with the Developer role under **Users and Access → Integrations** in App Store Connect. Store the `.p8` outside the repository and initialize a local Keychain profile. The placeholders below refer to the Key ID and Issuer ID displayed in App Store Connect. [App Store Connect](https://appstoreconnect.apple.com/access/users) · [Creating API keys](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api)
+
+```bash
+xcrun notarytool store-credentials fracture-notary \
+  --key "$HOME/.config/fracture-signing/notary.p8" \
+  --key-id "<key-id>" --issuer "<issuer-id>"
+```
+
+Use the signed build commands in [Releasing](../release/RELEASING.md#local-release-builds) to verify the app and bundled executables, submit the DMG to Apple and staple the accepted ticket. Verify the result with Gatekeeper on a fresh Mac. The certificate subject and Team ID are visible in the signed artifacts. [Apple distribution steps](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
 
 The signature on the Fracture update manifest authenticates the downloaded installer independently of Gatekeeper. macOS applies its normal launch checks to the installed app.
 
