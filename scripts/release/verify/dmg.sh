@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Standalone macOS DMG verifier. Mounts read-only, never writes, always detaches.
-# Usage: dmg.sh [--strict] <dmg> [<expected-version>]
+# Usage: dmg.sh [--strict] [--developer-id] <dmg> [<expected-version>]
 #   expected-version defaults to the workspace version in Cargo.toml.
 # Checks:
 #   1. Fracture.app Info.plist CFBundleShortVersionString == expected version
@@ -21,11 +21,16 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 source "${REPO_ROOT}/scripts/release/stage/stamp.sh"
 
 STRICT=0
+DEVELOPER_ID=0
 if [[ "${1:-}" == "--strict" ]]; then
   STRICT=1
   shift
 fi
-DMG="${1:?usage: dmg.sh [--strict] <dmg> [<expected-version>]}"
+if [[ "${1:-}" == "--developer-id" ]]; then
+  DEVELOPER_ID=1
+  shift
+fi
+DMG="${1:?usage: dmg.sh [--strict] [--developer-id] <dmg> [<expected-version>]}"
 STAGING="${FRACTURE_BUNDLE_STAGING:-${REPO_ROOT}/apps/fracture-multiplatform/bundle-staging}"
 WS_VERSION="$(workspace_version)"
 EXPECTED="${2:-${WS_VERSION}}"
@@ -53,6 +58,22 @@ require_mode() {
   fi
 }
 
+developer_id_team() {
+  local path="$1" details team
+  codesign --verify --strict \
+    -R 'anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
+    "${path}" >/dev/null 2>&1 || fail "signature" "valid Developer ID Application" "${path##*/}"
+  details="$(codesign --display --verbose=4 "${path}" 2>&1)"
+  team="$(sed -n 's/^TeamIdentifier=//p' <<< "${details}")"
+  [[ "${team}" =~ ^[A-Z0-9]{10}$ && "${details}" == *$'\nTimestamp='* ]] \
+    || fail "signature" "team and secure timestamp" "${path##*/}"
+  if [[ "${path}" != "${DMG}" ]] \
+    && ! grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(([^,()]+,)*runtime[,)]' <<< "${details}"; then
+    fail "signature" "Hardened Runtime" "${path##*/}"
+  fi
+  printf '%s\n' "${team}"
+}
+
 if [[ "${STRICT}" -eq 1 ]]; then
   [[ -f "${STAGING}/fracture-service" ]] || fail "staged fracture-service" "existing file" "${STAGING}/fracture-service missing"
   [[ -x "${STAGING}/fracture-relay" ]] || fail "staged fracture-relay" "executable" "missing"
@@ -60,9 +81,12 @@ if [[ "${STRICT}" -eq 1 ]]; then
 fi
 [[ -f "${DMG}" ]] || fail "dmg" "existing file" "${DMG}"
 [[ -n "${EXPECTED}" ]] || fail "expected-version" "non-empty" "empty"
+if [[ "${DEVELOPER_ID}" -eq 1 ]]; then
+  TEAM="$(developer_id_team "${DMG}")"
+fi
 
 MOUNT="$(mktemp -d)"
-hdiutil attach -nobrowse -readonly -noverify -mountpoint "${MOUNT}" "${DMG}" >/dev/null \
+hdiutil attach -nobrowse -noautoopen -readonly -noverify -mountpoint "${MOUNT}" "${DMG}" >/dev/null \
   || fail "mount" "ok" "hdiutil attach failed"
 
 APP="${MOUNT}/Fracture.app"
@@ -118,6 +142,17 @@ if [[ -f "${STAGING}/STAMP" ]]; then
   echo "stamp: ok ${GOT_STAMP}"
 else
   echo "stamp: skipped"
+fi
+
+if [[ "${DEVELOPER_ID}" -eq 1 ]]; then
+  codesign --verify --deep --strict "${APP}" >/dev/null 2>&1 \
+    || fail "app signature" "valid sealed bundle" "verification failed"
+  for artifact in "${APP}" "${SERVICE}" "${APP}/Contents/Resources/xray" "${APP}/Contents/Resources/fracture-relay"; do
+    ARTIFACT_TEAM="$(developer_id_team "${artifact}")"
+    [[ "${ARTIFACT_TEAM}" == "${TEAM}" ]] \
+      || fail "signature team" "same team as the DMG" "${artifact##*/}"
+  done
+  echo "Developer ID signatures verified"
 fi
 
 echo "ok plist=${PLIST_VER} service_sha=${SERVICE_SHA:0:16}"

@@ -62,7 +62,7 @@ For each required mode, verify connection, HTTPS egress, disconnect, and restora
 | [`auto-release.yml`](../../.github/workflows/auto-release.yml) | Green CI for a push on the public main branch | Version and changelog |
 | [`release.yml`](../../.github/workflows/release.yml) | Auto-release call or manual dispatch | macOS DMG, Windows EXE and MSI, Linux DEB, RPM and AppImage, signed Android arm64 APK and AAB |
 
-Manual package runs use the workspace version and upload the packages and the signed update manifest. To publish the initial stable release, run `release.yml` from public `main` with `publish` enabled after the private rehearsal passes. The publisher creates the version tag. Later releases use that tag as the baseline for semantic-release. Publication starts after the entire package set and signed update manifest are ready.
+Manual package runs from `main` use the workspace version and upload the packages and the signed update manifest. To publish the initial stable release, run `release.yml` from public `main` with `publish` enabled after the private rehearsal passes. The publisher creates the version tag. Later releases use that tag as the baseline for semantic-release. Publication starts after the entire package set and signed update manifest are ready.
 
 ## Build order (release)
 
@@ -98,13 +98,14 @@ git submodule update --init --recursive
 pnpm -C apps/fracture-multiplatform install --frozen-lockfile
 ```
 
-Run the block for the target platform. The macOS block uses ad-hoc signing. For Android release signing, load the keystore settings from your local environment file first. [Tauri ad-hoc signing](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing) · [Android signing](../packaging/android.md#local-signed-release-apkaab)
+Run the block for the target platform. For macOS, set up the Developer ID identity and notarization profile in the [macOS packaging guide](../packaging/macos.md#developer-id-and-notarization). For Android release signing, load the keystore settings from your local environment file first. [Tauri ad-hoc signing](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing) · [Android signing](../packaging/android.md#local-signed-release-apkaab)
 
 ```bash
-# macOS
+# macOS Developer ID release
 ./scripts/release/stage/macos.sh
-(cd apps/fracture-multiplatform && APPLE_SIGNING_IDENTITY=- cargo tauri build --bundles dmg)
-./scripts/release/package-artifacts.sh macos arm64
+(cd apps/fracture-multiplatform && umask 022 && cargo tauri build --no-bundle --ci)
+./scripts/release/sign/macos-bundle.sh
+FRACTURE_MACOS_NOTARIZE=1 FRACTURE_NOTARY_PROFILE=fracture-notary ./scripts/release/package-artifacts.sh macos arm64
 
 # Windows (Git Bash)
 ./scripts/release/stage/windows.sh
@@ -142,7 +143,19 @@ version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p;}
 
 ## Installer and updater signing
 
-macOS packages use ad-hoc signing and Windows installers are unsigned. The EXE runs the same service-aware MSI distributed in the release. DEB and RPM install the Linux service. AppImage requires a matching Linux service installed from DEB or RPM.
+The macOS release uses Developer ID Application signing and Apple notarization. For a local ad-hoc build, run `APPLE_SIGNING_IDENTITY=- cargo tauri build --bundles dmg` in the app directory after staging and package without `FRACTURE_MACOS_NOTARIZE`. Windows installers are unsigned. The EXE runs the same service-aware MSI distributed in the release. DEB and RPM install the Linux service. AppImage requires a matching Linux service installed from DEB or RPM.
+
+Set the following secrets in the GitHub Actions environment `macos-signing`. Set its deployment branch policy to allow only the `main` branch. Export the signing identity with its private key as a password-protected PKCS#12 file. Transfer it as base64 via standard input to `gh secret set --env macos-signing APPLE_CERTIFICATE`. Keep the certificate and API key files out of the checkout. [GitHub environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+
+| Environment secret | Value |
+| --- | --- |
+| `APPLE_CERTIFICATE` | Base64 of the exported Developer ID Application `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | PKCS#12 export password |
+| `APPLE_API_KEY` | App Store Connect Team API Key ID |
+| `APPLE_API_ISSUER` | App Store Connect Issuer ID |
+| `APPLE_API_KEY_P8` | Contents of the downloaded App Store Connect `.p8` |
+
+The macOS job signs after compilation. It uses a temporary keychain and deletes its private inputs after use. Release packaging fails if Developer ID verification, notarization or stapling fails. Artifact hashes and the updater manifest cover the finished DMG with its ticket.
 
 Generate and back up a long-lived Tauri updater key outside the source tree. Store the private key and password under [Actions secrets](https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions) as `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Store the Tauri public key under Actions variables as `FRACTURE_UPDATER_PUBLIC_KEY`. The public key is compiled into the desktop app. [Tauri updater key generation](https://v2.tauri.app/plugin/updater/#signing-updates)
 
