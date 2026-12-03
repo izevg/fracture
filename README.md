@@ -33,12 +33,7 @@ If the server advertises a Telemost relay, you can opt in when Direct is unavail
 | Linux, amd64 | DEB or RPM. AppImage uses the service from either package. |
 | Android, arm64 | Signed APK. AAB for app-store distribution. |
 
-On macOS, drag **Fracture.app** into **Applications**. If an older official ad-hoc-signed build is blocked, use **Privacy & Security → Open Anyway** or run the following commands on the installed app.
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/Fracture.app"
-open "/Applications/Fracture.app"
-```
+On macOS, drag **Fracture.app** into **Applications** and open it there. Starting with v1.2.2, official macOS installers are Developer ID signed and notarized by Apple. [Instructions for older ad-hoc builds](docs/packaging/macos.md#older-ad-hoc-builds)
 
 When prompted, select **Install service** and confirm the macOS administrator request. Import your subscription, select a profile and connect. [Install in English](https://izevg.github.io/fracture/guide/install/) · [Установка на русском](https://izevg.github.io/fracture/ru/guide/install/)
 

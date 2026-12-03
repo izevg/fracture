@@ -2,7 +2,7 @@
 
 Scope: MacOS production install, signing and DMG.
 
-Download the macOS arm64 **DMG** from [GitHub Releases](https://github.com/izevg/fracture/releases/latest) and copy **Fracture.app** into **Applications**. Releases built with Developer ID signing and notarization use the standard Gatekeeper launch flow.
+Download the macOS arm64 **DMG** from [GitHub Releases](https://github.com/izevg/fracture/releases/latest) and copy **Fracture.app** into **Applications**. Official builds starting with v1.2.2 are Developer ID signed and notarized by Apple.
 
 ## Artifact
 
@@ -17,14 +17,7 @@ Registration uses **SMAppService** (`SMAppService.daemon(plistName: "io.fracture
 
 ## User flow
 
-1. Open the installed **Fracture.app** from **Applications**. For a verified older ad-hoc release or a local ad-hoc build, use **System Settings → Privacy & Security → Open Anyway** if Gatekeeper blocks it. The Terminal equivalent for those builds is:
-
-   ```bash
-   xattr -dr com.apple.quarantine "/Applications/Fracture.app"
-   open "/Applications/Fracture.app"
-   ```
-
-   See the [macOS user installation guide](https://izevg.github.io/fracture/guide/install/) and [Apple's instructions](https://support.apple.com/en-us/102445).
+1. Open the installed **Fracture.app** from **Applications**. Confirm the standard first-launch prompt if macOS displays one. [macOS user installation guide](https://izevg.github.io/fracture/guide/install/)
 2. If the service is not reachable, Fracture opens the **Start the Fracture background service** wizard.
 3. Click **Register service**.
 4. If status is **requires approval**, click **Open Login Items**, then enable `io.fracture.service` in System Settings → General → Login Items.
@@ -33,6 +26,15 @@ Registration uses **SMAppService** (`SMAppService.daemon(plistName: "io.fracture
 7. Install subscription and enable proxy as in [setup.md](../development/setup.md).
 
 Tray does **not** run privileged network operations directly. The signed path uses `SMAppService`; the unsigned fallback runs a fixed, app-owned `osascript` admin action for local/OSS builds only.
+
+### Older ad-hoc builds
+
+For a trusted release through v1.2.1 or a local ad-hoc build, use **System Settings → Privacy & Security → Open Anyway** if Gatekeeper blocks the first launch. For those builds, the equivalent Terminal commands are below. [Apple instructions](https://support.apple.com/en-us/102445)
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Fracture.app"
+open "/Applications/Fracture.app"
+```
 
 ## Build (release engineering)
 
