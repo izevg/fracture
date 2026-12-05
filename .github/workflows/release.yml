@@ -204,7 +204,7 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    name: Package signed Android arm64
+    name: Package signed Android arm64 and armv7
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
@@ -236,7 +236,7 @@ jobs:
         with:
           pnpm: 'true'
           tauri-cli: 'true'
-          rust-targets: aarch64-linux-android
+          rust-targets: aarch64-linux-android,armv7-linux-androideabi
           cache-key: release-android
       - name: Apply version from semantic-release
         if: inputs.version != ''
@@ -244,14 +244,15 @@ jobs:
           test -n "$FRACTURE_UPDATER_PUBLIC_KEY"
           ./scripts/release/bump-version.sh --no-changelog "$RELEASE_VERSION"
           ./scripts/ci/check-version.sh
-      - name: Build signed Android APK and AAB
+      - name: Build signed Android APKs and AAB
         env:
           FRACTURE_ANDROID_KEYSTORE_BASE64: ${{ secrets.FRACTURE_ANDROID_KEYSTORE_BASE64 }}
           FRACTURE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FRACTURE_ANDROID_KEYSTORE_PASSWORD }}
           FRACTURE_ANDROID_KEY_ALIAS: ${{ secrets.FRACTURE_ANDROID_KEY_ALIAS }}
           FRACTURE_ANDROID_KEY_PASSWORD: ${{ secrets.FRACTURE_ANDROID_KEY_PASSWORD }}
           FRACTURE_ANDROID_REQUIRE_RELEASE_SIGNING: 'true'
-          FRACTURE_ANDROID_TARGET: aarch64
+          FRACTURE_ANDROID_TARGET: aarch64,armv7
+          FRACTURE_ANDROID_SPLIT_APK: 'true'
         run: |
           test -n "$FRACTURE_ANDROID_KEYSTORE_BASE64"
           FRACTURE_ANDROID_KEYSTORE_PATH=$(mktemp "$RUNNER_TEMP/fracture-keystore.XXXXXX")
@@ -263,18 +264,44 @@ jobs:
       - name: Verify and stage Android packages
         shell: bash
         run: |
-          ./scripts/release/package-artifacts.sh android arm64 "$RELEASE_VERSION"
-          shopt -s nullglob
-          apk=(target/release/dist/fracture-*-android-arm64.apk)
-          aab=(target/release/dist/fracture-*-android-arm64.aab)
-          test "${#apk[@]}" -eq 1 && test "${#aab[@]}" -eq 1
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "${apk[0]}"
-          jarsigner -verify "${aab[0]}" > "$RUNNER_TEMP/fracture-aab-verification.log"
+          if [[ -z "$RELEASE_VERSION" ]]; then
+            REPO_ROOT="$GITHUB_WORKSPACE"
+            source scripts/release/stage/stamp.sh
+            RELEASE_VERSION="$(workspace_version)"
+          fi
+          for arch in arm64 armv7 universal; do
+            ./scripts/release/package-artifacts.sh android "$arch" "$RELEASE_VERSION"
+          done
+
+          prefix="target/release/dist/fracture-$RELEASE_VERSION-android"
+          apk_arm64="$prefix-arm64.apk"
+          apk_armv7="$prefix-armv7.apk"
+          aab="$prefix-universal.aab"
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$apksigner" verify "$apk_arm64"
+          "$apksigner" verify "$apk_armv7"
+          jarsigner -verify "$aab" > "$RUNNER_TEMP/fracture-aab-verification.log"
           grep -Fxq 'jar verified.' "$RUNNER_TEMP/fracture-aab-verification.log"
+
+          require_native_libs() {
+            local listing="$1" lib_path="$2"
+            grep -Fq " $lib_path/libgojni.so" "$listing"
+            grep -Fq " $lib_path/libfracture_multiplatform_lib.so" "$listing"
+          }
+          unzip -l "$apk_arm64" > "$RUNNER_TEMP/fracture-arm64-apk.txt"
+          unzip -l "$apk_armv7" > "$RUNNER_TEMP/fracture-armv7-apk.txt"
+          unzip -l "$aab" > "$RUNNER_TEMP/fracture-universal-aab.txt"
+          require_native_libs "$RUNNER_TEMP/fracture-arm64-apk.txt" lib/arm64-v8a
+          require_native_libs "$RUNNER_TEMP/fracture-armv7-apk.txt" lib/armeabi-v7a
+          require_native_libs "$RUNNER_TEMP/fracture-universal-aab.txt" base/lib/arm64-v8a
+          require_native_libs "$RUNNER_TEMP/fracture-universal-aab.txt" base/lib/armeabi-v7a
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fracture-packages-android
-          path: target/release/dist/
+          path: |
+            target/release/dist/fracture-*-android-arm64.apk
+            target/release/dist/fracture-*-android-armv7.apk
+            target/release/dist/fracture-*-android-universal.aab
           if-no-files-found: error
 
   prepare-release:

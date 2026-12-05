@@ -145,7 +145,8 @@ Build and release targets:
 | macOS | `x86_64` (Intel) | **P1** | Separate build or universal `.app` strategy in CI 10.9 |
 | Windows | `x64` | **P0** | MSI + SCM service |
 | Windows | `arm64` | **P2** | Build if official Xray Windows arm64 validates in 10.2 |
-| Android | `arm64-v8a` | **P1** (foundation) | APK/AAB via `tauri android build` |
+| Android | `arm64-v8a` | **P1** | Split APK and universal AAB |
+| Android | `armeabi-v7a` | **P1** | Split APK and universal AAB for 32-bit devices, including Android TVs |
 | Android | `x86_64` / `amd64` (emulator) | **P2** | Emulator smoke |
 
 Linux desktop is **out of scope** for production installers (workspace may still compile on Linux for CI).
@@ -245,7 +246,9 @@ See **[Windows packaging](../packaging/windows.md)**.
 | Windows x64 | `fracture-<version>-windows-x64.msi` | WiX via Tauri bundle |
 | Windows arm64 | `fracture-<version>-windows-arm64.msi` | If Xray + CI validate |
 | Linux amd64 / arm64 | `fracture-<version>-linux-<arch>.deb` | Native Debian package |
-| Android arm64 | `fracture-<version>-android-arm64.apk` / `.aab` | Required Android release lane |
+| Android arm64 | `fracture-<version>-android-arm64.apk` | Direct installation on `arm64-v8a` |
+| Android armv7 | `fracture-<version>-android-armv7.apk` | Direct installation on `armeabi-v7a` |
+| Android universal | `fracture-<version>-android-universal.aab` | Bundle distribution with both ARM ABIs |
 | Android x86_64 | Emulator APK | CI / emulator lane |
 
 Checksums + small metadata manifest (Xray commit, Go version, SHA256) ship alongside artifacts in release CI (10.9).
@@ -268,7 +271,7 @@ Checksums + small metadata manifest (Xray commit, Go version, SHA256) ship along
 | macOS app + helpers | Developer ID Application, Hardened Runtime | Required for production distributive; CI may skip until secrets configured (10.9) |
 | macOS | Notarize + staple DMG/pkg | Required before public release |
 | Windows | Authenticode on exe + MSI | Tray, service, Xray (if policy allows), MSI signed with timestamp |
-| Android | Play signing / release keystore | Tagged releases require CI keystore secrets; manual dispatch may use unsigned smoke artifacts |
+| Android | Play signing / release keystore | The release workflow requires CI keystore secrets. CI smoke packages can be unsigned |
 
 Unsigned CI artifacts are acceptable for **internal** matrix builds until signing secrets and release workflow land in 10.9.
 
@@ -289,7 +292,7 @@ Migration and uninstall details: [install-paths.md](install-paths.md), [troubles
 
 ### Signed in-app updates and distribution
 
-Fracture checks for a newer release. Android store installations open the store, which manages package verification and installation. For direct Android and desktop updates, Fracture verifies the signed release manifest and the matching package before installation.
+Fracture checks for a newer release. Android store installations open the store, which manages package verification and installation. For direct Android and desktop updates, Fracture verifies the signed release manifest and the matching package before installation. On Android, the updater selects the APK for the running app's ABI.
 
 ```mermaid
 flowchart TD

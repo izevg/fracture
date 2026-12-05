@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net"
+	"slices"
+	"strconv"
 	"strings"
 
 	"fracture.local/relay/contract"
@@ -48,10 +50,15 @@ type TurnableRelayClientV087 struct {
 
 // TurnCredentials holds short-lived TURN allocation credentials minted via VK Calls API.
 type TurnCredentials struct {
-	Address   string `json:"address"`
-	Username  string `json:"username"`
-	Password  string `json:"password"`
-	ExpiresAt int64  `json:"expires_at"`
+	Address        string   `json:"address"`
+	ExtraAddresses []string `json:"extra_addresses,omitempty"`
+	Username       string   `json:"username"`
+	Password       string   `json:"password"`
+	ExpiresAt      int64    `json:"expires_at"`
+}
+
+func (c *TurnCredentials) addresses() []string {
+	return slices.Concat([]string{c.Address}, c.ExtraAddresses)
 }
 
 // Parameters is the validated parameter block for provider "vk_turn".
@@ -77,7 +84,7 @@ func ParseParams(wireVersion int, raw json.RawMessage) (*Parameters, *contract.T
 	if credentialed != (p.TurnCredentials != nil) {
 		return nil, ports.InvalidRequest("relay credentials are required only for ICE signaling wire version 2")
 	}
-	if credentialed && !validTurnCredentials(p.TurnCredentials) {
+	if credentialed && !p.TurnCredentials.validateAndDeduplicate() {
 		return nil, ports.InvalidRequest("invalid relay credentials")
 	}
 
@@ -153,14 +160,9 @@ func ParseParams(wireVersion int, raw json.RawMessage) (*Parameters, *contract.T
 	return &p, nil
 }
 
-func validTurnCredentials(c *TurnCredentials) bool {
-	if c.ExpiresAt <= 0 || ports.ValidateHostPort(c.Address) != nil {
-		return false
-	}
-	host, _, _ := net.SplitHostPort(c.Address)
-	if net.ParseIP(host) == nil && strings.IndexFunc(host, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-')
-	}) != -1 {
+func (c *TurnCredentials) validateAndDeduplicate() bool {
+	primary := turnAddressKey(c.Address)
+	if c.ExpiresAt <= 0 || primary == "" {
 		return false
 	}
 	for _, s := range []string{c.Username, c.Password} {
@@ -170,7 +172,38 @@ func validTurnCredentials(c *TurnCredentials) bool {
 			return false
 		}
 	}
+	seen := map[string]struct{}{primary: {}}
+	extras := c.ExtraAddresses[:0]
+	for _, address := range c.ExtraAddresses {
+		key := turnAddressKey(address)
+		if key == "" {
+			return false
+		}
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			extras = append(extras, address)
+		}
+	}
+	c.ExtraAddresses = extras
 	return true
+}
+
+func turnAddressKey(address string) string {
+	if ports.ValidateHostPort(address) != nil {
+		return ""
+	}
+	host, port, _ := net.SplitHostPort(address)
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	} else if strings.IndexFunc(host, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-')
+	}) != -1 {
+		return ""
+	} else {
+		host = strings.ToLower(host)
+	}
+	portNumber, _ := strconv.Atoi(port)
+	return net.JoinHostPort(host, strconv.Itoa(portNumber))
 }
 
 func validateMLKEMPubKey(b64 string) error {

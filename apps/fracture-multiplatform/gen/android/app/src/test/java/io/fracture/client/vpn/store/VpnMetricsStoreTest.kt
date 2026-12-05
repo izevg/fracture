@@ -223,6 +223,30 @@ class VpnMetricsStoreTest {
     }
 
     @Test
+    fun recordPing_preserves_the_counter_sampling_interval() {
+        val fake = FakeCounters(UidCounters(1_000L, 500L))
+        VpnMetricsStore.reset()
+        VpnMetricsStore.setCounterReaderForTests(fake)
+        try {
+            VpnMetricsStore.configureSession("s-ping-delta", connectedAtMs = 50_000L)
+            VpnMetricsStore.recordCounterSample(now = 50_000L, elapsedNow = 10_000L)
+
+            VpnMetricsStore.recordPing(47, wallMs = 51_500L, elapsedMs = 11_500L)
+            fake.value = UidCounters(5_000L, 1_500L)
+            val sample = requireNotNull(
+                VpnMetricsStore.recordCounterSample(now = 52_000L, elapsedNow = 12_000L),
+            )
+
+            assertEquals(47, sample.pingMs)
+            assertEquals(2_000L, sample.rxBps)
+            assertEquals(500L, sample.txBps)
+        } finally {
+            VpnMetricsStore.reset()
+            VpnMetricsStore.setCounterReaderForTests(null)
+        }
+    }
+
+    @Test
     fun monotonic_dt_survives_backward_wall_clock_jump() {
         val fake = FakeCounters(UidCounters(0L, 0L))
         VpnMetricsStore.reset()

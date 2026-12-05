@@ -6,7 +6,7 @@
       "call_id": "<authorized-call-id>",
       "pub_key": "<turnable-public-key>",
       "priv_key": "<turnable-private-key>",
-      "proto": "dtls",
+      "proto": "srtp",
       "listen_addr": "0.0.0.0:26000",
       "public_ip": "192.0.2.1",
       "cloak": "none",
@@ -32,7 +32,7 @@
           "uuid": "<dedicated-turnable-user-uuid>",
           "allowed_routes": ["xray-inbound"],
           "type": "relay",
-          "peers": 8
+          "peers": 16
         }
       ]
     }

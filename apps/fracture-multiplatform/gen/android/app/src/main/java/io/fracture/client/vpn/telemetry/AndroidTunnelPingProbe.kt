@@ -1,13 +1,17 @@
 package io.fracture.client.vpn.telemetry
 
+import android.util.Log
 import io.fracture.client.core.FractureConsts
 import io.fracture.client.core.XraySessionSpec
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -33,120 +37,119 @@ internal data class TunnelPingEndpoint(
  */
 internal class AndroidTunnelPingProbe(
     val runtimeSpec: XraySessionSpec?,
-    val endpoint: TunnelPingEndpoint,
-    private val probeRunner: (TunnelPingEndpoint, Int, () -> Boolean) -> Int? = ::defaultMeasureRttMs,
+    val endpoints: List<TunnelPingEndpoint>,
+    private val probeRunner: (TunnelPingEndpoint, Long, () -> Boolean) -> Int? = ::defaultMeasureRttMs,
 ) {
+    private var preferredEndpointIndex = 0
+
     fun measureRttMs(timeoutMs: Int, isCurrent: () -> Boolean): Int? {
-        if (!isCurrent() || timeoutMs <= 0) return null
-        return probeRunner(endpoint, timeoutMs, isCurrent)
+        if (endpoints.isEmpty() || timeoutMs <= 0) return null
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
+        val order = listOf(preferredEndpointIndex) + endpoints.indices.filter { it != preferredEndpointIndex }
+        for ((attempt, index) in order.withIndex()) {
+            if (!isCurrent()) return null
+            val now = System.nanoTime()
+            val remaining = deadline - now
+            if (remaining <= 0) return null
+            // Divide the remaining budget so a stalled target leaves time for its fallbacks.
+            val attemptDeadline = now + remaining / (order.size - attempt)
+            val rtt = probeRunner(endpoints[index], attemptDeadline, isCurrent)
+            if (rtt != null && rtt > 0 && isCurrent() && attemptDeadline - System.nanoTime() > 0) {
+                preferredEndpointIndex = index
+                return rtt
+            }
+        }
+        return null
     }
 
     companion object {
-        const val INBOUND_TAG = "fracture-ping-in"
-        private const val DEFAULT_TARGET_URL = "https://connectivitycheck.gstatic.com/generate_204"
+        private const val TAG = "FractureTunnelPing"
+        private const val INBOUND_TAG = "fracture-ping-in"
+        private val DIRECT_TARGETS = listOf(
+            "https://connectivitycheck.gstatic.com/generate_204" to 204,
+            "https://1.1.1.1/cdn-cgi/trace" to 200,
+            "https://8.8.8.8/" to null,
+        )
         private val HTTP_STATUS = Regex("HTTP/1\\.[01] ([1-5][0-9]{2})(?: [ -~]*)?")
+        private val socketTimeouts = ScheduledThreadPoolExecutor(1) { runnable ->
+            Thread(runnable, "fracture-tunnel-ping-timeout").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
 
-        /** Reuses an existing loopback forward created by `RelayEgressPlan`. */
-        fun fromEndpoint(endpoint: TunnelPingEndpoint): AndroidTunnelPingProbe =
-            AndroidTunnelPingProbe(runtimeSpec = null, endpoint = endpoint)
+        /** Reuses the existing loopback forwards created by `RelayEgressPlan`. */
+        fun fromEndpoints(endpoints: List<TunnelPingEndpoint>): AndroidTunnelPingProbe =
+            AndroidTunnelPingProbe(runtimeSpec = null, endpoints = endpoints)
 
         /**
-         * Injects a single loopback-only `dokodemo-door` inbound into `spec` for
+         * Injects loopback-only `dokodemo-door` inbounds into `spec` for
          * Direct sessions (supporting both pinned outbounds and balancers).
          */
-        fun prepareDirect(
-            spec: XraySessionSpec,
-            targetUrl: String = DEFAULT_TARGET_URL,
-            expectedStatus: Int? = 204,
-        ): AndroidTunnelPingProbe? {
-            val target = parseHttpsTarget(targetUrl) ?: return null
-            var reservation: ServerSocket? = null
+        fun prepareDirect(spec: XraySessionSpec): AndroidTunnelPingProbe? {
+            val reservations = mutableListOf<ServerSocket>()
             return try {
                 val address = InetAddress.getByName(FractureConsts.LOOPBACK_HOST)
-                val socket = ServerSocket(0, 1, address)
-                reservation = socket
-                val port = socket.localPort
-                val config = attachDirectProbe(spec.configJson, spec.activeOutbound, target, port)
-                    ?: return null
-                val preflight = attachDirectProbe(
-                    spec.preflightConfigJson,
-                    spec.activeOutbound,
-                    target,
-                    port,
-                ) ?: return null
-                val path = target.rawPath.ifEmpty { "/" } +
-                    (target.rawQuery?.let { "?$it" } ?: "")
+                val endpoints = DIRECT_TARGETS.map { (url, expectedStatus) ->
+                    val target = URI(url)
+                    val socket = ServerSocket(0, 1, address)
+                    reservations.add(socket)
+                    TunnelPingEndpoint(target.host, target.rawPath, socket.localPort, expectedStatus)
+                }
+                val config = attachDirectProbes(spec.configJson, spec.activeOutbound, endpoints)
+                val preflight = attachDirectProbes(spec.preflightConfigJson, spec.activeOutbound, endpoints)
                 AndroidTunnelPingProbe(
                     runtimeSpec = spec.copy(configJson = config, preflightConfigJson = preflight),
-                    endpoint = TunnelPingEndpoint(
-                        host = target.host,
-                        path = path,
-                        port = port,
-                        expectedStatus = expectedStatus,
-                    ),
+                    endpoints = endpoints,
                 )
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not prepare direct tunnel ping (${error.javaClass.simpleName})")
                 null
             } finally {
-                runCatching { reservation?.close() }
+                reservations.forEach { socket -> runCatching { socket.close() } }
             }
         }
 
-        internal fun attachDirectProbe(
+        internal fun attachDirectProbes(
             config: String,
             activeOutbound: String?,
-            target: URI,
-            port: Int,
-        ): String? {
+            endpoints: List<TunnelPingEndpoint>,
+        ): String {
             val root = JSONObject(config)
-            val inbounds = root.optJSONArray("inbounds") ?: return null
-            val outbounds = root.optJSONArray("outbounds") ?: return null
-            val routing = root.optJSONObject("routing") ?: return null
-            val rules = routing.optJSONArray("rules") ?: return null
-
-            if ((0 until inbounds.length()).any {
-                    inbounds.getJSONObject(it).optString("tag") == INBOUND_TAG
-                }
-            ) {
-                return null
+            val inbounds = root.getJSONArray("inbounds")
+            val routing = root.getJSONObject("routing")
+            val rules = routing.getJSONArray("rules")
+            val tags = endpoints.indices.map { if (it == 0) INBOUND_TAG else "$INBOUND_TAG-$it" }
+            require((0 until inbounds.length()).none { inbounds.getJSONObject(it).optString("tag") in tags }) {
+                "Tunnel ping inbound tag already exists"
             }
 
             val balancers = routing.optJSONArray("balancers")
             val firstBalancerTag = balancers
-                ?.takeIf { it.length() > 0 }
                 ?.optJSONObject(0)
                 ?.optString("tag")
                 ?.takeIf { it.isNotBlank() }
 
-            val targetOutbound = resolveProxyOutboundTag(outbounds, activeOutbound)
-            if (targetOutbound == null && firstBalancerTag == null) {
-                return null
+            val rule = JSONObject().put("type", "field").put("inboundTag", JSONArray(tags))
+            if (firstBalancerTag != null) {
+                rule.put("balancerTag", firstBalancerTag)
+            } else {
+                val targetOutbound = requireNotNull(resolveProxyOutboundTag(root.getJSONArray("outbounds"), activeOutbound))
+                rule.put("outboundTag", targetOutbound)
             }
 
-            inbounds.put(
-                JSONObject()
-                    .put("listen", FractureConsts.LOOPBACK_HOST)
-                    .put("port", port)
-                    .put("protocol", "dokodemo-door")
-                    .put("tag", INBOUND_TAG)
-                    .put(
-                        "settings",
-                        JSONObject()
-                            .put("address", target.host)
-                            .put("port", 443)
-                            .put("network", "tcp"),
-                    ),
-            )
-
-            val rule = JSONObject()
-                .put("type", "field")
-                .put("inboundTag", JSONArray().put(INBOUND_TAG))
-            if (firstBalancerTag != null && activeOutbound.isNullOrBlank()) {
-                rule.put("balancerTag", firstBalancerTag)
-            } else if (targetOutbound != null) {
-                rule.put("outboundTag", targetOutbound)
-            } else {
-                rule.put("balancerTag", firstBalancerTag)
+            endpoints.forEachIndexed { index, endpoint ->
+                inbounds.put(
+                    JSONObject()
+                        .put("listen", FractureConsts.LOOPBACK_HOST)
+                        .put("port", endpoint.port)
+                        .put("protocol", "dokodemo-door")
+                        .put("tag", tags[index])
+                        .put(
+                            "settings",
+                            JSONObject()
+                                .put("address", endpoint.host)
+                                .put("port", 443)
+                                .put("network", "tcp"),
+                        ),
+                )
             }
 
             val ordered = JSONArray()
@@ -173,73 +176,87 @@ internal class AndroidTunnelPingProbe(
             return proxies.firstOrNull()
         }
 
-        private fun parseHttpsTarget(url: String): URI? {
-            if (url.length > 512) return null
-            val uri = runCatching { URI(url) }.getOrNull() ?: return null
-            return uri.takeIf {
-                it.scheme == "https" &&
-                    !it.host.isNullOrEmpty() &&
-                    (it.port == -1 || it.port == 443) &&
-                    it.rawUserInfo == null &&
-                    it.rawFragment == null
+        private fun defaultMeasureRttMs(
+            endpoint: TunnelPingEndpoint,
+            deadline: Long,
+            isCurrent: () -> Boolean,
+        ): Int? {
+            return try {
+                val rtt = measureEndpoint(endpoint, deadline, isCurrent)
+                if (rtt == null && isCurrent()) {
+                    Log.w(TAG, "Tunnel ping on loopback port ${endpoint.port} did not get an accepted HTTP status")
+                }
+                rtt
+            } catch (error: Exception) {
+                if (isCurrent()) {
+                    Log.w(TAG, "Tunnel ping on loopback port ${endpoint.port} failed (${error.javaClass.simpleName})")
+                }
+                null
             }
         }
 
-        internal fun defaultMeasureRttMs(
+        @Throws(IOException::class)
+        internal fun measureEndpoint(
             endpoint: TunnelPingEndpoint,
-            timeoutMs: Int,
+            deadline: Long,
             isCurrent: () -> Boolean,
         ): Int? {
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
-            return try {
-                Socket().use { raw ->
-                    val connectMs = remainingMillis(deadline)
-                    if (connectMs <= 0 || !isCurrent()) return null
+            val connectMs = remainingMillis(deadline)
+            if (connectMs == 0 || !isCurrent()) return null
+            return Socket().use { raw ->
+                // SO_TIMEOUT is per read. Closing the socket also bounds the whole TLS
+                // handshake and request when the peer delivers data in several reads.
+                val timeout = socketTimeouts.schedule(
+                    Runnable { runCatching { raw.close() } },
+                    deadline - System.nanoTime(),
+                    TimeUnit.NANOSECONDS,
+                )
+                try {
                     raw.connect(InetSocketAddress(FractureConsts.LOOPBACK_HOST, endpoint.port), connectMs)
                     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                    val secure = factory.createSocket(raw, endpoint.host, 443, true) as SSLSocket
-                    secure.use { tls ->
-                        val hsTimeout = remainingMillis(deadline)
-                        if (hsTimeout <= 0 || !isCurrent()) return null
-                        tls.soTimeout = hsTimeout
+                    (factory.createSocket(raw, endpoint.host, 443, true) as SSLSocket).use { tls ->
+                        tls.soTimeout = remainingMillis(deadline).takeIf { it > 0 && isCurrent() } ?: return null
                         tls.sslParameters = tls.sslParameters.apply {
                             endpointIdentificationAlgorithm = "HTTPS"
                         }
                         tls.startHandshake()
-                        if (remainingMillis(deadline) <= 0 || !isCurrent()) return null
-
-                        // Measure 1-RTT application latency over the established tunnel TLS channel.
-                        val requestStart = System.nanoTime()
-                        tls.outputStream.apply {
-                            write(
-                                ("HEAD ${endpoint.path} HTTP/1.1\r\nHost: ${endpoint.host}\r\n" +
-                                    "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII),
-                            )
-                            flush()
-                        }
-                        val status = readHttpStatus(tls, deadline) ?: return null
-                        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestStart)
-                        if (!isCurrent()) return null
-                        val ok = endpoint.expectedStatus?.let { status == it }
-                            ?: (status in 200..399)
-                        if (!ok) return null
-                        elapsedMs.coerceAtLeast(1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        if (remainingMillis(deadline) == 0 || !isCurrent()) return null
+                        measureHttpRttMs(endpoint, tls.inputStream, tls.outputStream) {
+                            val remaining = remainingMillis(deadline)
+                            if (remaining == 0 || !isCurrent()) return@measureHttpRttMs false
+                            tls.soTimeout = remaining
+                            true
+                        }?.takeIf { remainingMillis(deadline) > 0 && isCurrent() }
                     }
+                } finally {
+                    timeout.cancel(false)
                 }
-            } catch (_: IOException) {
-                null
-            } catch (_: SecurityException) {
-                null
             }
         }
 
-        private fun readHttpStatus(tls: SSLSocket, deadline: Long): Int? {
+        internal fun measureHttpRttMs(
+            endpoint: TunnelPingEndpoint,
+            input: InputStream,
+            output: OutputStream,
+            beforeRead: () -> Boolean,
+        ): Int? {
+            // Measure 1-RTT application latency over the established tunnel TLS channel.
+            val requestStart = System.nanoTime()
+            output.write(
+                ("GET ${endpoint.path} HTTP/1.1\r\nHost: ${endpoint.host}\r\n" +
+                    "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII),
+            )
+            output.flush()
+            val status = readHttpStatus(input, beforeRead) ?: return null
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestStart)
+            val ok = endpoint.expectedStatus?.let { status == it } ?: (status in 200..599)
+            return if (ok) elapsedMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt() else null
+        }
+
+        private fun readHttpStatus(input: InputStream, beforeRead: () -> Boolean): Int? {
             val line = StringBuilder()
-            val input = tls.inputStream
             repeat(128) {
-                val rem = remainingMillis(deadline)
-                if (rem <= 0) return null
-                tls.soTimeout = rem
+                if (!beforeRead()) return null
                 val next = input.read()
                 if (next == -1) return null
                 if (next == '\n'.code) {

@@ -4,6 +4,7 @@ import (
 	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,55 @@ func TestCredentialedVKWireRequiresValidTURNParameters(t *testing.T) {
 	raw, _ = json.Marshal(params)
 	if _, failure := ParseParams(WireVersionCredentials, raw); failure == nil {
 		t.Fatal("credentialed wire requires TURN credentials")
+	}
+}
+
+func TestCredentialedVKWireKeepsUniqueTURNAddressesInOrder(t *testing.T) {
+	params := validVKParamsMap(t)
+	credential := map[string]any{
+		"address":         "turn.example.invalid:3478",
+		"extra_addresses": []string{"TURN.example.invalid:3478", "[2001:0db8::1]:3478", "[2001:db8::1]:3478", "192.0.2.2:3478"},
+		"username":        "test-user",
+		"password":        "test-password",
+		"expires_at":      time.Now().Add(time.Minute).Unix(),
+	}
+	params["turn_credentials"] = credential
+	raw, _ := json.Marshal(params)
+
+	parsed, failure := ParseParams(WireVersionCredentials, raw)
+	if failure != nil {
+		t.Fatalf("valid TURN pool was refused: %v", failure)
+	}
+	hooks := buildTurnableNetHooks(nil, nil, parsed.TurnCredentials)
+	var addresses []string
+	for _, endpoint := range hooks.ExplicitTURN {
+		addresses = append(addresses, endpoint.Address)
+		if endpoint.Username != credential["username"] || endpoint.Password != credential["password"] {
+			t.Fatal("TURN endpoint did not receive credentials")
+		}
+	}
+	if want := []string{"turn.example.invalid:3478", "[2001:0db8::1]:3478", "192.0.2.2:3478"}; !slices.Equal(addresses, want) {
+		t.Fatalf("explicit TURN endpoints = %v, want %v", addresses, want)
+	}
+}
+
+func TestCredentialedVKWireRejectsInvalidExtraTURNAddresses(t *testing.T) {
+	for _, invalid := range []string{"", "turns://test-password@turn.example.invalid:5349", "turn.example.invalid:0", "bad host:3478"} {
+		params := validVKParamsMap(t)
+		params["turn_credentials"] = map[string]any{
+			"address":         "turn.example.invalid:3478",
+			"extra_addresses": []string{"192.0.2.2:3478", invalid},
+			"username":        "test-user",
+			"password":        "test-password",
+			"expires_at":      time.Now().Add(time.Minute).Unix(),
+		}
+		raw, _ := json.Marshal(params)
+
+		_, failure := ParseParams(WireVersionCredentials, raw)
+
+		if failure == nil || failure.Kind != contract.ErrKindInvalidRequest || failure.Reason != "invalid relay credentials" {
+			t.Fatalf("expected redacted credential validation failure for %q, got %v", invalid, failure)
+		}
 	}
 }
 

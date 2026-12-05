@@ -231,7 +231,7 @@ GO
     gomobile bind -v \
       -target android \
       -androidapi 21 \
-      -ldflags="-extldflags=-Wl,-z,max-page-size=16384" \
+      -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" \
       -o "${STOCK_BIND_WORK}/libXray.aar" \
       github.com/xtls/libxray
   )
@@ -307,7 +307,7 @@ PY
     gomobile bind -v \
       -target android \
       -androidapi 28 \
-      -ldflags="-extldflags=-Wl,-z,max-page-size=16384" \
+      -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" \
       -o "${RELAY_BIND_WORK}/libXray.aar" \
       github.com/xtls/libxray \
       fracture.local/relay/mobile

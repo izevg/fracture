@@ -10,6 +10,7 @@ XRAY_PIN = Path(__file__).resolve().parents[3] / "build" / "xray" / "pins" / "xr
 
 ASSETS = {
     "android-arm64-apk": "android-arm64.apk",
+    "android-armv7-apk": "android-armv7.apk",
     "macos-arm64-dmg": "macos-arm64.dmg",
     "windows-x64-exe": "windows-x64.exe",
     "linux-x64-deb": "linux-amd64.deb",

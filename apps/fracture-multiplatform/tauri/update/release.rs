@@ -27,6 +27,7 @@ pub(super) enum Package {
     LinuxRpm,
     LinuxAppImage,
     AndroidArm64Apk,
+    AndroidArmv7Apk,
 }
 
 impl Package {
@@ -38,6 +39,7 @@ impl Package {
             ("linux", "x86_64", "rpm") => Some(Self::LinuxRpm),
             ("linux", "x86_64", "appimage") => Some(Self::LinuxAppImage),
             ("android", "aarch64", "apk") => Some(Self::AndroidArm64Apk),
+            ("android", "arm", "apk") => Some(Self::AndroidArmv7Apk),
             _ => None,
         }
     }
@@ -50,6 +52,7 @@ impl Package {
             Self::LinuxRpm => "linux-x64-rpm",
             Self::LinuxAppImage => "linux-x64-appimage",
             Self::AndroidArm64Apk => "android-arm64-apk",
+            Self::AndroidArmv7Apk => "android-armv7-apk",
         }
     }
 
@@ -61,6 +64,7 @@ impl Package {
             Self::LinuxRpm => "linux-amd64.rpm",
             Self::LinuxAppImage => "linux-amd64.AppImage",
             Self::AndroidArm64Apk => "android-arm64.apk",
+            Self::AndroidArmv7Apk => "android-armv7.apk",
         };
         format!("fracture-{version}-{suffix}")
     }

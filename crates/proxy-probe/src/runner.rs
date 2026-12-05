@@ -1,5 +1,6 @@
 //! Candidate scheduling: bounded concurrency, per-candidate and whole-run deadlines.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,9 +23,9 @@ use crate::{ProbeEndpoint, ProbeLimits};
 const SERIAL_TARGET_BUDGET: Duration =
     Duration::from_millis(TELEMOST_PROBE_TARGET_BUDGET_MS as u64);
 const CLEANUP_MARGIN: Duration = Duration::from_millis(250);
-const DIRECT_FAST_BULK_THRESHOLD_MS: u32 = 2_500;
-const DIRECT_SUSTAINED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DIRECT_SUSTAINED_STREAM_BUDGET: Duration = Duration::from_millis(3_500);
+const FAST_BULK_THRESHOLD_MS: u32 = 2_500;
+const SUSTAINED_REQUEST_BUDGET: Duration = Duration::from_secs(5);
+const SUSTAINED_STREAM_BUDGET: Duration = Duration::from_millis(3_500);
 
 fn serial_probe_budget(deadline: Instant, now: Instant) -> Duration {
     deadline
@@ -65,8 +66,8 @@ pub async fn run_serial_session_probe(
     result
 }
 
-/// Benchmarks one session serially for latency AND bulk throughput without early
-/// stop before the 256 KiB bulk target (used for Telemost vs VK comparison).
+/// Benchmarks latency and bulk throughput serially, with a sustained download
+/// when the 256 KiB sample is fast and the session budget permits.
 pub async fn run_serial_benchmark_probe(
     endpoint: &ProbeEndpoint,
     deadline: Instant,
@@ -111,10 +112,15 @@ pub async fn run_serial_benchmark_probe(
     if let Some(target) = bulk_target {
         let budget = serial_probe_budget(deadline, Instant::now());
         if !budget.is_zero() {
-            let outcome = match build_client(endpoint, budget) {
+            let mut outcome = match build_client(endpoint, budget) {
                 Ok(client) => probe_target(&client, target).await,
                 Err(_) => client_failure(target),
             };
+            upgrade_fast_bulk_sample(&mut outcome, async {
+                let remaining = serial_probe_budget(deadline, Instant::now());
+                sustained_bulk_sample(endpoint, remaining).await
+            })
+            .await;
             result.targets.push(outcome);
         }
     }
@@ -141,27 +147,47 @@ pub async fn run_direct_benchmark_probe(endpoint: &ProbeEndpoint) -> CandidateRe
         targets: Vec::new(),
     });
 
-    let bulk_pos = result.targets.iter().position(|t| {
-        t.url == PROBE_URL_BULK_256K && t.ok && t.elapsed_ms < DIRECT_FAST_BULK_THRESHOLD_MS
-    });
-
-    if let Some(pos) = bulk_pos {
-        if let Ok(client) = build_client(endpoint, DIRECT_SUSTAINED_CONNECT_TIMEOUT) {
-            if let Some(sustained) = probe_bulk_sustained(
-                &client,
-                PROBE_URL_BULK_4M,
-                PROBE_BULK_BENCHMARK_BYTES,
-                PROBE_BULK_MIN_BYTES,
-                DIRECT_SUSTAINED_STREAM_BUDGET,
-            )
-            .await
-            {
-                result.targets[pos] = sustained;
-            }
-        }
+    if let Some(sample) = result
+        .targets
+        .iter_mut()
+        .find(|t| t.url == PROBE_URL_BULK_256K)
+    {
+        upgrade_fast_bulk_sample(
+            sample,
+            sustained_bulk_sample(endpoint, SUSTAINED_REQUEST_BUDGET),
+        )
+        .await;
     }
 
     result
+}
+
+async fn upgrade_fast_bulk_sample(
+    sample: &mut TargetResult,
+    sustained: impl Future<Output = Option<TargetResult>>,
+) {
+    if sample.url == PROBE_URL_BULK_256K && sample.ok && sample.elapsed_ms < FAST_BULK_THRESHOLD_MS
+    {
+        if let Some(sustained) = sustained.await {
+            *sample = sustained;
+        }
+    }
+}
+
+async fn sustained_bulk_sample(endpoint: &ProbeEndpoint, budget: Duration) -> Option<TargetResult> {
+    let budget = budget.min(SUSTAINED_REQUEST_BUDGET);
+    if budget.is_zero() {
+        return None;
+    }
+    let client = build_client(endpoint, budget).ok()?;
+    probe_bulk_sustained(
+        &client,
+        PROBE_URL_BULK_4M,
+        PROBE_BULK_BENCHMARK_BYTES,
+        PROBE_BULK_MIN_BYTES,
+        SUSTAINED_STREAM_BUDGET,
+    )
+    .await
 }
 
 /// Measures a single lightweight HTTPS latency sample through a SOCKS5 inbound.
@@ -278,6 +304,58 @@ async fn probe_candidate(
 #[cfg(test)]
 mod serial_budget_tests {
     use super::*;
+
+    fn bulk_sample(elapsed_ms: u32) -> TargetResult {
+        TargetResult {
+            url: PROBE_URL_BULK_256K.to_owned(),
+            ok: true,
+            status: Some(200),
+            bytes: PROBE_BULK_MIN_BYTES,
+            elapsed_ms,
+            transfer_ms: Some(elapsed_ms),
+            error_kind: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_bulk_sample_is_replaced_by_the_sustained_result() {
+        let mut sample = bulk_sample(2_499);
+        let sustained = TargetResult {
+            url: PROBE_URL_BULK_4M.to_owned(),
+            bytes: PROBE_BULK_BENCHMARK_BYTES,
+            ..bulk_sample(3_000)
+        };
+
+        upgrade_fast_bulk_sample(&mut sample, async { Some(sustained.clone()) }).await;
+
+        assert_eq!(sample, sustained);
+    }
+
+    #[tokio::test]
+    async fn slow_or_failed_bulk_sample_skips_the_sustained_download() {
+        let mut failed = bulk_sample(700);
+        failed.ok = false;
+        for original in [bulk_sample(2_500), failed] {
+            let mut sample = original.clone();
+
+            upgrade_fast_bulk_sample(&mut sample, async {
+                panic!("started a sustained download after a slow or failed 256 KiB probe")
+            })
+            .await;
+
+            assert_eq!(sample, original);
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_bulk_sample_survives_an_inconclusive_sustained_download() {
+        let original = bulk_sample(500);
+        let mut sample = original.clone();
+
+        upgrade_fast_bulk_sample(&mut sample, async { None }).await;
+
+        assert_eq!(sample, original);
+    }
 
     #[test]
     fn allows_cold_sfu_https_within_the_remaining_session_budget() {

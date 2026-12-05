@@ -202,6 +202,8 @@ describe("RelayAuthPanel", () => {
     await act(async () => root.render(<RelayAuthPanel />));
     await click("Через браузер");
     expect(openVkAuthInBrowser).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Браузер использует существующий сеанс, если вы уже вошли.");
+    expect(container.textContent).not.toMatch(/\b(?:VK|VK Calls|Telemost|TURN|SFU)\b/i);
 
     const input = container.querySelector<HTMLInputElement>(
       'input[aria-label="Адрес страницы после входа"]',
