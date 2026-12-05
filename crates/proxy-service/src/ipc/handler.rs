@@ -125,8 +125,12 @@ mod tests {
     }
 
     async fn test_handle() -> (tempfile::TempDir, ServiceHandle) {
-        // Keep tests off the live Fracture inbound (default mixed port).
-        test_handle_with(18_765, None).await
+        let port = crate::test_ports::reserve_inbound()
+            .await
+            .local_addr()
+            .expect("inbound addr")
+            .port();
+        test_handle_with(port, None).await
     }
 
     async fn test_handle_on(local_port: u16) -> (tempfile::TempDir, ServiceHandle) {
@@ -135,8 +139,17 @@ mod tests {
 
     /// Strategies accept every mode regardless of host OS.
     async fn test_handle_all_modes() -> (tempfile::TempDir, ServiceHandle) {
+        let port = crate::test_ports::reserve_inbound()
+            .await
+            .local_addr()
+            .expect("inbound addr")
+            .port();
+        test_handle_all_modes_on(port).await
+    }
+
+    async fn test_handle_all_modes_on(local_port: u16) -> (tempfile::TempDir, ServiceHandle) {
         test_handle_with(
-            18_765,
+            local_port,
             Some(vec![ConnectionMode::Proxy, ConnectionMode::Tunnel]),
         )
         .await
@@ -161,6 +174,7 @@ mod tests {
         let engine = XrayEngine::new(mock_xray_bin(), xray_config_path);
         let mut inner =
             InnerState::with_paths(config, config_path, engine, dir.path().join("state"));
+        inner.xray_error_log_path = dir.path().join("xray-error.log");
         inner.set_adapter(std::sync::Arc::new(TestNoopAdapter));
         inner.set_egress_gate(std::sync::Arc::new(PassingGate));
         if let Some(modes) = supported {
@@ -391,7 +405,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn get_status_reflects_engine_after_enable() {
-        let (_dir, handle) = test_handle_all_modes().await;
+        let listener = crate::test_ports::reserve_inbound().await;
+        let port = listener.local_addr().expect("inbound addr").port();
+        let (_dir, handle) = test_handle_all_modes_on(port).await;
         let install_responses = ipc_exchange(
             handle.clone(),
             IpcCommand::InstallSubscription {
@@ -414,12 +430,6 @@ mod tests {
             }
             other => panic!("expected Status, got {other:?}"),
         }
-
-        let port = handle.with_state(|state| state.config.local_port).await;
-        let listener =
-            tokio::net::TcpListener::bind((proxy_core::consts::net::LOOPBACK_HOST, port))
-                .await
-                .expect("bind inbound for enable");
 
         let enable_responses = ipc_exchange(handle.clone(), IpcCommand::EnableProxy).await;
         assert!(
@@ -785,6 +795,40 @@ mod tests {
                     .iter()
                     .any(|event| event.message.contains("tail logs contract event")));
                 assert_eq!(next_cursor, &events.last().map(|event| event.id));
+            }
+            other => panic!("expected LogTail, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tail_logs_ingests_xray_file_when_xray_source_selected() {
+        let (_dir, handle) = test_handle().await;
+        let xray_log = handle.xray_error_log_path().clone();
+        if let Some(parent) = xray_log.parent() {
+            fs::create_dir_all(parent).expect("create log dir");
+        }
+        let marker = "xray-source-ingest-marker";
+        fs::write(&xray_log, format!("[Info] {marker}\n")).expect("write xray log");
+
+        let cursor_before = crate::telemetry::log_buffer::global()
+            .tail(proxy_core::telemetry::logs::LogTailRequest::default())
+            .next_cursor;
+        let responses = ipc_exchange(
+            handle,
+            IpcCommand::TailLogs {
+                after_id: cursor_before,
+                limit: Some(50),
+                sources: Some(vec![LogSource::Xray]),
+                levels: None,
+            },
+        )
+        .await;
+        match &responses[0] {
+            IpcResponse::LogTail { events, .. } => {
+                assert!(
+                    events.iter().any(|event| event.message.contains(marker)),
+                    "expected Xray log file marker {marker} in {events:?}"
+                );
             }
             other => panic!("expected LogTail, got {other:?}"),
         }
