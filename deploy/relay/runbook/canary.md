@@ -51,10 +51,18 @@ necessary.
 
 ## Data plane
 
-1. Fetch the pinned Linux amd64 release in the staging environment and verify
-   it with `sha256sum -c deploy/relay/pins/turnable-linux-amd64.sha256` from the
-   directory containing the downloaded binary, using an absolute manifest
-   path if needed. Install the verified binary as
+1. Build the Linux amd64 server in the staging environment from the pinned
+   sources with Fracture's mpath patch. Run the build from the Fracture checkout root.
+
+   ```sh
+   ./build/relay/ensure-upstream.sh
+   (
+     cd target/relay/upstream/turnable
+     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ../../turnable-linux-amd64 ./cmd
+   )
+   ```
+
+   Install `target/relay/turnable-linux-amd64` as
    `/usr/local/libexec/fracture/turnable` and
    `vk/check-vk-config.py` as `/usr/local/libexec/fracture/check-vk-config.py`.
 2. Create the VK credential at `/etc/fracture/relay/vk/server.json`, with
@@ -90,9 +98,13 @@ necessary.
 Load the provider-issued `turn_credentials` into a private staging copy of the
 publisher inventory for the designated test subscriber. Use wire version 2 on
 the `vk_turn` binding. Its `turnable_client.gateway` is the relay node's public
-UDP endpoint. Match `turnable_client.user_uuid`, the route ID and public key to
-the staged server. Keep the binding and manifest expiry within the TURN
-credential lifetime. [Wire contract](../../../docs/architecture/wl-bypass/contract/manifest.md)
+UDP endpoint. Match `turnable_client.proto`, `turnable_client.user_uuid`, the
+route ID and public key to the staged server. The example uses SRTP and allows
+16 peers per user. Set the client peer count within the server's limit. For
+manually supplied TURN credentials, put the primary UDP endpoint in `address`
+and any other UDP endpoints that share the same credentials in `extra_addresses`.
+Keep the binding and manifest expiry within the TURN credential lifetime.
+[Wire contract](../../../docs/architecture/wl-bypass/contract/manifest.md)
 
 Use the temporary HTTPS origin in the canary before adding the binding at the
 live origin. In the isolated macOS Proxy instance and on Android, deny the test

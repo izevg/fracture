@@ -31,7 +31,7 @@ def validate(config, backend_port):
         "listen_addr", "public_ip", "cloak", "provider",
     })
     require(server["type"] == "relay" and server["platform_id"] == "vk.com")
-    require(server["provider"] == "pilot" and server["proto"] == "dtls")
+    require(server["provider"] == "pilot" and server["proto"] in ("dtls", "srtp"))
     require(server["cloak"] == "none")
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", server["call_id"]))
     ipaddress.IPv4Address(server["public_ip"])

@@ -9,7 +9,7 @@
 //! 6. Parse `turn_server` (`urls`, `username`, `credential`) -> `IssuedVkTurnCredentials`
 //! 7. On cleanup: `vchat.hangupConversation` + `calls.forceFinish`
 
-use std::{fmt, net::Ipv6Addr, time::Duration};
+use std::{collections::HashSet, fmt, net::Ipv6Addr, time::Duration};
 
 use proxy_core::relay::VkTurnCredentials;
 use reqwest::{redirect::Policy, Client};
@@ -36,10 +36,8 @@ pub struct IssuedVkTurnCredentials {
     password: Zeroizing<String>,
     /// Raw TURN URIs (`turn:...` / `turns:...`) in server order.
     uris: Vec<String>,
-    /// Extracted `host:port` endpoints suitable for Turnable `ExplicitTURN`.
+    /// Unique UDP `host:port` endpoints in server order, with the primary first.
     host_ports: Vec<String>,
-    /// Preferred UDP `host:port` (first `turn:` entry, falling back to first `turns:`).
-    primary_address: String,
     ttl_secs: i64,
 }
 
@@ -54,7 +52,7 @@ impl fmt::Debug for IssuedVkTurnCredentials {
 
 impl IssuedVkTurnCredentials {
     pub fn primary_address(&self) -> &str {
-        &self.primary_address
+        &self.host_ports[0]
     }
 
     pub fn host_ports(&self) -> &[String] {
@@ -84,7 +82,8 @@ impl IssuedVkTurnCredentials {
     /// Converts into `proxy_core::relay::VkTurnCredentials` for wire-2 `ExplicitTURN`.
     pub fn to_relay_credentials(&self, now_unix: i64) -> VkTurnCredentials {
         VkTurnCredentials {
-            address: self.primary_address.clone(),
+            address: self.primary_address().to_owned(),
+            extra_addresses: self.host_ports[1..].to_vec(),
             username: self.username.as_str().to_owned(),
             password: self.password.as_str().to_owned(),
             expires_at: now_unix.saturating_add(self.ttl_secs),
@@ -635,23 +634,22 @@ fn parse_turn_server_object(
 
     let mut uris = Vec::new();
     let mut host_ports = Vec::new();
-    let mut primary_udp: Option<String> = None;
+    let mut seen = HashSet::new();
 
     for raw in raw_urls {
-        if let Some((is_tls, host_port)) = parse_turn_host_port(raw) {
-            if !is_tls && primary_udp.is_none() {
-                primary_udp = Some(host_port.clone());
-            }
+        if let Some((is_udp, host_port)) = parse_turn_host_port(raw) {
             uris.push(raw.to_owned());
-            host_ports.push(host_port);
+            if is_udp && seen.insert(host_port.clone()) {
+                host_ports.push(host_port);
+            }
         }
     }
 
-    let primary_address = primary_udp.or_else(|| host_ports.first().cloned()).ok_or(
-        VkAuthError::InvalidResponse {
+    if host_ports.is_empty() {
+        return Err(VkAuthError::InvalidResponse {
             detail: "missing_turn_urls",
-        },
-    )?;
+        });
+    }
 
     let ttl_secs = obj
         .get("ttl")
@@ -664,12 +662,11 @@ fn parse_turn_server_object(
         password: Zeroizing::new(password.to_owned()),
         uris,
         host_ports,
-        primary_address,
         ttl_secs,
     })
 }
 
-/// Parses `turn:` / `turns:` URI into `(is_tls, "host:port")`. Rejects `stun:` and invalid hosts/ports.
+/// Parses a TURN URI into `(is_udp, "host:port")`. Plain TURN defaults to UDP.
 pub(crate) fn parse_turn_host_port(raw: &str) -> Option<(bool, String)> {
     let (is_tls, rest, default_port) = if let Some(rest) = raw.strip_prefix("turns:") {
         (true, rest, 5349u16)
@@ -678,15 +675,18 @@ pub(crate) fn parse_turn_host_port(raw: &str) -> Option<(bool, String)> {
         (false, rest, 3478u16)
     };
 
-    let authority = rest.split('?').next().unwrap_or(rest);
+    let (authority, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let is_udp = !is_tls
+        && url::form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| key.eq_ignore_ascii_case("transport"))
+            .all(|(_, value)| value.eq_ignore_ascii_case("udp"));
     if authority.is_empty() {
         return None;
     }
 
     if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open.find(']')?;
-        let ipv6 = &after_open[..close];
-        ipv6.parse::<Ipv6Addr>().ok()?;
+        let ipv6 = after_open[..close].parse::<Ipv6Addr>().ok()?;
         let tail = &after_open[close + 1..];
         let port = if tail.is_empty() {
             default_port
@@ -694,7 +694,7 @@ pub(crate) fn parse_turn_host_port(raw: &str) -> Option<(bool, String)> {
             let port_str = tail.strip_prefix(':')?;
             parse_nonzero_port(port_str)?
         };
-        return Some((is_tls, format!("[{ipv6}]:{port}")));
+        return Some((is_udp, format!("[{ipv6}]:{port}")));
     }
 
     let (host, port) = match authority.rfind(':') {
@@ -709,7 +709,7 @@ pub(crate) fn parse_turn_host_port(raw: &str) -> Option<(bool, String)> {
     if !is_valid_host(host) {
         return None;
     }
-    Some((is_tls, format!("{host}:{port}")))
+    Some((is_udp, format!("{}:{port}", host.to_ascii_lowercase())))
 }
 
 fn parse_nonzero_port(raw: &str) -> Option<u16> {
@@ -737,7 +737,13 @@ mod tests {
             "turn_server": {
                 "urls": [
                     "turns:turn.okcdn.ru:5349?transport=tcp",
-                    "turn:192.0.2.10:3478?transport=udp"
+                    "turn:tcp-only.example.com:3478?transport=tcp",
+                    "turn:192.0.2.10:3478?transport=udp",
+                    "turn:192.0.2.10",
+                    "turn:Relay.example.com",
+                    "turn:relay.example.com:3478?transport=udp",
+                    "turn:[2001:0db8::1]",
+                    "turn:[2001:db8::1]:3478?transport=udp"
                 ],
                 "username": "u1",
                 "credential": "p1",
@@ -747,13 +753,37 @@ mod tests {
         let creds = parse_turn_credentials(&payload).expect("should parse");
         assert_eq!(creds.username(), "u1");
         assert_eq!(creds.password(), "p1");
-        assert_eq!(creds.server_count(), 2);
+        assert_eq!(creds.server_count(), 3);
         assert_eq!(creds.primary_address(), "192.0.2.10:3478");
         assert_eq!(creds.ttl_secs(), 1800);
 
         let relay = creds.to_relay_credentials(1_700_000_000);
         assert_eq!(relay.address, "192.0.2.10:3478");
+        assert_eq!(
+            serde_json::to_value(&relay).unwrap()["extra_addresses"],
+            serde_json::json!(["relay.example.com:3478", "[2001:db8::1]:3478"])
+        );
         assert_eq!(relay.expires_at, 1_700_001_800);
+    }
+
+    #[test]
+    fn rejects_turn_credentials_without_a_udp_endpoint() {
+        let payload = serde_json::json!({
+            "turn_server": {
+                "urls": [
+                    "turns:relay.example.com:5349",
+                    "turn:relay.example.com:3478?transport=tcp"
+                ],
+                "username": "u",
+                "credential": "p"
+            }
+        });
+        assert!(matches!(
+            parse_turn_credentials(&payload),
+            Err(VkAuthError::InvalidResponse {
+                detail: "missing_turn_urls"
+            })
+        ));
     }
 
     #[test]
@@ -772,11 +802,11 @@ mod tests {
     fn turn_uri_parser_handles_ipv6_defaults_and_rejects_invalid() {
         assert_eq!(
             parse_turn_host_port("turn:[2001:db8::1]:3478?transport=udp"),
-            Some((false, "[2001:db8::1]:3478".to_owned()))
+            Some((true, "[2001:db8::1]:3478".to_owned()))
         );
         assert_eq!(
             parse_turn_host_port("turns:turn.vk.ru"),
-            Some((true, "turn.vk.ru:5349".to_owned()))
+            Some((false, "turn.vk.ru:5349".to_owned()))
         );
         assert!(parse_turn_host_port("stun:192.0.2.1:3478").is_none());
         assert!(parse_turn_host_port("turn:192.0.2.1:0").is_none());

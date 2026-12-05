@@ -9,7 +9,7 @@ use std::fmt;
 use url::{form_urlencoded, Url};
 use zeroize::Zeroizing;
 
-/// Desktop embedded-WebView authorization URL (`display=page`).
+/// Authorization URL with a same-origin redirect on `oauth.vk.ru`.
 pub const VK_DESKTOP_AUTH_URL: &str = "https://oauth.vk.ru/authorize?\
 client_id=7793118&\
 scope=1073737727&\
@@ -19,18 +19,11 @@ response_type=token&\
 revoke=1&\
 v=5.199";
 
-/// Mobile embedded-WebView authorization URL (`display=mobile`).
-pub const VK_MOBILE_AUTH_URL: &str = "https://oauth.vk.com/authorize?\
-client_id=7793118&\
-display=mobile&\
-redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&\
-response_type=token&\
-scope=1073737727&\
-v=5.199&\
-revoke=1";
+/// Mobile authorization uses the same endpoint in the external browser and WebView.
+pub const VK_MOBILE_AUTH_URL: &str = VK_DESKTOP_AUTH_URL;
 
-/// Fallback VK web login URL when the session needs interactive sign-in first.
-pub const VK_LOGIN_FALLBACK_URL: &str = "https://m.vk.com/";
+/// Interactive sign-in before requesting a token from a mobile WebView.
+pub const VK_MOBILE_LOGIN_URL: &str = "https://m.vk.ru/";
 
 /// Redirect path that carries the implicit-flow token fragment.
 pub const VK_BLANK_REDIRECT_PATH: &str = "/blank.html";
@@ -159,6 +152,28 @@ fn unwrap_js_string(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_authorization_uses_the_same_origin_for_the_callback() {
+        let auth = Url::parse(VK_MOBILE_AUTH_URL).expect("valid mobile authorization URL");
+        assert_eq!(auth.scheme(), "https");
+        assert_eq!(auth.host_str(), Some("oauth.vk.ru"));
+        assert_eq!(auth.path(), "/authorize");
+        let params: std::collections::HashMap<_, _> = auth.query_pairs().collect();
+        assert_eq!(
+            params.get("redirect_uri").map(|value| value.as_ref()),
+            Some("https://oauth.vk.ru/blank.html")
+        );
+        assert_eq!(
+            params.get("display").map(|value| value.as_ref()),
+            Some("page")
+        );
+    }
+
+    #[test]
+    fn mobile_login_starts_at_the_interactive_site() {
+        assert_eq!(VK_MOBILE_LOGIN_URL, "https://m.vk.ru/");
+    }
 
     #[test]
     fn parses_fragment_token_on_blank_html() {

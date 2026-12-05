@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,7 +176,11 @@ func startInternal(
 	}
 
 	client := engine.NewTurnableClient(cfg)
-	client.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if os.Getenv("FRACTURE_RELAY_DEBUG") == "1" {
+		logger = newMpathLogger(os.Stderr)
+	}
+	client.SetLogger(logger)
 	client.SetNetHooks(hooks)
 
 	if err := client.StartWithListeners([]net.Listener{ln}, []string{ln.Addr().String()}); err != nil {
@@ -362,11 +367,13 @@ func buildTurnableNetHooks(env *netenv.Env, bootstrap *tcommon.VKBootstrapTokens
 		h.LookupIP = env.ResolveHost
 	}
 	if turn != nil {
-		h.ExplicitTURN = []tcommon.TURNEndpoint{{
-			Address:  turn.Address,
-			Username: turn.Username,
-			Password: turn.Password,
-		}}
+		for _, address := range turn.addresses() {
+			h.ExplicitTURN = append(h.ExplicitTURN, tcommon.TURNEndpoint{
+				Address:  address,
+				Username: turn.Username,
+				Password: turn.Password,
+			})
+		}
 	}
 	return h
 }
@@ -384,26 +391,69 @@ func collectPhysicalEndpoints(ctx context.Context, env *netenv.Env, p *Parameter
 			return fmt.Errorf("dns resolve failed: %w", err)
 		}
 		for _, ip := range ips {
+			ep := net.JoinHostPort(ip.String(), port)
+			if _, ok := seen[ep]; ok {
+				continue
+			}
 			if err := env.ApproveIP(ctx, ip); err != nil {
 				return fmt.Errorf("endpoint gate rejected: %w", err)
 			}
-			ep := net.JoinHostPort(ip.String(), port)
-			if _, ok := seen[ep]; !ok {
-				seen[ep] = struct{}{}
-				out = append(out, ep)
-			}
+			seen[ep] = struct{}{}
+			out = append(out, ep)
 		}
 		return nil
 	}
-	hostPort := p.TurnableClient.Gateway
+	addresses := []string{p.TurnableClient.Gateway}
 	if p.TurnCredentials != nil {
-		hostPort = p.TurnCredentials.Address
+		addresses = p.TurnCredentials.addresses()
 	}
-	if err := addEndpoint(hostPort); err != nil {
-		return nil, err
+	for _, address := range addresses {
+		if err := addEndpoint(address); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
+
+func newMpathLogger(out io.Writer) *slog.Logger {
+	return slog.New(mpathLogHandler{slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelInfo})})
+}
+
+// Accept upstream debug records, then emit only known mpath messages and counters.
+// Other records can contain TURN usernames, request errors or session identifiers.
+type mpathLogHandler struct{ output slog.Handler }
+
+func (h mpathLogHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelDebug
+}
+
+func (h mpathLogHandler) Handle(ctx context.Context, record slog.Record) error {
+	switch record.Message {
+	case "mpath stats", "mpath shared", "mpath path", "mpath path attached", "mpath path removed",
+		"mpath path dead", "mpath path revived", "relay mpath session established", "peer online",
+		"peer offline", "number of peers requested forcibly limited to maximum":
+	default:
+		return nil
+	}
+	safe := slog.NewRecord(record.Time, slog.LevelInfo, record.Message, record.PC)
+	record.Attrs(func(attr slog.Attr) bool {
+		switch attr.Key {
+		case "path", "i", "paths", "alive", "dead", "peers", "online", "total",
+			"requested_peers", "max_peers", "rate_kBps", "rate_kbs", "sent_kbs", "acked_kbs",
+			"inflight_kB", "srtt_ms", "min_ms", "ceil_kBps", "sent", "lost", "sent_total",
+			"lost_total", "segs", "retrans", "dup", "retransmits", "dg", "dg_drop":
+			switch attr.Value.Kind() {
+			case slog.KindInt64, slog.KindUint64, slog.KindBool, slog.KindFloat64:
+				safe.AddAttrs(attr)
+			}
+		}
+		return true
+	})
+	return h.output.Handle(ctx, safe)
+}
+
+func (h mpathLogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h mpathLogHandler) WithGroup(_ string) slog.Handler      { return h }
 
 func classifyError(err error) *contract.TypedError {
 	if err == nil {

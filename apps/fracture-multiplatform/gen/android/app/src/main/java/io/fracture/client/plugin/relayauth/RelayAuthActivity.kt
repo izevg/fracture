@@ -3,48 +3,70 @@ package io.fracture.client.plugin.relayauth
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
+import android.os.Message
+import android.view.Gravity
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import java.io.ByteArrayInputStream
-import java.net.URLDecoder
 
-/**
- * Full-screen embedded WebView activity for VK OAuth implicit-flow sign-in.
- *
- * Loads `oauth.vk.com/authorize` (`client_id=7793118`, `scope=1073737727`,
- * `response_type=token`, `redirect_uri=https://oauth.vk.ru/blank.html`), captures
- * `#access_token=...` on VK redirect, and returns it to [AndroidRelayAuthPlugin].
- */
+/** Signs in interactively when needed, then captures the OAuth token in a WebView. */
 class RelayAuthActivity : AppCompatActivity() {
 
-    private var webView: WebView? = null
-    private var finished = false
-    private var tokenRedirectTriggered = false
+    private lateinit var loginUrl: String
+    private lateinit var oauthUrl: String
+    private lateinit var webContainer: FrameLayout
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @Volatile
+    private var flow = RelayAuthFlow(hasSession = false)
+
+    private var webView: WebView? = null
+    private var popupView: WebView? = null
+    private var popupDialog: AlertDialog? = null
+    private var finished = false
+    private var tokenNavigationPending = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val view = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.javaScriptCanOpenWindowsAutomatically = true
-            settings.useWideViewPort = true
-            settings.loadWithOverviewMode = true
+        val login = intent.getStringExtra(EXTRA_LOGIN_URL)?.takeIf { it.isNotBlank() }
+        val oauth = intent.getStringExtra(EXTRA_OAUTH_URL)?.takeIf { it.isNotBlank() }
+        if (login == null || oauth == null) {
+            finishCanceled("Адрес авторизации недоступен")
+            return
         }
-        webView = view
-        setContentView(view)
+        loginUrl = login
+        oauthUrl = oauth
 
-        val cookieManager = CookieManager.getInstance()
-        cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(view, true)
+        CookieManager.getInstance().setAcceptCookie(true)
+        webContainer = FrameLayout(this)
+        val resetButton = Button(this).apply {
+            text = "Сбросить cookies"
+            setOnClickListener { resetSession(this) }
+        }
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(resetButton, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { gravity = Gravity.END })
+            addView(webContainer, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ))
+        })
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -60,216 +82,231 @@ class RelayAuthActivity : AppCompatActivity() {
             },
         )
 
-        view.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(
-                view: WebView,
-                request: WebResourceRequest,
-            ): Boolean {
-                val uri = request.url
-                if (uri.scheme !in ALLOWED_SCHEMES) {
-                    return true
-                }
-                val raw = uri.toString()
-                if (tryCompleteFromUrl(raw)) {
-                    return true
-                }
-                if (!tokenRedirectTriggered && isLoggedInLanding(uri)) {
-                    tokenRedirectTriggered = true
-                    view.loadUrl(VK_MOBILE_OAUTH_URL)
-                    return true
-                }
-                return false
-            }
-
-            override fun onPageFinished(view: WebView, url: String) {
-                if (tryCompleteFromUrl(url)) {
-                    return
-                }
-                if (!tokenRedirectTriggered && hasRemixSidCookie()) {
-                    val uri = Uri.parse(url)
-                    if (!uri.path.orEmpty().startsWith("/authorize")) {
-                        tokenRedirectTriggered = true
-                        view.loadUrl(VK_MOBILE_OAUTH_URL)
-                    }
-                }
-            }
-
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: WebResourceRequest,
-            ): WebResourceResponse? {
-                if (request.url.lastPathSegment == "blank.html") {
-                    return WebResourceResponse(
-                        "text/html",
-                        "utf-8",
-                        200,
-                        "OK",
-                        mapOf("Cache-Control" to "no-store"),
-                        ByteArrayInputStream(WAITING_HTML.toByteArray(Charsets.UTF_8)),
-                    )
-                }
-                return null
-            }
-        }
-
-        view.loadUrl(VK_MOBILE_OAUTH_URL)
+        openSession(hasRemixSidCookie())
     }
 
     override fun onDestroy() {
-        webView?.let { view ->
-            runCatching { CookieManager.getInstance().flush() }
-            view.stopLoading()
-            view.loadUrl("about:blank")
-            view.destroy()
-        }
-        webView = null
+        closePopup()
+        closeMainWebView()
+        runCatching { CookieManager.getInstance().flush() }
         super.onDestroy()
     }
 
-    private fun tryCompleteFromUrl(rawUrl: String): Boolean {
-        if (finished) return true
-        val parsed = RelayAuthRedirectParser.parse(rawUrl) ?: return false
-        if (parsed.accessToken != null) {
-            finished = true
-            runCatching { CookieManager.getInstance().flush() }
-            val data = Intent().apply {
-                putExtra(EXTRA_ACCESS_TOKEN, parsed.accessToken)
-                parsed.userId?.let { putExtra(EXTRA_USER_ID, it) }
-                parsed.expiresIn?.let { putExtra(EXTRA_EXPIRES_IN, it) }
+    private fun openSession(hasSession: Boolean) {
+        flow = RelayAuthFlow(hasSession)
+        tokenNavigationPending = false
+        val view = createWebView()
+        webView = view
+        webContainer.addView(view)
+        view.loadUrl(if (flow.phase == RelayAuthPhase.TOKEN) oauthUrl else loginUrl)
+    }
+
+    private fun resetSession(button: Button) {
+        button.isEnabled = false
+        closePopup()
+        closeMainWebView()
+        val cookies = CookieManager.getInstance()
+        cookies.removeAllCookies {
+            if (!finished && !isDestroyed) {
+                runCatching { cookies.flush() }
+                openSession(hasSession = false)
+                button.isEnabled = true
             }
-            setResult(Activity.RESULT_OK, data)
-            finish()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(): WebView = WebView(this).apply {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.setSupportMultipleWindows(true)
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.userAgentString = chromeLikeUserAgent(WebSettings.getDefaultUserAgent(context))
+        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        webViewClient = navigationClient
+        webChromeClient = chromeClient
+    }
+
+    private val chromeClient = object : WebChromeClient() {
+        override fun onCreateWindow(
+            view: WebView,
+            isDialog: Boolean,
+            isUserGesture: Boolean,
+            resultMsg: Message,
+        ): Boolean {
+            if (finished || view !== webView || popupDialog != null) return false
+            val opener = view.url?.let(::parseHttpsUrl) ?: return false
+            if (!RelayAuthRedirectParser.isVkHost(opener.host)) return false
+            val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+
+            val child = createWebView()
+            val dialog = AlertDialog.Builder(this@RelayAuthActivity)
+                .setTitle("Авторизация")
+                .setView(child)
+                .setNegativeButton("Закрыть", null)
+                .create()
+            popupView = child
+            popupDialog = dialog
+            dialog.setOnDismissListener { closePopup() }
+            dialog.show()
+            dialog.window?.setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            transport.webView = child
+            resultMsg.sendToTarget()
             return true
         }
-        if (parsed.isBlankRedirect && parsed.error != null) {
-            finishCanceled("Авторизация отклонена")
-            return true
+
+        override fun onCloseWindow(window: WebView) {
+            if (window === popupView) closePopup()
         }
-        return false
+    }
+
+    private val navigationClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            val url = request.url.toString()
+            if (url == "about:blank") return false
+            if (request.url.scheme != "https") return true
+            if (!request.isForMainFrame) return false
+            val capture = RelayAuthRedirectParser.parse(url) ?: return false
+            return handleRedirect(view, capture)
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+            handlePageChange(view, view.url ?: url)
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+            handlePageChange(view, url)
+        }
+
+        override fun shouldInterceptRequest(
+            view: WebView,
+            request: WebResourceRequest,
+        ): WebResourceResponse? {
+            if (!request.isForMainFrame || flow.phase != RelayAuthPhase.TOKEN) return null
+            val capture = RelayAuthRedirectParser.parse(request.url.toString()) ?: return null
+            if (capture.action == RelayAuthRedirectAction.RETRY) return null
+
+            view.post { handleRedirect(view, capture) }
+            return WebResourceResponse(
+                "text/html",
+                "utf-8",
+                200,
+                "OK",
+                mapOf("Cache-Control" to "no-store"),
+                WAITING_HTML.byteInputStream(),
+            )
+        }
+    }
+
+    private fun handlePageChange(view: WebView, url: String) {
+        if (!canHandleNavigation(view)) return
+        when (flow.phase) {
+            RelayAuthPhase.LOGIN -> {
+                if (flow.onPageVisited(url, hasRemixSidCookie())) loadTokenPage()
+            }
+            RelayAuthPhase.TOKEN -> {
+                val capture = RelayAuthRedirectParser.parse(url) ?: return
+                handleRedirect(view, capture)
+            }
+        }
+    }
+
+    private fun handleRedirect(view: WebView, capture: VkRedirectResult): Boolean {
+        if (!canHandleNavigation(view) || flow.phase != RelayAuthPhase.TOKEN) return false
+        when (capture.action) {
+            RelayAuthRedirectAction.COMPLETE -> complete(capture)
+            RelayAuthRedirectAction.REJECT -> finishCanceled("Авторизация отклонена")
+            RelayAuthRedirectAction.RETRY -> {
+                if (tokenNavigationPending) return true
+                if (flow.retryToken()) {
+                    loadTokenPage()
+                } else {
+                    finishCanceled("Не получен токен доступа. Повторите вход.")
+                }
+            }
+        }
+        return true
+    }
+
+    private fun canHandleNavigation(view: WebView): Boolean =
+        !finished && (view === webView || view === popupView)
+
+    private fun loadTokenPage() {
+        val view = webView ?: return
+        tokenNavigationPending = true
+        view.post {
+            if (canHandleNavigation(view)) {
+                tokenNavigationPending = false
+                closePopup()
+                view.loadUrl(oauthUrl)
+            }
+        }
+    }
+
+    private fun complete(capture: VkRedirectResult) {
+        finished = true
+        val data = Intent().apply {
+            putExtra(EXTRA_ACCESS_TOKEN, capture.accessToken)
+            capture.userId?.let { putExtra(EXTRA_USER_ID, it) }
+            capture.expiresIn?.let { putExtra(EXTRA_EXPIRES_IN, it) }
+        }
+        setResult(Activity.RESULT_OK, data)
+        finish()
     }
 
     private fun finishCanceled(reason: String) {
         if (finished) return
         finished = true
-        val data = Intent().apply {
-            putExtra(EXTRA_ERROR, reason)
-        }
-        setResult(Activity.RESULT_CANCELED, data)
+        setResult(Activity.RESULT_CANCELED, Intent().putExtra(EXTRA_ERROR, reason))
         finish()
     }
 
-    private fun isLoggedInLanding(uri: Uri): Boolean {
-        val host = uri.host?.lowercase() ?: return false
-        if (!RelayAuthRedirectParser.isVkHost(host)) return false
-        val path = uri.path.orEmpty()
-        return path.startsWith("/feed") || hasRemixSidCookie()
+    private fun closeMainWebView() {
+        val view = webView ?: return
+        webView = null
+        destroyWebView(view)
+    }
+
+    private fun closePopup() {
+        val dialog = popupDialog ?: return
+        val view = popupView
+        popupDialog = null
+        popupView = null
+        dialog.setOnDismissListener(null)
+        dialog.dismiss()
+        view?.let(::destroyWebView)
+    }
+
+    private fun destroyWebView(view: WebView) {
+        view.stopLoading()
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.destroy()
     }
 
     private fun hasRemixSidCookie(): Boolean {
-        val manager = CookieManager.getInstance()
-        return VK_COOKIE_ORIGINS.any { origin ->
-            runCatching { manager.getCookie(origin) }
-                .getOrNull()
-                ?.contains("remixsid=") == true
+        val cookies = CookieManager.getInstance()
+        return sequenceOf(loginUrl, "https://vk.ru/").any { origin ->
+            cookies.getCookie(origin)?.split(';')?.any { cookie ->
+                val entry = cookie.trim()
+                entry.substringBefore('=') == "remixsid" && entry.substringAfter('=', "").isNotEmpty()
+            } == true
         }
     }
 
     companion object {
+        const val EXTRA_LOGIN_URL = "login_url"
+        const val EXTRA_OAUTH_URL = "oauth_url"
         const val EXTRA_ACCESS_TOKEN = "access_token"
         const val EXTRA_USER_ID = "user_id"
         const val EXTRA_EXPIRES_IN = "expires_in"
         const val EXTRA_ERROR = "error"
 
-        const val VK_MOBILE_OAUTH_URL =
-            "https://oauth.vk.com/authorize?client_id=7793118&display=mobile" +
-                "&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html" +
-                "&response_type=token&scope=1073737727&v=5.199&revoke=1"
-
-        val VK_COOKIE_ORIGINS = listOf(
-            "https://vk.com/",
-            "https://vk.ru/",
-            "https://id.vk.ru/",
-            "https://id.vk.com/",
-            "https://login.vk.com/",
-            "https://login.vk.ru/",
-            "https://oauth.vk.com/",
-            "https://oauth.vk.ru/",
-            "https://m.vk.com/",
-            "https://m.vk.ru/",
-        )
-
-        private val ALLOWED_SCHEMES = setOf("https", "http")
         private const val WAITING_HTML =
-            "<!doctype html><html><meta charset=utf-8><body style='background:#0b0e14;color:#e4e7ec;font-family:sans-serif;padding:24px'>Завершаем авторизацию…</body></html>"
+            "<!doctype html><html lang=ru><meta charset=utf-8><body>Завершаем авторизацию…</body></html>"
     }
-}
-
-internal data class VkRedirectResult(
-    val accessToken: String?,
-    val userId: String?,
-    val expiresIn: Long?,
-    val error: String?,
-    val isBlankRedirect: Boolean,
-)
-
-/** Pure JVM URL parser for VK OAuth redirect capture (unit-tested without Android framework). */
-internal object RelayAuthRedirectParser {
-    fun isVkHost(host: String): Boolean {
-        val lower = host.lowercase()
-        return lower == "vk.com" ||
-            lower.endsWith(".vk.com") ||
-            lower == "vk.ru" ||
-            lower.endsWith(".vk.ru")
-    }
-
-    fun parse(rawUrl: String): VkRedirectResult? {
-        val trimmed = rawUrl.trim()
-        val schemeSep = trimmed.indexOf("://")
-        if (schemeSep < 0) return null
-        val afterScheme = trimmed.substring(schemeSep + 3)
-        val slashIdx = afterScheme.indexOf('/')
-        val authority = if (slashIdx >= 0) afterScheme.substring(0, slashIdx) else afterScheme
-        val host = authority.substringBefore(':').lowercase()
-        if (host.isEmpty() || !isVkHost(host)) return null
-
-        val rest = if (slashIdx >= 0) afterScheme.substring(slashIdx) else ""
-        val hashIdx = rest.indexOf('#')
-        val beforeHash = if (hashIdx >= 0) rest.substring(0, hashIdx) else rest
-        val fragment = if (hashIdx >= 0) rest.substring(hashIdx + 1) else ""
-        val queryIdx = beforeHash.indexOf('?')
-        val path = if (queryIdx >= 0) beforeHash.substring(0, queryIdx) else beforeHash
-        val query = if (queryIdx >= 0) beforeHash.substring(queryIdx + 1) else ""
-
-        val params = LinkedHashMap<String, String>()
-        readPairs(query, params)
-        readPairs(fragment, params)
-        if (params.isEmpty()) return null
-
-        val token = params["access_token"]?.takeIf { it.isNotEmpty() }
-        val userId = params["user_id"]?.takeIf { it.isNotEmpty() }
-        val expiresIn = params["expires_in"]?.toLongOrNull()
-        val error = (params["error"] ?: params["error_code"])?.takeIf { it.isNotEmpty() }
-        return VkRedirectResult(
-            accessToken = token,
-            userId = userId,
-            expiresIn = expiresIn,
-            error = error,
-            isBlankRedirect = path.endsWith("/blank.html"),
-        )
-    }
-
-    private fun readPairs(raw: String, out: MutableMap<String, String>) {
-        if (raw.isEmpty()) return
-        for (part in raw.split('&')) {
-            if (part.isEmpty()) continue
-            val eq = part.indexOf('=')
-            val key = decode(if (eq < 0) part else part.substring(0, eq)).trim()
-            if (key.isEmpty()) continue
-            val value = decode(if (eq < 0) "" else part.substring(eq + 1)).trim()
-            out[key] = value
-        }
-    }
-
-    private fun decode(value: String): String =
-        runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
 }

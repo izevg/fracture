@@ -197,11 +197,13 @@ pub struct VkTurnParameters {
     pub turn_credentials: Option<VkTurnCredentials>,
 }
 
-/// Provider-issued authorization for one TURN-over-UDP server.
+/// Provider-issued authorization shared by one or more TURN-over-UDP servers.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VkTurnCredentials {
     pub address: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_addresses: Vec<String>,
     pub username: String,
     pub password: String,
     pub expires_at: i64,
@@ -520,16 +522,17 @@ fn validate_vk_turn_credentials(
     match (credentials, required) {
         (None, false) => Ok(()),
         (Some(c), true) if c.expires_at >= binding_expires_at => {
-            let host_port = &c.address;
-            if !is_valid_host_port(host_port)
-                || !host_port.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
-                })
-                || host_port
-                    .rsplit_once(':')
-                    .is_none_or(|(host, _)| url::Host::parse(host).is_err())
-            {
-                return Err(invalid("address must be a relay server host and UDP port"));
+            for host_port in std::iter::once(&c.address).chain(&c.extra_addresses) {
+                if !is_valid_host_port(host_port)
+                    || !host_port.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                    })
+                    || host_port
+                        .rsplit_once(':')
+                        .is_none_or(|(host, _)| url::Host::parse(host).is_err())
+                {
+                    return Err(invalid("address must be a relay server host and UDP port"));
+                }
             }
             if [&c.username, &c.password]
                 .into_iter()
@@ -737,4 +740,25 @@ fn is_valid_host_port(value: &str) -> bool {
         return false;
     };
     port != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_turn_credentials_round_trip_without_extra_addresses() {
+        let legacy = serde_json::json!({
+            "address": "turn.example.com:3478",
+            "username": "fixture-user",
+            "password": "fixture-password",
+            "expires_at": 1_700_000_000
+        });
+
+        let credentials: VkTurnCredentials = serde_json::from_value(legacy.clone()).unwrap();
+
+        assert_eq!(credentials.address, "turn.example.com:3478");
+        assert!(credentials.extra_addresses.is_empty());
+        assert_eq!(serde_json::to_value(credentials).unwrap(), legacy);
+    }
 }

@@ -1,5 +1,6 @@
 //! Rust bridge to the Android Kotlin `AndroidRelayAuthPlugin` (WebView VK OAuth).
 
+use relay_auth::{VK_MOBILE_AUTH_URL, VK_MOBILE_LOGIN_URL};
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Runtime};
@@ -17,6 +18,12 @@ pub(crate) struct VkLoginPluginResult {
 
 #[derive(Serialize)]
 struct EmptyArgs {}
+
+#[derive(Serialize)]
+struct LoginArgs {
+    login_url: &'static str,
+    oauth_url: &'static str,
+}
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("android-vk-auth")
@@ -37,7 +44,13 @@ pub(crate) async fn start_vk_login(app: &AppHandle) -> Result<VkLoginPluginResul
         .ok_or_else(|| "Плагин авторизации недоступен".to_string())?;
     plugin
         .0
-        .run_mobile_plugin_async("startVkLogin", EmptyArgs {})
+        .run_mobile_plugin_async(
+            "startVkLogin",
+            LoginArgs {
+                login_url: VK_MOBILE_LOGIN_URL,
+                oauth_url: VK_MOBILE_AUTH_URL,
+            },
+        )
         .await
         .map_err(|error| format!("Ошибка авторизации: {error}"))
 }

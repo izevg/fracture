@@ -13,6 +13,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +35,60 @@ import (
 type spyHooks struct {
 	protectCount atomic.Int32
 	lastEpoch    atomic.Int64
+}
+
+type turnPoolHooks struct{ spyHooks }
+
+func (*turnPoolHooks) Resolve(host string, _ int64) (string, error) {
+	switch host {
+	case "primary.example.invalid":
+		return `["192.0.2.1"]`, nil
+	case "backup.example.invalid":
+		return `["192.0.2.2", "2001:db8::2"]`, nil
+	default:
+		return "", fmt.Errorf("unexpected DNS lookup for %q", host)
+	}
+}
+
+func TestCollectPhysicalEndpointsIncludesAllTURNAddresses(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{
+		"address":         "primary.example.invalid:3478",
+		"extra_addresses": []string{"backup.example.invalid:3479", "192.0.2.1:3478"},
+	})
+	var credentials TurnCredentials
+	if err := json.Unmarshal(raw, &credentials); err != nil {
+		t.Fatal(err)
+	}
+	env := &netenv.Env{Hooks: &turnPoolHooks{}, RequireHooks: true}
+	params := &Parameters{
+		TurnableClient:  TurnableRelayClientV087{Gateway: "unexpected.example.invalid:26000"},
+		TurnCredentials: &credentials,
+	}
+
+	got, err := collectPhysicalEndpoints(context.Background(), env, params)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"192.0.2.1:3478", "192.0.2.2:3479", "[2001:db8::2]:3479"}; !slices.Equal(got, want) {
+		t.Fatalf("physical endpoints = %v, want %v", got, want)
+	}
+}
+
+func TestTurnableDiagnosticsExposeOnlySafeMpathFields(t *testing.T) {
+	var output bytes.Buffer
+	log := newMpathLogger(&output)
+
+	log.Info("unrecognized message with test-password")
+	log.With("username", "test-user").Debug("mpath stats", "paths", 2, "error", errors.New("test-password"))
+
+	got := output.String()
+	if !strings.Contains(got, "level=INFO") || !strings.Contains(got, `msg="mpath stats"`) || !strings.Contains(got, "paths=2") {
+		t.Fatalf("missing mpath diagnostics: %q", got)
+	}
+	if strings.Contains(got, "test-user") || strings.Contains(got, "test-password") {
+		t.Fatalf("credentials reached diagnostics: %q", got)
+	}
 }
 
 func (s *spyHooks) ProtectAndBind(_ int64, epoch int64) bool {

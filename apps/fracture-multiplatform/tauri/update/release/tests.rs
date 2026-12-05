@@ -11,6 +11,27 @@ fn manifest() -> SignedManifest {
 const KEY: &str = include_str!("fixtures/test-public-key");
 
 #[test]
+fn android_sideload_updates_choose_the_package_for_each_arm_abi() {
+    let version = Version::new(1, 3, 1);
+    for (arch, key, filename) in [
+        (
+            "aarch64",
+            "android-arm64-apk",
+            "fracture-1.3.1-android-arm64.apk",
+        ),
+        (
+            "arm",
+            "android-armv7-apk",
+            "fracture-1.3.1-android-armv7.apk",
+        ),
+    ] {
+        let package = Package::for_target("android", arch, "apk").unwrap();
+        assert_eq!(package.manifest_key(), key);
+        assert_eq!(package.filename(&version), filename);
+    }
+}
+
+#[test]
 fn signed_release_binds_package_name_size_and_digest() {
     let manifest = manifest();
     let version = Version::new(2, 0, 0);

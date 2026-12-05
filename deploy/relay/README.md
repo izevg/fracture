@@ -10,7 +10,7 @@ sample and example credential files. Install each service independently.
 - [Ссылки для пилота VK и Телемоста](runbook/operator-inputs.md)
 - [Subscription wire contract](../../docs/architecture/wl-bypass/contract/manifest.md)
 
-The VK binary is Turnable v0.8.7 Linux amd64, Git commit
-`dc945325eb9794c031d401b3cf09168336115791`. Compare the downloaded artifact to
-the [pinned digest](pins/turnable-linux-amd64.sha256).
-[Upstream release](https://github.com/TheAirBlow/Turnable/releases/tag/v0.8.7)
+The VK server is built from pinned Turnable v0.8.7 with Fracture's patch.
+The patched server uses the same 1220-byte mpath packet size for downloads
+that Fracture clients use for uploads. [Turnable patch](../../build/relay/patches/turnable-v0.8.7.patch)
+· [Canary build](runbook/canary.md#data-plane)

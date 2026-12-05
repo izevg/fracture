@@ -110,23 +110,28 @@ git submodule update --init --recursive
 ./scripts/release/build/android.sh
 ```
 
-`scripts/release/build/android.sh` is the supported local/release entrypoint. It verifies submodule pins, builds and stages `libXray.aar`, installs frontend dependencies, and runs `cargo tauri android build --apk --aab --ci --target aarch64`.
-Artifact paths vary by profile; see Tauri 2 Android docs.
+`scripts/release/build/android.sh` verifies submodule pins, builds and stages `libXray.aar`, installs frontend dependencies, and builds the Android packages with Tauri. `FRACTURE_ANDROID_TARGET` defaults to `aarch64` and accepts `armv7`, `i686`, `x86_64`, a comma-separated target list, or `universal` for all four ABIs. By default, Gradle puts the selected ABIs in its universal APK and AAB flavors. Set `FRACTURE_ANDROID_SPLIT_APK=true` with multiple targets to build one APK per ABI and one AAB for all selected ABIs.
 
 ### Local signed release APK/AAB
 
-Release signing is environment-driven so keystores and passwords never live in the repository:
+Load the local signing settings and build the same package set as release CI.
 
 ```bash
 source ~/.fracture/android-signing.env
-FRACTURE_ANDROID_REQUIRE_RELEASE_SIGNING=true ./scripts/release/build/android.sh
+FRACTURE_ANDROID_REQUIRE_RELEASE_SIGNING=true FRACTURE_ANDROID_TARGET=aarch64,armv7 \
+  FRACTURE_ANDROID_SPLIT_APK=true ./scripts/release/build/android.sh
 ./scripts/release/package-artifacts.sh android arm64
+./scripts/release/package-artifacts.sh android armv7
+./scripts/release/package-artifacts.sh android universal
 ```
 
-Expected canonical outputs:
+Release packages go in `target/release/dist/`.
 
-- `target/release/dist/fracture-<version>-android-arm64.apk`
-- `target/release/dist/fracture-<version>-android-arm64.aab`
+- `fracture-<version>-android-arm64.apk` for direct installation on `arm64-v8a` devices.
+- `fracture-<version>-android-armv7.apk` for direct installation on `armeabi-v7a` devices, including Android TVs with a 32-bit userspace.
+- `fracture-<version>-android-universal.aab` for Google Play and bundle installers that support ABI splits. It contains both ARM ABIs.
+
+Direct in-app updates select the APK that matches the running app's ABI.
 
 For CI, set `FRACTURE_ANDROID_KEYSTORE_BASE64`, `FRACTURE_ANDROID_KEYSTORE_PASSWORD`, `FRACTURE_ANDROID_KEY_ALIAS`, and `FRACTURE_ANDROID_KEY_PASSWORD` in GitHub Actions secrets. Tagged releases set `FRACTURE_ANDROID_REQUIRE_RELEASE_SIGNING=true`; manual smoke builds can omit signing secrets.
 
@@ -142,7 +147,7 @@ Requires `gen/android` from `tauri android init` for full mobile linking.
 
 ## CI
 
-Primary CI (`quality-gates`) builds desktop tray + frontend. The Android lane verifies the committed Gradle scaffold and runs the reproducible `libXray.aar` build so `app/libs/libXray.aar` is present before packaging. Release CI builds signed Android APK/AAB for tagged releases and fails early if Android signing secrets are missing.
+Primary CI (`quality-gates`) builds desktop tray + frontend. The Android lane verifies the committed Gradle scaffold and runs the reproducible `libXray.aar` build so `app/libs/libXray.aar` is present before packaging. The AAR build strips Go symbol and debug tables and checks that shared libraries retain 16 KB page alignment. Release CI verifies the signatures and native libraries of all three Android packages before uploading them.
 
 ## Xray spike verdict
 

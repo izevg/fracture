@@ -82,9 +82,10 @@ class FractureVpnService : VpnService() {
         private const val METRICS_STOP_AWAIT_MS = 1500L
         private const val PING_DIRECT_FOREGROUND_MS = 10_000L
         private const val PING_RELAY_FOREGROUND_MS = 15_000L
-        private const val PING_BACKGROUND_MS = 30_000L
-        private const val PING_DIRECT_TIMEOUT_MS = 5_000
+        private const val PING_BACKGROUND_MS = 20_000L
+        private const val PING_DIRECT_TIMEOUT_MS = 8_000
         private const val PING_RELAY_TIMEOUT_MS = 10_000
+        private const val PING_FAILURE_THRESHOLD = 2
     }
 
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -1016,32 +1017,47 @@ class FractureVpnService : VpnService() {
         }
     }
 
-    /** Runs on [pingExecutor] only so slow network RTT probes never stall byte-counter ticks. */
+    /** Runs on [pingExecutor]. Each sampling generation starts with a fresh failure count. */
     private fun tickPing(
         generation: Long,
         sessionKey: String,
         probe: AndroidTunnelPingProbe,
         isRelay: Boolean,
+        consecutivePingFailures: Int = 0,
     ) {
         if (!VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation)) {
             return
         }
-        try {
-            if (VpnStatusStore.current().state == VpnStatusStore.State.CONNECTED) {
+        val isCurrent = {
+            VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation) &&
+                VpnStatusStore.current().state == VpnStatusStore.State.CONNECTED &&
+                !destroyRequested
+        }
+        var nextFailures = consecutivePingFailures
+        if (isCurrent()) {
+            val rttMs = try {
                 val timeoutMs = if (isRelay) PING_RELAY_TIMEOUT_MS else PING_DIRECT_TIMEOUT_MS
-                val rttMs = probe.measureRttMs(timeoutMs) {
-                    VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation) &&
-                        VpnStatusStore.current().state == VpnStatusStore.State.CONNECTED &&
-                        !destroyRequested
-                }
-                if (VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation)) {
-                    VpnMetricsStore.recordPing(rttMs, expectedSessionId = sessionKey)
-                }
+                probe.measureRttMs(timeoutMs, isCurrent)
+            } catch (error: Exception) {
+                logWarn(VpnLogStore.Source.SERVICE, "[fracture] ping probe tick failed (${error.javaClass.simpleName})")
+                null
             }
-        } catch (error: Exception) {
-            logWarn(VpnLogStore.Source.SERVICE, "[fracture] ping probe tick failed", error)
-            if (VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation)) {
-                VpnMetricsStore.recordPing(null, expectedSessionId = sessionKey)
+            if (isCurrent()) {
+                nextFailures = if (rttMs != null) 0 else minOf(consecutivePingFailures + 1, PING_FAILURE_THRESHOLD)
+                val reachedFailureThreshold = rttMs == null && consecutivePingFailures == PING_FAILURE_THRESHOLD - 1
+                if (reachedFailureThreshold) {
+                    logWarn(VpnLogStore.Source.VPN, "[fracture] tunnel ping failed on two consecutive ticks")
+                }
+                if (rttMs != null || reachedFailureThreshold) {
+                    try {
+                        VpnMetricsStore.recordPing(rttMs, expectedSessionId = sessionKey)
+                    } catch (error: Exception) {
+                        logWarn(
+                            VpnLogStore.Source.SERVICE,
+                            "[fracture] ping sample publication failed (${error.javaClass.simpleName})",
+                        )
+                    }
+                }
             }
         }
         if (!VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation)) {
@@ -1058,7 +1074,7 @@ class FractureVpnService : VpnService() {
         }
         try {
             pingSyncFuture = pingExecutor.schedule(
-                { tickPing(generation, sessionKey, probe, isRelay) },
+                { tickPing(generation, sessionKey, probe, isRelay, nextFailures) },
                 delayMs,
                 TimeUnit.MILLISECONDS,
             )
@@ -1701,6 +1717,9 @@ class FractureVpnService : VpnService() {
 
         val relayEgress = if (needsRelay) RelayEgressPlan.prepare(spec) else null
         val directPingProbe = if (!needsRelay) AndroidTunnelPingProbe.prepareDirect(spec) else null
+        if (!needsRelay && directPingProbe == null) {
+            logWarn(VpnLogStore.Source.VPN, "[fracture] direct tunnel ping could not be prepared")
+        }
         try {
             if (needsRelay && relayEgress == null) {
                 throw XrayRuntimeException(
@@ -1832,8 +1851,8 @@ class FractureVpnService : VpnService() {
         hadSuccessfulSession.set(true)
         reconnectAttempts = 0
         cancelReconnectTimeout()
-        activePingProbe = relayEgress?.primaryPingEndpoint()
-            ?.let { AndroidTunnelPingProbe.fromEndpoint(it) }
+        activePingProbe = relayEgress?.pingEndpoints()
+            ?.let { AndroidTunnelPingProbe.fromEndpoints(it) }
             ?: directPingProbe
         activeSessionIsRelay = needsRelay
         updateVpnStatus(

@@ -80,6 +80,32 @@ class RelayEgressPlanTest {
     }
 
     @Test
+    fun pingEndpoints_prefers_the_target_that_verified_egress() {
+        val base = session()
+        val input = base.copy(
+            relayEgressTargets = base.relayEgressTargets + listOf(
+                RelayEgressTarget("https://1.1.1.1/cdn-cgi/trace", 200),
+                RelayEgressTarget("https://8.8.8.8/", null),
+            ),
+        )
+        val plan = requireNotNull(RelayEgressPlan.prepare(input))
+        val attempted = mutableListOf<String>()
+
+        val verified = plan.verify(measureProbe = { endpoint, _, _ ->
+            attempted.add(endpoint.host)
+            if (endpoint.host == "1.1.1.1") 42 else null
+        }) { true }
+
+        assertTrue(verified)
+        assertEquals(42, plan.lastVerifiedPingMs)
+        assertEquals(listOf("connectivitycheck.gstatic.com", "1.1.1.1"), attempted)
+        assertEquals(
+            listOf("1.1.1.1", "connectivitycheck.gstatic.com", "8.8.8.8"),
+            plan.pingEndpoints().map { it.host },
+        )
+    }
+
+    @Test
     fun aNonTlsResponseOnTheProbePortDoesNotProveEgress() {
         val plan = requireNotNull(RelayEgressPlan.prepare(session()))
         val runtime = JSONObject(plan.runtimeSpec.configJson)

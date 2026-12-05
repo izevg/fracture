@@ -263,7 +263,7 @@ object VpnMetricsStore {
                     seq = sampleSeq,
                 )
                 lastSampleAtMs = updated.sampledAtMs
-                lastSampleElapsedMs = elapsedMs
+                // The rate calculation uses the elapsed time of the last TrafficStats read.
                 appendSampleLocked(updated)
                 updated to sampleListener
             } else {

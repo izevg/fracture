@@ -6,10 +6,17 @@ import android.webkit.CookieManager
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+
+@InvokeArg
+class RelayAuthLoginArgs {
+    var login_url: String? = null
+    var oauth_url: String? = null
+}
 
 /** Tauri mobile plugin launching [RelayAuthActivity] and clearing VK WebView cookies. */
 @TauriPlugin
@@ -17,7 +24,11 @@ class AndroidRelayAuthPlugin(private val activity: Activity) : Plugin(activity) 
 
     @Command
     fun startVkLogin(invoke: Invoke) {
-        val intent = Intent(activity, RelayAuthActivity::class.java)
+        val args = invoke.parseArgs(RelayAuthLoginArgs::class.java)
+        val intent = Intent(activity, RelayAuthActivity::class.java).apply {
+            putExtra(RelayAuthActivity.EXTRA_LOGIN_URL, args.login_url)
+            putExtra(RelayAuthActivity.EXTRA_OAUTH_URL, args.oauth_url)
+        }
         startActivityForResult(invoke, intent, "onVkAuthResult")
     }
 

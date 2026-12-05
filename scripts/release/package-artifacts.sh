@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Copies Tauri bundle outputs into target/release/dist and target/release/dist-local as
-# fracture-<ver>-<platform>-<arch>.<ext>. Only Tauri-named sources carrying the version are
-# accepted (Fracture_<ver>_*.dmg|msi, *_<ver>_*.deb); unversioned fracture-<os>-<arch>.* is refused.
+# fracture-<ver>-<platform>-<arch>.<ext>. Desktop source bundles must carry the version.
+# Android source bundles must match the requested release flavor.
 # macOS DMGs are mounted read-only and verified (scripts/release/verify/dmg.sh) before publishing.
 # Usage: package-artifacts.sh <platform> <arch> [version] | --self-test
 #   FRACTURE_DESKTOP_PACKAGES=all also requires the Windows EXE and Linux RPM/AppImage.
 #   FRACTURE_MACOS_NOTARIZE=1 requires Developer ID signatures and notarizes the DMG before copying.
 #   platform: macos | windows | linux | android
-#   arch: arm64 | x64 | x86_64 | amd64 | universal (x64 in macos/windows names, amd64 in linux names)
+#   arch: arm64 | armv7 | x64 | x86_64 | amd64 | x86 | universal
 #   version: file-name version; default $FRACTURE_VERSION, else the root Cargo.toml workspace version.
 #     Must equal the workspace version or be <ws>-dev-<7..40 hex> (CI dev builds); sources are always
 #     searched by the workspace (bundle) version because Tauri names bundles after it.
@@ -73,9 +73,66 @@ self_test() {
   vcheck 1.0.6 1.0.6-dev-b6eaed refuse
   vcheck 1.0.6 1x0y6 refuse
   check macos 1.0.6 Fracture_1.0.6_aarch64.dmg accept # bundle pattern is used for dev names too
+  self_test_android || t=1
   [[ $t -eq 0 ]] && echo "self-test ok"
   return $t
 }
+
+self_test_android() (
+  local version=1.0.6
+  scratch="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "${scratch}"' EXIT
+  cd "${scratch}" || return 1
+  local outputs=apps/fracture-multiplatform/gen/android/app/build/outputs
+  local package_script=scripts/release/package-artifacts.sh
+  local dist=target/release/dist
+  mkdir -p scripts/release/stage "${outputs}/apk" "${outputs}/bundle"
+  cp "${SCRIPT_DIR}/package-artifacts.sh" "${package_script}"
+  cp "${SCRIPT_DIR}/stage/stamp.sh" scripts/release/stage/
+  printf '[workspace.package]\nversion = "%s"\n' "${version}" >Cargo.toml
+
+  printf 'APK arm64\n' >"${outputs}/apk/app-arm64-release.apk"
+  printf 'APK arm64 unsigned\n' >"${outputs}/apk/app-arm64-release-unsigned.apk"
+  printf 'APK armv7\n' >"${outputs}/apk/app-arm-release-unsigned.apk"
+  printf 'AAB universal\n' >"${outputs}/bundle/app-universal-release.aab"
+  printf 'AAB other ABI\n' >"${outputs}/bundle/app-x86-release.aab"
+  touch -t 200001010000 "${outputs}/apk/app-arm64-release.apk" \
+    "${outputs}/apk/app-arm-release-unsigned.apk" \
+    "${outputs}/bundle/app-universal-release.aab"
+
+  check_package() {
+    local arch="$1" source="$2" suffix="$3"
+    bash "${package_script}" android "${arch}" "${version}" >/dev/null || return 1
+    cmp "${outputs}/${source}" "${dist}/fracture-${version}-android-${suffix}"
+  }
+  check_package arm64 apk/app-arm64-release.apk arm64.apk || return 1
+  check_package armv7 apk/app-arm-release-unsigned.apk armv7.apk || return 1
+  rm "${dist}/fracture-${version}-android-armv7.apk"
+  check_package arm apk/app-arm-release-unsigned.apk armv7.apk || return 1
+  check_package universal bundle/app-universal-release.aab universal.aab || return 1
+  if [[ -e "${dist}/fracture-${version}-android-universal.apk" ||
+        -e "${dist}/fracture-${version}-android-arm64.aab" ||
+        -e "${dist}/fracture-${version}-android-armv7.aab" ]]; then
+    echo 'FAIL Android packaging accepted an artifact of the wrong flavor' >&2
+    return 1
+  fi
+
+  printf 'APK universal\n' >"${outputs}/apk/app-universal-release.apk"
+  rm "${dist}/fracture-${version}-android-universal.aab"
+  check_package universal apk/app-universal-release.apk universal.apk || return 1
+  cmp "${outputs}/bundle/app-universal-release.aab" "${dist}/fracture-${version}-android-universal.aab" || return 1
+
+  rm "${outputs}/bundle/app-universal-release.aab" "${dist}/fracture-${version}-android-universal.aab"
+  check_package universal apk/app-universal-release.apk universal.apk || return 1
+  if [[ -e "${dist}/fracture-${version}-android-universal.aab" ]]; then
+    echo 'FAIL Android packaging accepted an AAB of the wrong flavor' >&2
+    return 1
+  fi
+  if bash "${package_script}" android x64 "${version}" >/dev/null 2>&1; then
+    echo 'FAIL Android packaging succeeded without an artifact of the requested flavor' >&2
+    return 1
+  fi
+)
 
 if [[ "${1:-}" == "--self-test" ]]; then
   self_test
@@ -184,8 +241,10 @@ find_one() {
   exit 1
 }
 
-# newest file under the Android output roots matching `find` args; empty when none.
-newest_android_apk() {
+# Newest file under the given Android output roots matching the find arguments.
+newest_android_artifact() {
+  local roots="$1"
+  shift
   local root hit mtime best="" best_mtime=0
   while IFS= read -r root; do
     [[ -d "${root}" ]] || continue
@@ -197,53 +256,46 @@ newest_android_apk() {
         best="${hit}"
       fi
     done < <(find "${root}" -type f "$@" 2>/dev/null || true)
-  done < <(android_apk_roots)
+  done < <("${roots}")
   printf '%s' "${best}"
 }
 
 find_android_apk() {
-  local best=""
-  # Universal packaging prefers the universal-flavor output (signed, then unsigned).
-  if [[ "${ARCH}" == "universal" ]]; then
-    best="$(newest_android_apk -name '*universal*release.apk')"
-    [[ -n "${best}" ]] || best="$(newest_android_apk -name '*universal*release-unsigned.apk')"
-  fi
-  # Signed release, unsigned release (local smoke without keystore), any non-debug, any.
-  [[ -n "${best}" ]] || best="$(newest_android_apk -name '*release*.apk' ! -name '*-unsigned.apk')"
-  [[ -n "${best}" ]] || best="$(newest_android_apk -name '*release*-unsigned.apk')"
-  [[ -n "${best}" ]] || best="$(newest_android_apk -name '*.apk' ! -path '*/debug/*')"
-  [[ -n "${best}" ]] || best="$(newest_android_apk -name '*.apk')"
-
+  local pattern="*$1*release*.apk"
+  local best
+  best="$(newest_android_artifact android_apk_roots -name "${pattern}" ! -name '*-unsigned.apk')"
   if [[ -n "${best}" ]]; then
-    echo "${best}"
-    return
+    printf '%s' "${best}"
+  else
+    newest_android_artifact android_apk_roots -name "${pattern}"
   fi
-
-  echo "error: no .apk under known Android output roots" >&2
-  exit 1
 }
 
 find_android_aab() {
-  local root
-  local best=""
-  local hit
-  local mtime
-  local best_mtime=0
-  while IFS= read -r root; do
-    [[ -d "${root}" ]] || continue
-    while IFS= read -r hit; do
-      [[ -n "${hit}" ]] || continue
-      mtime="$(file_mtime "${hit}")"
-      if [[ "${mtime}" -ge "${best_mtime}" ]]; then
-        best_mtime="${mtime}"
-        best="${hit}"
-      fi
-    done < <(find "${root}" -type f -name '*release*.aab' 2>/dev/null || true)
-  done < <(android_aab_roots)
+  newest_android_artifact android_aab_roots -name "*$1*release*.aab"
+}
 
-  if [[ -n "${best}" ]]; then
-    echo "${best}"
-    return
+publish_android() {
+  local arch="${ARCH}" flavor apk aab
+  case "${arch}" in
+    arm | armv7) arch=armv7; flavor=arm- ;;
+    x64) flavor=x86_64 ;;
+    x86 | i686) flavor=x86- ;;
+    arm64 | universal) flavor="${arch}" ;;
+    *) echo "error: unsupported Android artifact arch ${arch}" >&2; return 1 ;;
+  esac
+
+  apk="$(find_android_apk "${flavor}")"
+  aab="$(find_android_aab "${flavor}")"
+  if [[ -z "${apk}" && -z "${aab}" ]]; then
+    echo "error: no release APK or AAB for Android ${arch} under known Android output roots" >&2
+    return 1
+  fi
+  if [[ -n "${apk}" ]]; then
+    publish "${apk}" "fracture-${VERSION}-android-${arch}.apk"
+  fi
+  if [[ -n "${aab}" ]]; then
+    publish "${aab}" "fracture-${VERSION}-android-${arch}.aab"
   fi
 }
 
@@ -321,12 +373,7 @@ case "${PLATFORM}" in
     fi
     ;;
   android)
-    publish "$(find_android_apk)" "fracture-${VERSION}-android-${ARCH}.apk"
-
-    AAB_SRC="$(find_android_aab || true)"
-    if [[ -n "${AAB_SRC}" ]]; then
-      publish "${AAB_SRC}" "fracture-${VERSION}-android-${ARCH}.aab"
-    fi
+    publish_android
     ;;
   *)
     echo "error: unknown platform ${PLATFORM}" >&2

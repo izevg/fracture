@@ -7,15 +7,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 APP_DIR="${REPO_ROOT}/apps/fracture-multiplatform"
 
-# FRACTURE_ANDROID_TARGET: aarch64 (default) | armv7 | i686 | x86_64 | universal (all four ABIs).
+# FRACTURE_ANDROID_TARGET: aarch64 (default), armv7, i686, x86_64, a comma-separated list, or universal.
+# FRACTURE_ANDROID_SPLIT_APK=true produces per-ABI APKs and one AAB for multiple targets.
 ANDROID_TARGET="${FRACTURE_ANDROID_TARGET:-aarch64}"
 PNPM_INSTALL_ARGS="${FRACTURE_PNPM_INSTALL_ARGS:---frozen-lockfile}"
 if [[ "${ANDROID_TARGET}" == "universal" ]]; then
   ANDROID_TARGETS=(aarch64 armv7 i686 x86_64)
+elif [[ "${ANDROID_TARGET}" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
+  IFS=, read -r -a ANDROID_TARGETS <<< "${ANDROID_TARGET}"
 else
-  ANDROID_TARGETS=("${ANDROID_TARGET}")
+  echo "error: invalid FRACTURE_ANDROID_TARGET=${ANDROID_TARGET}" >&2
+  exit 1
 fi
-BUILD_FLAGS=("--apk" "--aab" "--ci" "--target" "${ANDROID_TARGETS[@]}")
 
 rust_target_for_android() {
   case "$1" in
@@ -30,18 +33,28 @@ rust_target_for_android() {
   esac
 }
 
+RUST_TARGETS=()
+for target in "${ANDROID_TARGETS[@]}"; do
+  rust_target="$(rust_target_for_android "${target}")"
+  RUST_TARGETS+=("${rust_target}")
+done
+
 "${SCRIPT_DIR}/../verify-submodule.sh"
 "${REPO_ROOT}/build/xray/android/build-aar.sh"
 
 if command -v rustup >/dev/null 2>&1; then
-  for target in "${ANDROID_TARGETS[@]}"; do
-    rustup target add "$(rust_target_for_android "${target}")"
-  done
+  rustup target add "${RUST_TARGETS[@]}"
 fi
 
 (
   cd "${APP_DIR}"
   # shellcheck disable=SC2086 # intentional word splitting of extra flags
   pnpm install ${PNPM_INSTALL_ARGS}
-  CARGO="${CARGO:-cargo}" cargo tauri android build "${BUILD_FLAGS[@]}"
+  export CARGO="${CARGO:-cargo}"
+  if [[ "${FRACTURE_ANDROID_SPLIT_APK:-}" == true && ${#ANDROID_TARGETS[@]} -gt 1 ]]; then
+    cargo tauri android build --apk --split-per-abi --ci --target "${ANDROID_TARGETS[@]}"
+    cargo tauri android build --aab --ci --target "${ANDROID_TARGETS[@]}"
+  else
+    cargo tauri android build --apk --aab --ci --target "${ANDROID_TARGETS[@]}"
+  fi
 )

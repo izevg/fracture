@@ -68,24 +68,31 @@ class ReleaseTest(unittest.TestCase):
 
         self.assertFalse((self.root / "fracture-updates.json").exists())
 
-    def test_manifest_authenticates_the_sideload_apk(self):
-        apk = self.asset("android-arm64.apk")
-        apk.write_bytes(b"signed APK fixture")
-        self.asset("android-arm64.aab").write_bytes(b"app bundle fixture")
+    def test_manifest_authenticates_both_sideload_apks(self):
+        apks = {
+            "android-arm64-apk": self.asset("android-arm64.apk"),
+            "android-armv7-apk": self.asset("android-armv7.apk"),
+        }
+        for apk in apks.values():
+            apk.write_bytes(f"signed {apk.name}".encode())
+        bundle = self.asset("android-universal.aab")
+        bundle.write_bytes(b"app bundle fixture")
 
         write_manifest(self.root, VERSION)
 
         manifest = json.loads((self.root / "fracture-updates.json").read_text())
-        self.assertEqual(
-            manifest["assets"]["android-arm64-apk"],
-            {
-                "name": apk.name,
-                "size": apk.stat().st_size,
-                "sha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
-            },
-        )
+        for target, apk in apks.items():
+            with self.subTest(target=target):
+                self.assertEqual(
+                    manifest["assets"][target],
+                    {
+                        "name": apk.name,
+                        "size": apk.stat().st_size,
+                        "sha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
+                    },
+                )
         self.assertNotIn(
-            self.asset("android-arm64.aab").name,
+            bundle.name,
             {entry["name"] for entry in manifest["assets"].values()},
         )
 
@@ -93,7 +100,7 @@ class ReleaseTest(unittest.TestCase):
         write_manifest(self.root, VERSION)
         for extra in [
             self.asset("windows-x64.msi").name,
-            self.asset("android-arm64.aab").name,
+            self.asset("android-universal.aab").name,
             "fracture-artifacts-manifest.json",
             "fracture-updates.json.sig",
             "CHANGELOG.md",
@@ -136,7 +143,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(draft[draft.index("--target") + 1], SOURCE)
         self.assertEqual(upload[:3], ["release", "upload", f"v{VERSION}"])
         self.assertIn(str(self.asset("android-arm64.apk")), upload)
-        self.assertIn(str(self.asset("android-arm64.aab")), upload)
+        self.assertIn(str(self.asset("android-armv7.apk")), upload)
+        self.assertIn(str(self.asset("android-universal.aab")), upload)
         self.assertEqual(publish[:3], ["release", "edit", f"v{VERSION}"])
         self.assertIn("--draft=false", publish)
 

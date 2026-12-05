@@ -254,7 +254,8 @@ export function RelayAuthPanel({ variant, onStartTvPairing }: RelayAuthPanelProp
       {state.browserFlowOpen ? (
         <div className="mt-4 rounded-xl border border-outline-variant/25 bg-surface-container-low/60 p-4">
           <p className="text-sm text-on-surface-variant">
-            1. Авторизуйтесь в открывшемся браузере (работают биометрия, Passkey и QR).
+            1. Браузер использует существующий сеанс, если вы уже вошли.
+            При необходимости авторизуйтесь.
             <br />
             2. После перехода на страницу с предупреждением скопируйте полный адрес из
             адресной строки и вставьте ниже.

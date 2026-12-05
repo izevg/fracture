@@ -557,6 +557,18 @@ index 6b526c5..3787b06 100644
  }
  
  // acceptUDP starts a UDP listener and yields each unique remote peer as a virtual stream
+diff --git a/pkg/mpath/session.go b/pkg/mpath/session.go
+--- a/pkg/mpath/session.go
++++ b/pkg/mpath/session.go
+@@ -50,7 +50,7 @@ func (c *Config) withDefaults() *Config {
+ 		}
+ 	}
+ 	if out.MaxPacketSize <= 0 {
+-		out.MaxPacketSize = 1380
++		out.MaxPacketSize = 1220
+ 	}
+ 	if out.InitialRate <= 0 {
+ 		out.InitialRate = 180 * 1024
 diff --git a/pkg/platform/vk/auth.go b/pkg/platform/vk/auth.go
 index 6d73f64..4f16972 100644
 --- a/pkg/platform/vk/auth.go

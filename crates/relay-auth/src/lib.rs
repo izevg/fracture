@@ -8,7 +8,7 @@ pub use adapter::{map_vk_error, VkCallResource, VkTurnPreparer};
 pub use calls::{ActiveVkCall, IssuedVkTurnCredentials, VkCallsClient};
 pub use oauth::{
     is_vk_host, parse_oauth_redirect, OAuthCapture, VK_BLANK_REDIRECT_PATH, VK_DESKTOP_AUTH_URL,
-    VK_LOGIN_FALLBACK_URL, VK_MOBILE_AUTH_URL,
+    VK_MOBILE_AUTH_URL, VK_MOBILE_LOGIN_URL,
 };
 
 /// Typed error for VK account authentication and VK Calls TURN issuance.

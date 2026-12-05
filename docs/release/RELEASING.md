@@ -37,7 +37,7 @@ For a private candidate, create a local release branch, run the version bump scr
 | Windows x64 | Yes | `ci.yml`, `release.yml` | Primary desktop lane |
 | Windows arm64 | Optional | **Deferred** | Xray triple supported; MSI lane not wired in CI yet |
 | Linux amd64 / arm64 | Yes | `release.yml` for amd64 | Build native Debian packages locally |
-| Android arm64 | Yes | `ci.yml` | Builds `libXray.aar` from `third_party/libXray`. Use the Android release keystore for local release builds |
+| Android arm64 and armv7 | Yes | `ci.yml`, `release.yml` | Builds the pinned `libXray.aar`. Use the Android release keystore for local release builds |
 
 Use the package for each platform to run the release checks below. The manual workflows can produce smoke artifacts when runners are available.
 
@@ -60,7 +60,7 @@ For each required mode, verify connection, HTTPS egress, disconnect, and restora
 |----------|---------|--------|
 | [`ci.yml`](../../.github/workflows/ci.yml) | Pull request, push to main or manual dispatch | Validation and smoke artifacts |
 | [`auto-release.yml`](../../.github/workflows/auto-release.yml) | Green CI for a push on the public main branch | Version and changelog |
-| [`release.yml`](../../.github/workflows/release.yml) | Auto-release call or manual dispatch | macOS DMG, Windows EXE and MSI, Linux DEB, RPM and AppImage, signed Android arm64 APK and AAB |
+| [`release.yml`](../../.github/workflows/release.yml) | Auto-release call or manual dispatch | macOS DMG, Windows EXE and MSI, Linux DEB, RPM and AppImage, signed Android arm64 and armv7 APKs and universal AAB |
 
 Manual package runs from `main` use the workspace version and upload the packages and the signed update manifest. To publish the initial stable release, run `release.yml` from public `main` with `publish` enabled after the private rehearsal passes. The publisher creates the version tag. Later releases use that tag as the baseline for semantic-release. Publication starts after the entire package set and signed update manifest are ready.
 
@@ -74,7 +74,7 @@ Manual package runs from `main` use the workspace version and upload the package
 6. Run `scripts/release/generate-artifact-manifest.sh` to produce the manifest and `SHA256SUMS`.
 7. On desktop, check the bundled Xray with `xray run -test -c build/xray/fixtures/minimal-config.json`.
 
-The Android entry point prepares the Rust and Gradle context for the APK and AAB. Use direct Gradle commands for diagnostics and unit tests.
+The Android entry point prepares the Rust and Gradle context for the APKs and AAB. Use direct Gradle commands for diagnostics and unit tests.
 
 ## Canonical artifact names
 
@@ -84,7 +84,9 @@ The Android entry point prepares the Rust and Gradle context for the APK and AAB
 | Windows x64 | `fracture-<version>-windows-x64.exe`, `fracture-<version>-windows-x64.msi` |
 | Linux amd64 | `fracture-<version>-linux-amd64.deb`, `fracture-<version>-linux-amd64.rpm`, `fracture-<version>-linux-amd64.AppImage` |
 | Linux arm64 | `fracture-<version>-linux-arm64.deb` (local) |
-| Android arm64 | `fracture-<version>-android-arm64.apk`, `fracture-<version>-android-arm64.aab` |
+| Android arm64 | `fracture-<version>-android-arm64.apk` |
+| Android armv7 | `fracture-<version>-android-armv7.apk` |
+| Android universal | `fracture-<version>-android-universal.aab` with `arm64-v8a` and `armeabi-v7a` |
 
 Manifest: `target/release/dist/fracture-artifacts-manifest.json` (includes desktop Xray and Android libXray provenance entries when present).
 
@@ -123,8 +125,11 @@ FRACTURE_DESKTOP_PACKAGES=all ./scripts/release/package-artifacts.sh linux amd64
 ./scripts/release/package-artifacts.sh linux arm64
 
 # Android (with local signing configuration loaded)
-FRACTURE_ANDROID_REQUIRE_RELEASE_SIGNING=true ./scripts/release/build/android.sh
+FRACTURE_ANDROID_REQUIRE_RELEASE_SIGNING=true FRACTURE_ANDROID_TARGET=aarch64,armv7 \
+  FRACTURE_ANDROID_SPLIT_APK=true ./scripts/release/build/android.sh
 ./scripts/release/package-artifacts.sh android arm64
+./scripts/release/package-artifacts.sh android armv7
+./scripts/release/package-artifacts.sh android universal
 ```
 
 Generate the manifest from the repository root where the verified installers are collected.
@@ -157,11 +162,11 @@ Set the following secrets in the GitHub Actions environment `macos-signing`. Set
 
 The macOS job signs after compilation. It uses a temporary keychain and deletes its private inputs after use. Release packaging fails if Developer ID verification, notarization or stapling fails. Artifact hashes and the updater manifest cover the finished DMG with its ticket.
 
-Generate and back up a long-lived Tauri updater key outside the source tree. Store the private key and password under [Actions secrets](https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions) as `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Store the Tauri public key under Actions variables as `FRACTURE_UPDATER_PUBLIC_KEY`. The public key is compiled into the desktop app. [Tauri updater key generation](https://v2.tauri.app/plugin/updater/#signing-updates)
+Generate and back up a long-lived Tauri updater key outside the source tree. Store the private key and password as `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` in Actions secrets. Store the Tauri public key under Actions variables as `FRACTURE_UPDATER_PUBLIC_KEY`. The public key is compiled into the desktop and Android apps. [Actions secrets](https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions) · [Tauri updater key generation](https://v2.tauri.app/plugin/updater/#signing-updates)
 
-The release signs `fracture-updates.json` with that key and uploads `fracture-updates.json.sig`. The manifest binds the release version and exact file size and SHA-256 digest for every update package. Local release verification also uses `SHA256SUMS`. Android APK and AAB builds use the separate [Android signing procedure](../packaging/android.md#local-signed-release-apkaab).
+The release signs `fracture-updates.json` with that key and uploads `fracture-updates.json.sig`. The manifest binds the release version and exact file size and SHA-256 digest for every update package, including both Android APKs. The universal AAB ships through the release artifact list and `SHA256SUMS`. The APKs and AAB use the separate Android signing procedure. [Android signing](../packaging/android.md#local-signed-release-apkaab)
 
-The Android job reads `FRACTURE_ANDROID_KEYSTORE_BASE64`, `FRACTURE_ANDROID_KEYSTORE_PASSWORD`, `FRACTURE_ANDROID_KEY_ALIAS` and `FRACTURE_ANDROID_KEY_PASSWORD` from Actions secrets. It verifies both signed packages before uploading the workflow artifacts. Use the existing release key so installed Android builds can update in place.
+The Android job reads `FRACTURE_ANDROID_KEYSTORE_BASE64`, `FRACTURE_ANDROID_KEYSTORE_PASSWORD`, `FRACTURE_ANDROID_KEY_ALIAS` and `FRACTURE_ANDROID_KEY_PASSWORD` from Actions secrets. It verifies both APK signatures with `apksigner`, verifies the AAB signature with `jarsigner`, and inspects the native libraries in each archive for the expected ABIs before upload. Use the existing release key so installed Android builds can update in place.
 
 ## Related docs
 
