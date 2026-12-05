@@ -89,6 +89,11 @@ export function AppShell() {
       <Toaster
         richColors
         position={surface === "mobile" ? "top-center" : "top-right"}
+        mobileOffset={
+          surface === "mobile"
+            ? { top: "calc(env(safe-area-inset-top, 0px) + 12px)" }
+            : undefined
+        }
       />
     </AppChrome>
   );

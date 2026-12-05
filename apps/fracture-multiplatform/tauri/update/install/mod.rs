@@ -77,9 +77,16 @@ pub(super) fn apply(
 
 fn install_error(error: std::io::Error) -> Error {
     log::warn!("[fracture] Desktop update installation failed: {error}");
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        Error::PermissionRequired
-    } else {
-        Error::InstallFailed
+    Error::InstallFailed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_permission_denial_uses_the_desktop_install_error() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(install_error(denied), Error::InstallFailed);
     }
 }

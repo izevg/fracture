@@ -14,7 +14,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::runtime;
 
-const SERVICE_NAME: &str = "FractureService";
+const SERVICE_NAME: &str = proxy_core::consts::service::WINDOWS_SERVICE_NAME;
 const SERVICE_DISPLAY_NAME: &str = "Fracture Service";
 const SERVICE_DESCRIPTION: &str =
     "Fracture system service: Xray engine lifecycle, IPC, and OS proxy management.";

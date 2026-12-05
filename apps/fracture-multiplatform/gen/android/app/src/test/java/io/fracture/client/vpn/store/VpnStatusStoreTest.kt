@@ -40,6 +40,33 @@ class VpnStatusStoreTest {
     }
 
     @Test
+    fun updaterCanRestoreTheSuspendedConnectionOnce() {
+        val desire = VpnStatusStore.persistDesiredConnection(specPath)
+
+        assertTrue(VpnStatusStore.suspendForUpdate(desire))
+        assertFalse(VpnStatusStore.isReconnectDesired())
+        assertEquals(desire + 1L, VpnStatusStore.currentDesireSeq())
+
+        assertTrue(VpnStatusStore.restoreAfterUpdate(desire + 1L, specPath))
+        assertEquals(specPath, VpnStatusStore.getPersistedSpecPath())
+        assertTrue(VpnStatusStore.isReconnectDesired())
+        assertFalse(VpnStatusStore.restoreAfterUpdate(desire + 1L, specPath))
+    }
+
+    @Test
+    fun updaterDoesNotOverwriteNewerUserIntent() {
+        val desire = VpnStatusStore.persistDesiredConnection(specPath)
+        assertTrue(VpnStatusStore.suspendForUpdate(desire))
+        val replacement = "/data/session/replacement.json"
+        val replacementSeq = VpnStatusStore.persistDesiredConnection(replacement)
+
+        assertFalse(VpnStatusStore.suspendForUpdate(desire))
+        assertFalse(VpnStatusStore.restoreAfterUpdate(desire + 1L, specPath))
+        assertEquals(replacementSeq, VpnStatusStore.currentDesireSeq())
+        assertEquals(replacement, VpnStatusStore.getPersistedSpecPath())
+    }
+
+    @Test
     fun recoveryGrantRequiresMatchingOnDesirePathAndSession() {
         val desire = VpnStatusStore.persistDesiredConnection(specPath)
         val otherPath = "/data/session/other.json"

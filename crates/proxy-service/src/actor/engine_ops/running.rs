@@ -168,6 +168,8 @@ impl ServiceActor {
         self.state.strategy().end_session();
         self.state.xray_runtime = XrayRuntime::default();
         self.state.connect_status = None;
+        crate::telemetry::sampler::reset_session();
+        crate::telemetry::paths::set_active_path(None);
     }
 
     pub(in crate::actor) fn fail_enable(&mut self, error: ProxyError) {
@@ -198,6 +200,8 @@ impl ServiceActor {
         self.listening = false;
         // Nothing runs any more, so no method is described (also when the restore failed).
         self.state.connect_status = None;
+        crate::telemetry::sampler::reset_session();
+        crate::telemetry::paths::set_active_path(None);
         if restored.is_ok() {
             self.end_session();
         } else {
@@ -283,7 +287,11 @@ impl ServiceActor {
             .await
         {
             Ok(()) => {
-                crate::telemetry::log_buffer::global().reset_xray_file_offset();
+                // Keep Xray log file offset intact: xray-error.log is append-only and
+                // auto-resets only when cap_xray_error_log() rotates it.
+                tracing::info!("xray engine restarted");
+                crate::telemetry::sampler::reset_session();
+                crate::telemetry::paths::set_active_path(None);
                 self.sync_exit_watch();
                 self.listening = false;
                 self.enable_started_at = Some(Instant::now());

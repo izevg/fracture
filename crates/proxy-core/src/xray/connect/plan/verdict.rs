@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use crate::consts::net::{PROBE_BULK_MIN_BYTES, PROBE_URL_BULK_4M};
 use crate::xray::connect::probe::{
     Candidate, CandidateResult, ProbeTargetKind, ProbeVerdict, PROBE_TARGETS,
 };
@@ -10,6 +11,9 @@ use crate::xray::connect::probe::{
 const MIN_SMALL_OK: usize = 2;
 
 fn target_kind(url: &str) -> Option<(ProbeTargetKind, Option<u64>)> {
+    if url == PROBE_URL_BULK_4M {
+        return Some((ProbeTargetKind::Bulk, Some(PROBE_BULK_MIN_BYTES)));
+    }
     PROBE_TARGETS
         .iter()
         .find(|target| target.url == url)
@@ -101,6 +105,7 @@ mod tests {
             status: Some(200),
             bytes,
             elapsed_ms: 10,
+            transfer_ms: None,
             error_kind: (!ok).then_some(ProbeErrorKind::ShortRead),
         }
     }

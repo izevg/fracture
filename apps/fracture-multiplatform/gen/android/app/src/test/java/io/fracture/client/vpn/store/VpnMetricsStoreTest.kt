@@ -177,4 +177,69 @@ class VpnMetricsStoreTest {
             VpnMetricsStore.setCounterReaderForTests(null)
         }
     }
+
+    @Test
+    fun recordPing_attaches_live_ping_expires_when_stale_and_clears_on_failure() {
+        val fake = FakeCounters(UidCounters(1_000L, 1_000L))
+        var wall = 1_700_000_000_000L
+        var elapsed = 10_000L
+        val testClock = object : MetricsClock {
+            override fun wallMs(): Long = wall
+            override fun elapsedMs(): Long = elapsed
+        }
+        VpnMetricsStore.reset()
+        VpnMetricsStore.setCounterReaderForTests(fake)
+        VpnMetricsStore.setClockForTests(testClock)
+        try {
+            VpnMetricsStore.configureSession("s-ping", connectedAtMs = wall)
+            VpnMetricsStore.recordPing(47, expectedSessionId = "s-ping", wallMs = wall, elapsedMs = elapsed)
+
+            fake.value = UidCounters(3_000L, 2_000L)
+            wall += 1_000L
+            elapsed += 1_000L
+            val fresh = VpnMetricsStore.recordCounterSample(wall, expectedSessionId = "s-ping", elapsedNow = elapsed)!!
+            assertEquals(47, fresh.pingMs)
+            assertEquals(1_700_000_000_000L, fresh.pingSampledAtMs)
+            assertEquals(1_700_000_000_000L, fresh.connectedSinceMs)
+
+            // After PING_STALE_AFTER_MS without a fresh probe, ping expires to null.
+            wall += VpnMetricsStore.PING_STALE_AFTER_MS + 1_000L
+            elapsed += VpnMetricsStore.PING_STALE_AFTER_MS + 1_000L
+            fake.value = UidCounters(5_000L, 3_000L)
+            val expired = VpnMetricsStore.recordCounterSample(wall, expectedSessionId = "s-ping", elapsedNow = elapsed)!!
+            assertNull(expired.pingMs)
+            assertNull(expired.pingSampledAtMs)
+
+            // Recording null ping clears any cached ping immediately.
+            VpnMetricsStore.recordPing(62, expectedSessionId = "s-ping", wallMs = wall, elapsedMs = elapsed)
+            VpnMetricsStore.recordPing(null, expectedSessionId = "s-ping", wallMs = wall + 100L, elapsedMs = elapsed + 100L)
+            val cleared = VpnMetricsStore.recordCounterSample(wall + 1_000L, expectedSessionId = "s-ping", elapsedNow = elapsed + 1_000L)!!
+            assertNull(cleared.pingMs)
+        } finally {
+            VpnMetricsStore.reset()
+            VpnMetricsStore.setCounterReaderForTests(null)
+            VpnMetricsStore.setClockForTests(null)
+        }
+    }
+
+    @Test
+    fun monotonic_dt_survives_backward_wall_clock_jump() {
+        val fake = FakeCounters(UidCounters(0L, 0L))
+        VpnMetricsStore.reset()
+        VpnMetricsStore.setCounterReaderForTests(fake)
+        try {
+            VpnMetricsStore.configureSession("s-clock", connectedAtMs = 50_000L)
+            fake.value = UidCounters(1_000L, 500L)
+            VpnMetricsStore.recordCounterSample(now = 50_000L, expectedSessionId = "s-clock", elapsedNow = 10_000L)
+
+            // Wall clock jumps backwards by 20s (NTP step), but monotonic elapsed advances by 2s.
+            fake.value = UidCounters(5_000L, 1_500L)
+            val sample = VpnMetricsStore.recordCounterSample(now = 30_000L, expectedSessionId = "s-clock", elapsedNow = 12_000L)!!
+            assertEquals(2_000L, sample.rxBps)
+            assertEquals(500L, sample.txBps)
+        } finally {
+            VpnMetricsStore.reset()
+            VpnMetricsStore.setCounterReaderForTests(null)
+        }
+    }
 }

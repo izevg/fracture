@@ -13,6 +13,7 @@ import (
 
 	"fracture.local/relay/contract"
 	"fracture.local/relay/netenv"
+	"fracture.local/relay/registry"
 	"fracture.local/relay/session"
 )
 
@@ -21,7 +22,7 @@ func init() {
 }
 
 func main() {
-	os.Exit(runPipeServer(os.Stdin, os.Stdout, os.Stderr, session.NewManager()))
+	os.Exit(runPipeServer(os.Stdin, os.Stdout, os.Stderr, session.NewManager(registry.Default())))
 }
 
 type pipeEndpointGate struct {
@@ -199,8 +200,8 @@ func runPipeServer(stdin io.Reader, stdout io.Writer, stderr io.Writer, mgr *ses
 			if !writeLine(contract.HelloResponse{
 				Version:      contract.ContractVersion,
 				Kind:         contract.EventHello,
-				Providers:    []string{contract.ProviderVKTurn, contract.ProviderTelemostSFU},
-				Wires:        []int{contract.WireVersion, contract.VKCredentialsWireVersion},
+				Providers:    mgr.Registry().ActiveProviderIDs(),
+				Wires:        mgr.Registry().SupportedWires(),
 				TunSupported: false,
 			}) {
 				return 1

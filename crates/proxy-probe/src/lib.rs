@@ -16,7 +16,10 @@ use proxy_core::xray::connect::probe::{
     PROBE_CANDIDATE_TIMEOUT_MS, PROBE_CONCURRENCY, PROBE_FAST_PATH_BUDGET_MS, PROBE_RUN_BUDGET_MS,
 };
 
-pub use runner::{run_probe, run_serial_session_probe};
+pub use runner::{
+    probe_latency_ms, run_direct_benchmark_probe, run_probe, run_serial_benchmark_probe,
+    run_serial_session_probe,
+};
 pub use summary::summarize;
 
 /// Failure to set up a probe request (never a target outcome).

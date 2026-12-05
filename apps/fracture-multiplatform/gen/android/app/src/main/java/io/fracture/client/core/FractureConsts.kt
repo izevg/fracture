@@ -25,6 +25,10 @@ object FractureConsts {
     /** Stats/routing tag of the desktop mixed inbound. */
     const val MIXED_INBOUND_TAG = "mixed-in"
 
+    const val DIRECT_PATH_LABEL = "Direct"
+    const val ICE_SIGNALING_LABEL = "Сигнальный канал ICE"
+    const val WEBRTC_SIGNALING_LABEL = "Сигнальный канал WebRTC"
+
     /** Stats/routing tag of every tun inbound; read by [VpnMetricsStore]. */
     const val TUNNEL_INBOUND_TAG = "tun-in"
 

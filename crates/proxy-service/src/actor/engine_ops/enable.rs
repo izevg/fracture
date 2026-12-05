@@ -194,24 +194,54 @@ impl ServiceActor {
                 self.publish();
                 return Some(vec![IpcResponse::err(error)]);
             }
-            self.prepare_engine_start().await;
-            // Disconnect wins: no session starts after it (amend1 R6).
-            if self.connect_aborted() {
-                self.supervisor.desired_connected = false;
-                self.publish();
-                return Some(vec![IpcResponse::err(cancelled_error())]);
+            let force_relay = self.preferred_binding_id.is_some()
+                && self.state.strategy().mode() == ConnectionMode::Proxy;
+            if force_relay {
+                match self.try_relay().await {
+                    Ok(true) => {
+                        self.carousel.warning = None;
+                        self.carousel.egress_proven = true;
+                    }
+                    Ok(false) => {
+                        let error = ProxyError::new(
+                            IpcErrorKind::NotFound,
+                            "relay.binding_unavailable",
+                            "Selected relay path is not available for the active profile",
+                        );
+                        self.supervisor.desired_connected = false;
+                        self.state.last_error = Some(error.clone());
+                        self.publish();
+                        return Some(vec![IpcResponse::err(error)]);
+                    }
+                    Err(error) => {
+                        self.supervisor.desired_connected = false;
+                        if !self.connect_aborted() {
+                            self.state.last_error = Some(error.clone());
+                        }
+                        self.publish();
+                        return Some(vec![IpcResponse::err(error)]);
+                    }
+                }
+            } else {
+                self.prepare_engine_start().await;
+                // Disconnect wins: no session starts after it (amend1 R6).
+                if self.connect_aborted() {
+                    self.supervisor.desired_connected = false;
+                    self.publish();
+                    return Some(vec![IpcResponse::err(cancelled_error())]);
+                }
+                if let Err(error) = self
+                    .supervisor
+                    .start_child(&mut self.state.xray_engine)
+                    .await
+                {
+                    let proxy_error = engine_error(error);
+                    self.state.last_error = Some(proxy_error.clone());
+                    self.publish();
+                    return Some(vec![IpcResponse::err(proxy_error)]);
+                }
+                self.sync_exit_watch();
             }
-            if let Err(error) = self
-                .supervisor
-                .start_child(&mut self.state.xray_engine)
-                .await
-            {
-                let proxy_error = engine_error(error);
-                self.state.last_error = Some(proxy_error.clone());
-                self.publish();
-                return Some(vec![IpcResponse::err(proxy_error)]);
-            }
-            self.sync_exit_watch();
         }
         self.supervisor.state = crate::runtime::supervisor::EngineState::Starting;
 
@@ -326,7 +356,27 @@ impl ServiceActor {
                     .relay
                     .as_ref()
                     .map(|session| session.tag.clone())
-                    .or_else(|| refresh_active_outbound(&self.state.xray_config_path));
+                    .or_else(|| {
+                        refresh_active_outbound(
+                            &self.state.xray_config_path,
+                            self.state.config.selected_profile_tag.as_deref(),
+                        )
+                    });
+                crate::telemetry::sampler::begin_session(
+                    uuid::Uuid::new_v4().to_string(),
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                let active_path = match self.relay.as_ref() {
+                    Some(session) => (
+                        session.binding_id.clone(),
+                        proxy_core::telemetry::paths::TransportPathKind::from(session.provider),
+                    ),
+                    None => (
+                        crate::telemetry::paths::DIRECT_PATH_ID.to_string(),
+                        proxy_core::telemetry::paths::TransportPathKind::Direct,
+                    ),
+                };
+                crate::telemetry::paths::set_active_path(Some(active_path));
                 self.enable_started_at = None;
                 // Publish before replying: the caller reads status right after the reply.
                 self.publish();
@@ -564,6 +614,7 @@ impl ServiceActor {
         &mut self,
         requested: Option<ConnectionMode>,
         allow_relay_fallback: bool,
+        preferred_binding_id: Option<String>,
         abort_gen: u64,
         reply: tokio::sync::oneshot::Sender<Vec<IpcResponse>>,
         peer: &proxy_ipc::PeerIdentity,
@@ -597,6 +648,7 @@ impl ServiceActor {
             return;
         }
         self.allow_relay_fallback = allow_relay_fallback;
+        self.preferred_binding_id = preferred_binding_id;
         self.carousel.begin_session();
         if let Some(previous) = self.enable_reply.replace(reply) {
             let _ = previous.send(vec![IpcResponse::err(ProxyError::new(

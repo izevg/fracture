@@ -1,5 +1,6 @@
 //! In-memory ring buffer for service logs and optional Xray error-log tailing.
 
+use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -25,10 +26,12 @@ static GLOBAL_BUFFER: OnceLock<LogBuffer> = OnceLock::new();
 /// Thread-safe ring buffer of sanitized log events.
 pub struct LogBuffer {
     inner: Mutex<LogBufferInner>,
+    /// Serializes on-disk Xray log tailing without holding `inner` across file I/O.
+    xray_io_lock: Mutex<()>,
 }
 
 struct LogBufferInner {
-    events: Vec<LogEvent>,
+    events: VecDeque<LogEvent>,
     next_id: u64,
     /// Byte offset for incremental ingestion of the on-disk Xray error log.
     xray_file_byte_offset: u64,
@@ -38,16 +41,17 @@ impl LogBuffer {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(LogBufferInner {
-                events: Vec::with_capacity(MAX_BUFFER_EVENTS),
+                events: VecDeque::with_capacity(MAX_BUFFER_EVENTS),
                 next_id: 1,
                 xray_file_byte_offset: 0,
             }),
+            xray_io_lock: Mutex::new(()),
         }
     }
 
     pub fn append(&self, level: LogLevel, source: LogSource, raw_message: &str) -> u64 {
         let message = redact_log_message(raw_message);
-        let mut guard = self.inner.lock().expect("log buffer mutex");
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let id = guard.next_id;
         guard.next_id = guard.next_id.saturating_add(1);
 
@@ -60,16 +64,23 @@ impl LogBuffer {
         };
 
         if guard.events.len() >= MAX_BUFFER_EVENTS {
-            guard.events.remove(0);
+            guard.events.pop_front();
         }
-        guard.events.push(event);
+        guard.events.push_back(event);
         id
     }
 
     pub fn tail(&self, request: LogTailRequest) -> LogTailResponse {
-        let guard = self.inner.lock().expect("log buffer mutex");
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let limit = request.limit.clamp(1, 500) as usize;
-        let after_id = request.after_id.unwrap_or(0);
+        let requested_after = request.after_id.unwrap_or(0);
+        // If the daemon restarted and IDs reset below the client's cursor, recover from 0.
+        let latest_id = guard.events.back().map_or(0, |event| event.id);
+        let after_id = if requested_after > latest_id {
+            0
+        } else {
+            requested_after
+        };
 
         let filtered: Vec<LogEvent> = guard
             .events
@@ -92,9 +103,9 @@ impl LogBuffer {
 
     /// Appends new lines from the on-disk Xray error log into the ring buffer.
     ///
-    /// Uses a single monotonic id space so IPC cursors stay valid across service and Xray events.
+    /// Performs all file I/O outside `self.inner` so async tracing callers never block on disk I/O.
     pub fn ingest_xray_file(&self, path: &Path) {
-        let mut guard = self.inner.lock().expect("log buffer mutex");
+        let _io_guard = self.xray_io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut file = match fs::File::open(path) {
             Ok(file) => file,
             Err(_) => return,
@@ -105,65 +116,67 @@ impl LogBuffer {
             Err(_) => return,
         };
 
-        if file_len < guard.xray_file_byte_offset {
-            guard.xray_file_byte_offset = 0;
-        }
+        let start_offset = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if file_len < guard.xray_file_byte_offset {
+                guard.xray_file_byte_offset = 0;
+            }
+            if guard.xray_file_byte_offset >= file_len {
+                return;
+            }
+            guard.xray_file_byte_offset
+        };
 
-        if guard.xray_file_byte_offset >= file_len {
+        if file.seek(SeekFrom::Start(start_offset)).is_err() {
             return;
         }
 
-        if file
-            .seek(SeekFrom::Start(guard.xray_file_byte_offset))
-            .is_err()
-        {
-            return;
-        }
-
-        let unread = file_len.saturating_sub(guard.xray_file_byte_offset);
-        let mut reader = file.take(unread.min(MAX_INGEST_BYTES));
+        let unread = file_len.saturating_sub(start_offset);
+        let read_cap = unread.min(MAX_INGEST_BYTES);
+        let mut reader = file.take(read_cap);
         let mut chunk = Vec::new();
         if reader.read_to_end(&mut chunk).is_err() || chunk.is_empty() {
             return;
         }
 
-        let Some(consumed) = chunk
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map(|index| index + 1)
-        else {
-            return;
+        // Consume up to the last newline; if a single line exceeds MAX_INGEST_BYTES without '\n',
+        // consume the whole chunk so ingestion never wedges permanently.
+        let consumed = match chunk.iter().rposition(|byte| *byte == b'\n') {
+            Some(index) => index + 1,
+            None if (chunk.len() as u64) >= MAX_INGEST_BYTES => chunk.len(),
+            None => return,
         };
         let chunk_str = String::from_utf8_lossy(&chunk[..consumed]);
+        let parsed: Vec<(LogLevel, String)> = chunk_str
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| (infer_log_level(line), redact_log_message(line)))
+            .collect();
 
-        for line in chunk_str.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-
+        let now_ms = Utc::now().timestamp_millis();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (level, message) in parsed {
             let id = guard.next_id;
             guard.next_id = guard.next_id.saturating_add(1);
-
             let event = LogEvent {
                 id,
-                timestamp_ms: Utc::now().timestamp_millis(),
-                level: infer_log_level(line),
+                timestamp_ms: now_ms,
+                level,
                 source: LogSource::Xray,
-                message: redact_log_message(line),
+                message,
             };
-
             if guard.events.len() >= MAX_BUFFER_EVENTS {
-                guard.events.remove(0);
+                guard.events.pop_front();
             }
-            guard.events.push(event);
+            guard.events.push_back(event);
         }
-
-        guard.xray_file_byte_offset = guard.xray_file_byte_offset.saturating_add(consumed as u64);
+        guard.xray_file_byte_offset = start_offset.saturating_add(consumed as u64);
     }
 
-    /// Resets the tracked byte offset for Xray error log ingestion (e.g. on engine restart).
+    /// Resets the tracked byte offset for Xray error log ingestion (call only after truncating/rotating the file).
+    #[allow(dead_code)]
     pub fn reset_xray_file_offset(&self) {
-        let mut guard = self.inner.lock().expect("log buffer mutex");
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.xray_file_byte_offset = 0;
     }
 }
@@ -400,5 +413,41 @@ mod tests {
             .events
             .iter()
             .any(|event| event.message.contains("line-0799")));
+    }
+
+    #[test]
+    fn tail_recovers_when_client_cursor_exceeds_restarted_buffer_id() {
+        let buffer = LogBuffer::new();
+        buffer.append(LogLevel::Info, LogSource::Service, "after restart");
+
+        let response = buffer.tail(LogTailRequest {
+            after_id: Some(450),
+            limit: 20,
+            sources: None,
+            levels: None,
+        });
+        assert_eq!(response.events.len(), 1);
+        assert_eq!(response.events[0].id, 1);
+        assert_eq!(response.next_cursor, Some(1));
+    }
+
+    #[test]
+    fn ingest_xray_file_does_not_wedge_on_overlong_line_without_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("xray-error.log");
+        let overlong = "A".repeat((MAX_INGEST_BYTES as usize) + 128);
+        fs::write(&path, format!("{overlong}\n[Warn] after-long\n")).unwrap();
+
+        let buffer = LogBuffer::new();
+        buffer.ingest_xray_file(&path);
+        buffer.ingest_xray_file(&path);
+
+        let all = buffer.tail(LogTailRequest {
+            after_id: None,
+            limit: 50,
+            sources: Some(vec![LogSource::Xray]),
+            levels: None,
+        });
+        assert!(all.events.iter().any(|e| e.message.contains("after-long")));
     }
 }

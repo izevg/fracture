@@ -22,20 +22,31 @@ pub enum MetricsSource {
 }
 
 /// Point-in-time runtime metrics exposed to the UI via IPC.
+///
+/// Throughput rates `rx_bps` and `tx_bps` are in **bytes/second** (kept under their
+/// original wire field names for backward compatibility; UI converts `bytes/s * 8` for
+/// bitrates).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RuntimeMetricsSnapshot {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ping_ms: Option<u32>,
+    /// Unix epoch milliseconds when `ping_ms` was last freshly measured.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub ping_sampled_at: Option<i64>,
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub rx_bytes_total: u64,
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub tx_bytes_total: u64,
+    /// Download rate in bytes/second.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(type = "number | null"))]
     pub rx_bps: Option<u64>,
+    /// Upload rate in bytes/second.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(type = "number | null"))]
@@ -44,6 +55,20 @@ pub struct RuntimeMetricsSnapshot {
     pub sampled_at: i64,
     pub source: MetricsSource,
     pub stale: bool,
+    /// Unix epoch milliseconds when the current active session connected.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub connected_since: Option<i64>,
+    /// Unique identifier for the current connection/telemetry session.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Monotonic sample counter within `session_id`.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub seq: Option<u64>,
 }
 
 /// Android `vpnMetricsSample` plugin payload (RuntimeMetricsSnapshot + session tags).
@@ -54,6 +79,10 @@ pub struct AndroidVpnMetricsSample {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ping_ms: Option<u32>,
     #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub ping_sampled_at: Option<i64>,
+    #[serde(default)]
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub rx_bytes_total: u64,
     #[serde(default)]
@@ -74,6 +103,10 @@ pub struct AndroidVpnMetricsSample {
     pub source: MetricsSource,
     #[serde(default)]
     pub stale: bool,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub connected_since: Option<i64>,
     #[serde(default)]
     pub session_id: String,
     #[serde(default)]
@@ -90,6 +123,9 @@ pub const BACKGROUND_SAMPLE_INTERVAL_MS: u64 = 20_000;
 /// Samples older than this threshold are considered stale for display.
 pub const STALE_AFTER_MS: u64 = 15_000;
 
+/// Ping measurements older than this threshold are expired instead of shown as live.
+pub const PING_STALE_AFTER_MS: u64 = 35_000;
+
 /// Bounded ring capacity for downsampling history.
 pub const METRICS_RING_CAPACITY: usize = 60;
 
@@ -97,6 +133,12 @@ pub const METRICS_RING_CAPACITY: usize = 60;
 pub fn is_stale(sampled_at_ms: i64, now_ms: i64) -> bool {
     let age_ms = now_ms.saturating_sub(sampled_at_ms);
     u64::try_from(age_ms).is_ok_and(|age| age > STALE_AFTER_MS)
+}
+
+/// Returns whether a ping measurement timestamp is older than [`PING_STALE_AFTER_MS`].
+pub fn is_ping_stale(ping_sampled_at_ms: i64, now_ms: i64) -> bool {
+    let age_ms = now_ms.saturating_sub(ping_sampled_at_ms);
+    u64::try_from(age_ms).is_ok_and(|age| age > PING_STALE_AFTER_MS)
 }
 
 /// Computes bytes-per-second from a byte delta over a time window.
@@ -156,6 +198,7 @@ mod tests {
     fn runtime_metrics_snapshot_serde_roundtrip() {
         let snapshot = RuntimeMetricsSnapshot {
             ping_ms: Some(42),
+            ping_sampled_at: Some(1_700_000_000_000),
             rx_bytes_total: 1_024,
             tx_bytes_total: 512,
             rx_bps: Some(1_000),
@@ -163,10 +206,26 @@ mod tests {
             sampled_at: 1_700_000_000_000,
             source: MetricsSource::XrayStats,
             stale: false,
+            connected_since: Some(1_699_999_900_000),
+            session_id: Some("sess-1".to_string()),
+            seq: Some(3),
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let decoded: RuntimeMetricsSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn runtime_metrics_snapshot_legacy_json_loads_with_none_extensions() {
+        let decoded: RuntimeMetricsSnapshot = serde_json::from_str(
+            r#"{"ping_ms":25,"rx_bytes_total":10,"tx_bytes_total":4,"sampled_at":1,"source":"xray_stats","stale":false}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded.ping_ms, Some(25));
+        assert_eq!(decoded.ping_sampled_at, None);
+        assert_eq!(decoded.connected_since, None);
+        assert_eq!(decoded.session_id, None);
+        assert_eq!(decoded.seq, None);
     }
 
     #[test]

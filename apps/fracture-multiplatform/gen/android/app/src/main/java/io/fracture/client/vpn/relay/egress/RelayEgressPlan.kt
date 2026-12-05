@@ -3,6 +3,7 @@ package io.fracture.client.vpn.relay.egress
 import io.fracture.client.core.FractureConsts
 import io.fracture.client.core.RelayEgressTarget
 import io.fracture.client.core.XraySessionSpec
+import io.fracture.client.vpn.telemetry.TunnelPingEndpoint
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -24,6 +25,24 @@ internal class RelayEgressPlan private constructor(
     val runtimeSpec: XraySessionSpec,
     private val probes: List<Probe>,
 ) {
+    @Volatile
+    var lastVerifiedPingMs: Int? = null
+        private set
+
+    fun primaryPingEndpoint(): TunnelPingEndpoint? {
+        val chosen = probes.firstOrNull { it.target.host.contains("gstatic") }
+            ?: probes.firstOrNull()
+            ?: return null
+        val path = chosen.target.rawPath.ifEmpty { "/" } +
+            (chosen.target.rawQuery?.let { "?$it" } ?: "")
+        return TunnelPingEndpoint(
+            host = chosen.target.host,
+            path = path,
+            port = chosen.port,
+            expectedStatus = chosen.expectedStatus,
+        )
+    }
+
     fun verify(isCurrent: () -> Boolean): Boolean {
         val budget = runtimeSpec.relayEgressBudget
         val total = TimeUnit.MILLISECONDS.toNanos(effectiveTotalMs(runtimeSpec))
@@ -33,31 +52,36 @@ internal class RelayEgressPlan private constructor(
         for (probe in probes) {
             if (!isCurrent() || remainingMillis(deadline) == 0) return false
             val probeDeadline = minOf(deadline, System.nanoTime() + perTarget)
-            if (probe.responds(probeDeadline)) return isCurrent()
+            val measuredRtt = probe.measureResponse(probeDeadline)
+            if (measuredRtt != null) {
+                lastVerifiedPingMs = measuredRtt
+                return isCurrent()
+            }
         }
         return false
     }
 
     private data class Probe(val target: URI, val expectedStatus: Int?, val port: Int) {
-        fun responds(deadline: Long): Boolean {
+        fun measureResponse(deadline: Long): Int? {
             return try {
                 Socket().use { raw ->
                     raw.connect(
                         InetSocketAddress(FractureConsts.LOOPBACK_HOST, port),
-                        remainingMillis(deadline).takeIf { it > 0 } ?: return false,
+                        remainingMillis(deadline).takeIf { it > 0 } ?: return null,
                     )
                     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
                     val secure = factory.createSocket(raw, target.host, 443, true) as SSLSocket
                     secure.use { tls ->
-                        tls.soTimeout = remainingMillis(deadline).takeIf { it > 0 } ?: return false
+                        tls.soTimeout = remainingMillis(deadline).takeIf { it > 0 } ?: return null
                         tls.sslParameters = tls.sslParameters.apply {
                             endpointIdentificationAlgorithm = "HTTPS"
                         }
                         tls.startHandshake()
-                        if (remainingMillis(deadline) == 0) return false
+                        if (remainingMillis(deadline) == 0) return null
 
                         val resource = target.rawPath.ifEmpty { "/" } +
                             (target.rawQuery?.let { "?$it" } ?: "")
+                        val requestStart = System.nanoTime()
                         tls.outputStream.apply {
                             write(
                                 ("GET $resource HTTP/1.1\r\nHost: ${target.host}\r\n" +
@@ -68,22 +92,25 @@ internal class RelayEgressPlan private constructor(
                         val line = StringBuilder()
                         val input = tls.inputStream
                         repeat(128) {
-                            tls.soTimeout = remainingMillis(deadline).takeIf { it > 0 } ?: return false
+                            tls.soTimeout = remainingMillis(deadline).takeIf { it > 0 } ?: return null
                             val next = input.read()
-                            if (next == -1) return false
+                            if (next == -1) return null
                             if (next == '\n'.code) {
                                 val status = HTTP_STATUS.matchEntire(line.toString().trimEnd('\r'))
-                                    ?.groupValues?.get(1)?.toInt() ?: return false
-                                return status == expectedStatus ||
+                                    ?.groupValues?.get(1)?.toInt() ?: return null
+                                val ok = status == expectedStatus ||
                                     (expectedStatus == null && status in 200..599)
+                                if (!ok) return null
+                                val rttMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestStart)
+                                return rttMs.coerceAtLeast(1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                             }
                             line.append(next.toChar())
                         }
-                        false
+                        null
                     }
                 }
             } catch (_: IOException) {
-                false
+                null
             }
         }
     }

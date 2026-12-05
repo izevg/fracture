@@ -4,6 +4,7 @@ pub mod connect;
 pub mod error;
 pub mod ipc;
 pub mod ops;
+pub mod relay_auth;
 pub mod runtime;
 pub mod state;
 pub mod strategy;

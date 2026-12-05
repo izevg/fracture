@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"fracture.local/relay/contract"
+	"fracture.local/relay/registry"
 	"fracture.local/relay/session"
 )
 
@@ -28,7 +29,7 @@ var (
 
 func manager() *session.Manager {
 	defaultOnce.Do(func() {
-		defaultManager = session.NewManager()
+		defaultManager = session.NewManager(registry.Default())
 	})
 	return defaultManager
 }

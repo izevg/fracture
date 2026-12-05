@@ -11,12 +11,16 @@ import type { WhitelistEntry } from "./WhitelistEntry";
 /**
  * Whitelisted commands the tray may send to the service.
  */
-export type IpcCommand =  { "command": "get_status" } | { "command": "get_metrics" } | { "command": "enable_proxy" } | { "command": "disable_proxy" } | { "command": "connect", mode: ConnectionMode | null,
+export type IpcCommand =  { "command": "get_status" } | { "command": "get_metrics" } | { "command": "get_metrics_history" } | { "command": "get_transport_paths", allow_relay_fallback?: boolean, } | { "command": "compare_transport_paths", allow_relay_fallback?: boolean, } | { "command": "enable_proxy" } | { "command": "disable_proxy" } | { "command": "connect", mode: ConnectionMode | null,
 /**
  * Permit a relay only if this attempt's direct connection fails.
  */
-allow_relay_fallback?: boolean, } | { "command": "disconnect" } | { "command": "restart_engine" } | { "command": "install_subscription", source: SubscriptionSource, } | { "command": "update_subscription" } | { "command": "delete_subscription" } | { "command": "get_config" } | { "command": "save_config", config: AppConfig, } | { "command": "get_rules" } | { "command": "save_rules", whitelist: Array<WhitelistEntry>, bypass: Array<BypassEntry>, } | { "command": "preview_xray_config",
+allow_relay_fallback?: boolean,
+/**
+ * Force a specific relay binding ID (e.g. `vk-turn-fvds1`) instead of Direct.
+ */
+preferred_binding_id?: string, } | { "command": "disconnect" } | { "command": "restart_engine" } | { "command": "install_subscription", source: SubscriptionSource, } | { "command": "update_subscription" } | { "command": "delete_subscription" } | { "command": "get_config" } | { "command": "save_config", config: AppConfig, } | { "command": "get_rules" } | { "command": "save_rules", whitelist: Array<WhitelistEntry>, bypass: Array<BypassEntry>, } | { "command": "preview_xray_config",
 /**
  * When set, preview uses this draft tuning instead of persisted config.
  */
-transport_tuning: TransportTuningConfig | null, } | { "command": "select_profile", tag: string, } | { "command": "tail_logs", after_id: number | null, limit: number | null, sources: Array<LogSource> | null, levels: Array<LogLevel> | null, };
+transport_tuning: TransportTuningConfig | null, } | { "command": "select_profile", tag: string, } | { "command": "tail_logs", after_id: number | null, limit: number | null, sources: Array<LogSource> | null, levels: Array<LogLevel> | null, } | { "command": "get_vk_auth_status" } | { "command": "save_vk_auth_token", access_token: string, user_id?: string, expires_in_secs?: number, } | { "command": "clear_vk_auth_token" } | { "command": "test_vk_turn_credentials" };

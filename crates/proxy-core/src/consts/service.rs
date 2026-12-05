@@ -32,6 +32,9 @@ pub const FALLBACK_SOCKET_PATH: &str = "/tmp/fracture.sock";
 /// Windows named pipe of the service IPC endpoint.
 pub const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\Fracture";
 
+/// Service Control Manager name used by the Windows installer.
+pub const WINDOWS_SERVICE_NAME: &str = "FractureService";
+
 /// Product directory name on Windows (`%ProgramData%\Fracture`, `Program Files`).
 pub const PRODUCT_DIR_WINDOWS: &str = "Fracture";
 

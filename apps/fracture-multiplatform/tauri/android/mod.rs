@@ -4,6 +4,8 @@
 #[cfg_attr(not(mobile), allow(dead_code))]
 pub mod logger;
 #[cfg(mobile)]
+pub mod relay_auth;
+#[cfg(mobile)]
 pub mod settings_plugin;
 #[cfg(target_os = "android")]
 pub mod update;

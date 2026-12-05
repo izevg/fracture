@@ -28,6 +28,7 @@ fn failed(target: &ProbeTarget, kind: ProbeErrorKind, started: Instant) -> Targe
         status: None,
         bytes: 0,
         elapsed_ms: elapsed_ms(started),
+        transfer_ms: None,
         error_kind: Some(kind),
     }
 }
@@ -109,9 +110,16 @@ pub(crate) async fn probe_target(client: &reqwest::Client, target: &ProbeTarget)
             ..failed(target, ProbeErrorKind::HttpStatus, started)
         };
     }
-    let (bytes, error_kind) = match (target.kind, target.min_bytes) {
-        (ProbeTargetKind::Bulk, Some(min)) => read_at_least(response, min).await,
-        _ => (0, None),
+    let (bytes, transfer_ms, error_kind) = match (target.kind, target.min_bytes) {
+        (ProbeTargetKind::Bulk, Some(min)) => {
+            let transfer_started = Instant::now();
+            let (bytes, error_kind) = read_at_least(response, min).await;
+            let body_ms = error_kind
+                .is_none()
+                .then(|| elapsed_ms(transfer_started).max(1));
+            (bytes, body_ms, error_kind)
+        }
+        _ => (0, None, None),
     };
     TargetResult {
         url: target.url.to_string(),
@@ -119,8 +127,55 @@ pub(crate) async fn probe_target(client: &reqwest::Client, target: &ProbeTarget)
         status: Some(status),
         bytes,
         elapsed_ms: elapsed_ms(started),
+        transfer_ms,
         error_kind,
     }
+}
+
+/// Streams a sustained bulk download for throughput measurement, stopping cleanly
+/// once either `max_bytes` arrived or `stream_budget` elapsed after response headers.
+pub(crate) async fn probe_bulk_sustained(
+    client: &reqwest::Client,
+    url: &'static str,
+    max_bytes: u64,
+    min_bytes: u64,
+    stream_budget: Duration,
+) -> Option<TargetResult> {
+    let started = Instant::now();
+    let mut response = client.get(url).send().await.ok()?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return None;
+    }
+    let transfer_started = Instant::now();
+    let deadline = tokio::time::Instant::now() + stream_budget;
+    let mut total: u64 = 0;
+    loop {
+        match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                total = total.saturating_add(chunk.len() as u64);
+                if total >= max_bytes {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) => return None,
+            Err(_) => break,
+        }
+    }
+    if total < min_bytes {
+        return None;
+    }
+    let body_ms = elapsed_ms(transfer_started).max(1);
+    Some(TargetResult {
+        url: url.to_string(),
+        ok: true,
+        status: Some(status),
+        bytes: total,
+        elapsed_ms: elapsed_ms(started),
+        transfer_ms: Some(body_ms),
+        error_kind: None,
+    })
 }
 
 /// Streams the body until `min` bytes arrived. A stall maps to `ReadTimeout`

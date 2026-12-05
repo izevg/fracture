@@ -11,6 +11,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/shared/ui/form/select";
+import { useBackStackSheet } from "@/features/navigation";
 import { actionableUnavailableCopy, friendlyServiceError } from "@/shared/copy/emptyStates";
 import {
   getTuningPresetStates,
@@ -111,6 +112,8 @@ export function TransportTuningPanel({
   capabilities?: SubscriptionCapabilities | null;
 }) {
   const [previewJson, setPreviewJson] = useState<string | null>(null);
+  const [selectOpen, setSelectOpen] = useState(false);
+  useBackStackSheet(selectOpen, () => setSelectOpen(false));
 
   const presetStates = useMemo(
     () => getTuningPresetStates(capabilities),
@@ -166,6 +169,8 @@ export function TransportTuningPanel({
           <div className="space-y-2">
             <Label>Пресет</Label>
             <Select
+              open={selectOpen}
+              onOpenChange={setSelectOpen}
               value={selectValue}
               onValueChange={(v) =>
                 onChange({
@@ -231,7 +236,7 @@ export function TransportTuningPanel({
                 onChange={(e) =>
                   onChange({ ...tuning, custom_overlay: e.target.value })
                 }
-                placeholder='{"tcpFastOpen":true}'
+                placeholder='{"sockopt":{"tcpFastOpen":true}}'
               />
               <PowerUserDetails>
                 <p>

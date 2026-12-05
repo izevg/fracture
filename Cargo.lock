@@ -923,6 +923,7 @@ dependencies = [
  "android_logger",
  "base64 0.22.1",
  "block2",
+ "chrono",
  "jni",
  "libc",
  "log",
@@ -935,6 +936,7 @@ dependencies = [
  "proxy-ipc",
  "proxy-os",
  "proxy-probe",
+ "relay-auth",
  "reqwest 0.12.28",
  "rustix",
  "semver",
@@ -947,6 +949,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2751,6 +2754,7 @@ dependencies = [
  "proxy-os",
  "proxy-probe",
  "proxy-service",
+ "relay-auth",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2763,6 +2767,7 @@ dependencies = [
  "uuid",
  "windows",
  "windows-service",
+ "zeroize",
 ]
 
 [[package]]
@@ -2959,6 +2964,23 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "relay-auth"
+version = "1.1.0"
+dependencies = [
+ "chrono",
+ "proxy-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "relay-publisher"

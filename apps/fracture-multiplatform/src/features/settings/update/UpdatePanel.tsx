@@ -11,6 +11,7 @@ import {
 import type { DesktopUpdate, DesktopUpdateError } from "@/types";
 
 import { ReleaseNotes } from "./ReleaseNotes";
+import { isUpdateError, updateErrorCopy } from "./views/updateErrorCopy";
 
 type Offer = Extract<DesktopUpdate, { status: "available" }>;
 type State =
@@ -26,21 +27,6 @@ type Event =
   | { type: "install"; offer: Offer }
   | { type: "installed" }
   | { type: "error"; error: DesktopUpdateError };
-
-const errorMessage = {
-  busy: "Другая операция обновления ещё выполняется.",
-  preferences: "Не удалось сохранить настройки обновления.",
-  network: "Не удалось получить релиз с GitHub. Попробуйте ещё раз.",
-  invalid_release: "В релизе GitHub указаны некорректные данные.",
-  invalid_signature: "Подпись списка файлов релиза не прошла проверку.",
-  invalid_asset: "Файл обновления не прошёл проверку.",
-  release_changed: "Версия или способ установки изменились. Проверьте обновления ещё раз.",
-  disconnect_first: "Пакет проверен. Отключите Fracture, оставив его сервис запущенным, и повторите установку.",
-  disconnect_failed: "Не удалось отключить Fracture. Отключите соединение и повторите установку.",
-  permission_required: "Разрешите Fracture устанавливать приложения из этого источника в настройках Android, затем повторите установку.",
-  service_update_required: "Сначала установите системный сервис этой версии из DEB или RPM, затем обновите AppImage.",
-  install_failed: "Не удалось установить обновление. Проверьте разрешения и попробуйте ещё раз.",
-} satisfies Record<DesktopUpdateError, string>;
 
 const stagedAfterError: Partial<Record<DesktopUpdateError, boolean>> = {
   disconnect_first: true,
@@ -70,10 +56,6 @@ function reduce(state: State, event: Event): State {
         } : undefined,
       };
   }
-}
-
-function isUpdateError(error: unknown): error is DesktopUpdateError {
-  return typeof error === "string" && Object.hasOwn(errorMessage, error);
 }
 
 export function UpdatePanel({
@@ -185,7 +167,7 @@ export function UpdatePanel({
           <p>{state.offer.staged ? "Передаём обновление установщику…" : "Скачиваем и проверяем обновление…"}</p>
         ) : null}
         {state.status === "installed" ? <p>Обновление передано установщику.</p> : null}
-        {state.status === "error" ? <p>{errorMessage[state.error]}</p> : null}
+        {state.status === "error" ? <p>{updateErrorCopy(state.error, isAndroid)}</p> : null}
       </div>
       {offer ? (
         <div className="mt-3 space-y-2">

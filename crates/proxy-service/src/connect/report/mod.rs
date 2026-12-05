@@ -86,6 +86,7 @@ mod tests {
                     status: None,
                     bytes: 0,
                     elapsed_ms: 6000,
+                    transfer_ms: None,
                     error_kind: Some(proxy_core::xray::connect::ProbeErrorKind::ReadTimeout),
                 }],
             },
@@ -118,6 +119,7 @@ mod tests {
                 status: Some(200),
                 bytes: 262_144,
                 elapsed_ms: 900,
+                transfer_ms: None,
                 error_kind: None,
             }],
         };

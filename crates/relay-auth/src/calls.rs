@@ -1,0 +1,823 @@
+//! Authenticated VK Calls TURN credential issuer.
+//!
+//! Protocol sequence (account-authenticated, no anonymous call links):
+//! 1. `POST https://api.vk.ru/method/messages.getCallToken?v=5.285&client_id=6287487`
+//! 2. `POST <ok_api>/fb.do` `method=auth.anonymLogin` (with `auth_token: call_token`)
+//! 3. `POST <ok_api>/fb.do` `method=system.getInfo`
+//! 4. `POST <ok_api>/fb.do` `method=vchat.startConversation`
+//! 5. Fresh `open_account_session` + `POST <ok_api>/fb.do` `method=vchat.getConversationParams`
+//! 6. Parse `turn_server` (`urls`, `username`, `credential`) -> `IssuedVkTurnCredentials`
+//! 7. On cleanup: `vchat.hangupConversation` + `calls.forceFinish`
+
+use std::{fmt, net::Ipv6Addr, time::Duration};
+
+use proxy_core::relay::VkTurnCredentials;
+use reqwest::{redirect::Policy, Client};
+use serde_json::Value;
+use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::VkAuthError;
+
+const VK_API_VERSION: &str = "5.285";
+const VK_APP_ID: u64 = 6287487;
+const OK_APPLICATION_KEY: &str = "CGMMEJLGDIHBABABA";
+const DEFAULT_OK_API: &str = "https://calls.okcdn.ru/fb.do";
+const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const DEFAULT_TURN_TTL_SECS: i64 = 3600;
+const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// TURN credentials returned by VK Calls `vchat.getConversationParams`.
+#[derive(Clone)]
+pub struct IssuedVkTurnCredentials {
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+    /// Raw TURN URIs (`turn:...` / `turns:...`) in server order.
+    uris: Vec<String>,
+    /// Extracted `host:port` endpoints suitable for Turnable `ExplicitTURN`.
+    host_ports: Vec<String>,
+    /// Preferred UDP `host:port` (first `turn:` entry, falling back to first `turns:`).
+    primary_address: String,
+    ttl_secs: i64,
+}
+
+impl fmt::Debug for IssuedVkTurnCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedVkTurnCredentials")
+            .field("server_count", &self.host_ports.len())
+            .field("ttl_secs", &self.ttl_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IssuedVkTurnCredentials {
+    pub fn primary_address(&self) -> &str {
+        &self.primary_address
+    }
+
+    pub fn host_ports(&self) -> &[String] {
+        &self.host_ports
+    }
+
+    pub fn uris(&self) -> &[String] {
+        &self.uris
+    }
+
+    pub fn server_count(&self) -> usize {
+        self.host_ports.len()
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+
+    pub fn ttl_secs(&self) -> i64 {
+        self.ttl_secs
+    }
+
+    /// Converts into `proxy_core::relay::VkTurnCredentials` for wire-2 `ExplicitTURN`.
+    pub fn to_relay_credentials(&self, now_unix: i64) -> VkTurnCredentials {
+        VkTurnCredentials {
+            address: self.primary_address.clone(),
+            username: self.username.as_str().to_owned(),
+            password: self.password.as_str().to_owned(),
+            expires_at: now_unix.saturating_add(self.ttl_secs),
+        }
+    }
+}
+
+/// Handle to a VK Calls room started by the authenticated user.
+///
+/// Call [`ActiveVkCall::finish`] when the relay session ends to hang up the creator
+/// session and finish the call cleanly.
+pub struct ActiveVkCall {
+    api_url: String,
+    creator_session_key: Zeroizing<String>,
+    access_token: Zeroizing<String>,
+    conversation_id: String,
+}
+
+impl fmt::Debug for ActiveVkCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveVkCall")
+            .field("api_url", &self.api_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ActiveVkCall {
+    /// Best-effort cleanup: hangs up the creator on OK Calls and finishes the VK call.
+    pub async fn finish(self, client: &VkCallsClient) {
+        let _ = client
+            .hangup(
+                &self.api_url,
+                &self.creator_session_key,
+                &self.conversation_id,
+            )
+            .await;
+        let _ = client
+            .force_finish_call(&self.access_token, &self.conversation_id)
+            .await;
+    }
+}
+
+struct ApiSession {
+    api_url: String,
+    session_key: Zeroizing<String>,
+}
+
+/// Async client for authenticated VK Calls session bootstrap and TURN issuance.
+#[derive(Clone)]
+pub struct VkCallsClient {
+    http: Client,
+}
+
+impl VkCallsClient {
+    pub fn new() -> Result<Self, VkAuthError> {
+        let http = Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(Policy::limited(5))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .user_agent(CHROME_USER_AGENT)
+            .build()
+            .map_err(|_| VkAuthError::Network)?;
+        Ok(Self { http })
+    }
+
+    /// Creates a VK Calls room from the authenticated user account and issues
+    /// fresh TURN credentials via an independent account Calls session.
+    ///
+    /// Returns both the credentials and an [`ActiveVkCall`] handle so the caller can
+    /// keep the call alive for the lifetime of the relay session and clean it up on stop.
+    pub async fn start_and_acquire_turn(
+        &self,
+        access_token: &str,
+    ) -> Result<(IssuedVkTurnCredentials, ActiveVkCall), VkAuthError> {
+        let token = access_token.trim();
+        if token.is_empty() {
+            return Err(VkAuthError::MissingToken);
+        }
+
+        let creator_device_id = Uuid::new_v4().to_string();
+        let creator = self.open_account_session(token, &creator_device_id).await?;
+
+        self.verify_system_info(&creator).await?;
+
+        let conversation_id = Uuid::new_v4().to_string();
+        self.start_conversation(&creator, &conversation_id).await?;
+
+        let active_call = ActiveVkCall {
+            api_url: creator.api_url.clone(),
+            creator_session_key: creator.session_key.clone(),
+            access_token: Zeroizing::new(token.to_owned()),
+            conversation_id: conversation_id.clone(),
+        };
+
+        let creds_result = async {
+            let worker_device_id = Uuid::new_v4().to_string();
+            let worker_session = self.open_account_session(token, &worker_device_id).await?;
+            let params = self
+                .get_conversation_params(&worker_session, &conversation_id)
+                .await?;
+            parse_turn_credentials(&params)
+        }
+        .await;
+
+        match creds_result {
+            Ok(credentials) => Ok((credentials, active_call)),
+            Err(error) => {
+                active_call.finish(self).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// One-shot diagnostic check: creates a call, extracts TURN credentials, and
+    /// immediately hangs up and finishes the call.
+    pub async fn test_turn_credentials(
+        &self,
+        access_token: &str,
+    ) -> Result<IssuedVkTurnCredentials, VkAuthError> {
+        let (credentials, active_call) = self.start_and_acquire_turn(access_token).await?;
+        active_call.finish(self).await;
+        Ok(credentials)
+    }
+
+    async fn open_account_session(
+        &self,
+        access_token: &str,
+        device_id: &str,
+    ) -> Result<ApiSession, VkAuthError> {
+        let token_url = format!(
+            "https://api.vk.ru/method/messages.getCallToken?v={VK_API_VERSION}&client_id={VK_APP_ID}"
+        );
+        let token_json = self
+            .post_vk_form(
+                &token_url,
+                &[("env", "production"), ("access_token", access_token)],
+                "messages.getCallToken",
+            )
+            .await?;
+
+        let response = token_json
+            .get("response")
+            .ok_or(VkAuthError::InvalidResponse {
+                detail: "missing_response",
+            })?;
+        let call_token = Zeroizing::new(
+            response
+                .get("token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or(VkAuthError::InvalidResponse {
+                    detail: "missing_call_token",
+                })?
+                .to_owned(),
+        );
+        let raw_api_url = response
+            .get("api_base_url")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_OK_API);
+        let api_url = normalize_ok_api_url(raw_api_url)?;
+
+        let session_data = Zeroizing::new(
+            serde_json::json!({
+                "auth_token": call_token.as_str(),
+                "version": 3,
+                "device_id": device_id,
+                "client_version": "1.0.1"
+            })
+            .to_string(),
+        );
+        let login_json = self
+            .post_ok_form(
+                &api_url,
+                &[
+                    ("session_data", session_data.as_str()),
+                    ("device_id", device_id),
+                    ("verification_supported", "true"),
+                    ("verification_supported_v", "1"),
+                    ("client", "test"),
+                    ("gen_token", "true"),
+                    ("method", "auth.anonymLogin"),
+                    ("format", "JSON"),
+                    ("application_key", OK_APPLICATION_KEY),
+                ],
+                "auth.anonymLogin",
+            )
+            .await?;
+
+        let session_key = Zeroizing::new(
+            login_json
+                .get("session_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or(VkAuthError::InvalidResponse {
+                    detail: "missing_session_key",
+                })?
+                .to_owned(),
+        );
+
+        Ok(ApiSession {
+            api_url,
+            session_key,
+        })
+    }
+
+    async fn verify_system_info(&self, session: &ApiSession) -> Result<(), VkAuthError> {
+        let info = self
+            .post_ok_form(
+                &session.api_url,
+                &[
+                    ("method", "system.getInfo"),
+                    ("format", "JSON"),
+                    ("application_key", OK_APPLICATION_KEY),
+                    ("session_key", session.session_key.as_str()),
+                ],
+                "system.getInfo",
+            )
+            .await?;
+        if info.get("serverTime").is_none() {
+            return Err(VkAuthError::InvalidResponse {
+                detail: "missing_server_time",
+            });
+        }
+        Ok(())
+    }
+
+    async fn start_conversation(
+        &self,
+        session: &ApiSession,
+        conversation_id: &str,
+    ) -> Result<(), VkAuthError> {
+        let payload = serde_json::json!({
+            "is_video": true,
+            "with_join_link": true,
+            "join_by_link": true,
+            "community_user_id": 0,
+            "caller_app_id": VK_APP_ID
+        })
+        .to_string();
+
+        let _ = self
+            .post_ok_form(
+                &session.api_url,
+                &[
+                    ("conversationId", conversation_id),
+                    ("isVideo", "true"),
+                    ("protocolVersion", "6"),
+                    ("createJoinLink", "true"),
+                    ("payload", payload.as_str()),
+                    ("onlyAdminCanShareMovie", "false"),
+                    ("externalIds", ""),
+                    ("method", "vchat.startConversation"),
+                    ("format", "JSON"),
+                    ("application_key", OK_APPLICATION_KEY),
+                    ("session_key", session.session_key.as_str()),
+                ],
+                "vchat.startConversation",
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_conversation_params(
+        &self,
+        session: &ApiSession,
+        conversation_id: &str,
+    ) -> Result<Value, VkAuthError> {
+        self.post_ok_form(
+            &session.api_url,
+            &[
+                ("conversationId", conversation_id),
+                ("method", "vchat.getConversationParams"),
+                ("format", "JSON"),
+                ("application_key", OK_APPLICATION_KEY),
+                ("session_key", session.session_key.as_str()),
+            ],
+            "vchat.getConversationParams",
+        )
+        .await
+    }
+
+    async fn hangup(
+        &self,
+        api_url: &str,
+        session_key: &str,
+        conversation_id: &str,
+    ) -> Result<(), VkAuthError> {
+        let _ = self
+            .post_ok_form(
+                api_url,
+                &[
+                    ("conversationId", conversation_id),
+                    ("reason", "HUNGUP"),
+                    ("method", "vchat.hangupConversation"),
+                    ("format", "JSON"),
+                    ("application_key", OK_APPLICATION_KEY),
+                    ("session_key", session_key),
+                ],
+                "vchat.hangupConversation",
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn force_finish_call(
+        &self,
+        access_token: &str,
+        conversation_id: &str,
+    ) -> Result<(), VkAuthError> {
+        let url = format!(
+            "https://api.vk.ru/method/calls.forceFinish?v={VK_API_VERSION}&client_id={VK_APP_ID}"
+        );
+        let _ = self
+            .post_vk_form(
+                &url,
+                &[("call_id", conversation_id), ("access_token", access_token)],
+                "calls.forceFinish",
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn post_vk_form(
+        &self,
+        url: &str,
+        fields: &[(&str, &str)],
+        stage: &'static str,
+    ) -> Result<Value, VkAuthError> {
+        let response = self
+            .http
+            .post(url)
+            .header("Origin", "https://vk.ru")
+            .header("Referer", "https://vk.ru/")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "same-site")
+            .form(fields)
+            .send()
+            .await
+            .map_err(|_| VkAuthError::Network)?;
+
+        let json = read_json(response, stage).await?;
+        if let Some(code) = extract_api_error_code(&json) {
+            return Err(VkAuthError::Api {
+                status: 200,
+                code,
+                stage,
+            });
+        }
+        Ok(json)
+    }
+
+    async fn post_ok_form(
+        &self,
+        api_url: &str,
+        fields: &[(&str, &str)],
+        stage: &'static str,
+    ) -> Result<Value, VkAuthError> {
+        let response = self
+            .http
+            .post(api_url)
+            .header("Origin", "https://vk.ru")
+            .header("Referer", "https://vk.ru/")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "cross-site")
+            .form(fields)
+            .send()
+            .await
+            .map_err(|_| VkAuthError::Network)?;
+
+        let json = read_json(response, stage).await?;
+        if let Some(code) = extract_api_error_code(&json) {
+            return Err(VkAuthError::Api {
+                status: 200,
+                code,
+                stage,
+            });
+        }
+        Ok(json)
+    }
+}
+
+async fn read_json(
+    mut response: reqwest::Response,
+    stage: &'static str,
+) -> Result<Value, VkAuthError> {
+    let status = response.status();
+    let mut data = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.map_err(|_| VkAuthError::Network)? {
+        if data.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(VkAuthError::InvalidResponse {
+                detail: "response_too_large",
+            });
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let json: Value = serde_json::from_slice(&data).map_err(|_| {
+        if status.is_success() {
+            VkAuthError::InvalidResponse {
+                detail: "invalid_json",
+            }
+        } else {
+            VkAuthError::Api {
+                status: status.as_u16(),
+                code: None,
+                stage,
+            }
+        }
+    })?;
+    if !status.is_success() {
+        let code = extract_api_error_code(&json).flatten();
+        return Err(VkAuthError::Api {
+            status: status.as_u16(),
+            code,
+            stage,
+        });
+    }
+    Ok(json)
+}
+
+/// Validates and normalizes `api_base_url` returned by `messages.getCallToken`.
+pub(crate) fn normalize_ok_api_url(raw: &str) -> Result<String, VkAuthError> {
+    let mut parsed = Url::parse(raw.trim()).map_err(|_| VkAuthError::InvalidResponse {
+        detail: "invalid_api_base_url",
+    })?;
+    let host = parsed.host_str().ok_or(VkAuthError::InvalidResponse {
+        detail: "missing_api_host",
+    })?;
+    let allowed = host.eq_ignore_ascii_case("calls.okcdn.ru")
+        || host.eq_ignore_ascii_case("api.okcdn.ru")
+        || (host.to_ascii_lowercase().ends_with(".okcdn.ru")
+            && !host.starts_with('.')
+            && !host.contains(".."));
+    if parsed.scheme() != "https"
+        || !allowed
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port().is_some()
+    {
+        return Err(VkAuthError::InvalidResponse {
+            detail: "disallowed_api_base_url",
+        });
+    }
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        parsed.set_path("/fb.do");
+    }
+    Ok(parsed.to_string())
+}
+
+/// Returns `Some(Some(code))` / `Some(None)` if a VK or OK API payload reports an error.
+pub(crate) fn extract_api_error_code(json: &Value) -> Option<Option<i64>> {
+    if let Some(error) = json.get("error") {
+        if !error.is_null() && error != &Value::Bool(false) {
+            if let Some(s) = error.as_str() {
+                if s.is_empty() {
+                    return None;
+                }
+                return Some(None);
+            }
+            let code = error
+                .get("error_code")
+                .or_else(|| error.get("code"))
+                .and_then(json_i64);
+            return Some(code);
+        }
+    }
+    if let Some(code) = json.get("error_code").and_then(json_i64) {
+        if code != 0 {
+            return Some(Some(code));
+        }
+    }
+    None
+}
+
+fn json_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+        .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
+/// Parses `turn_server`, `turn_servers`, or `iceServers` from OK Calls response JSON.
+pub(crate) fn parse_turn_credentials(
+    params: &Value,
+) -> Result<IssuedVkTurnCredentials, VkAuthError> {
+    if let Some(turn_obj) = params
+        .get("turn_server")
+        .or_else(|| params.get("turnServer"))
+        .and_then(Value::as_object)
+    {
+        return parse_turn_server_object(turn_obj);
+    }
+
+    if let Some(servers) = params
+        .get("turn_servers")
+        .or_else(|| params.get("iceServers"))
+        .and_then(Value::as_array)
+    {
+        for server in servers {
+            if let Some(obj) = server.as_object() {
+                if let Ok(creds) = parse_turn_server_object(obj) {
+                    return Ok(creds);
+                }
+            }
+        }
+    }
+
+    Err(VkAuthError::InvalidResponse {
+        detail: "missing_turn_server",
+    })
+}
+
+fn parse_turn_server_object(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<IssuedVkTurnCredentials, VkAuthError> {
+    let username = obj
+        .get("username")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(VkAuthError::InvalidResponse {
+            detail: "missing_turn_username",
+        })?;
+    let password = obj
+        .get("credential")
+        .or_else(|| obj.get("password"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(VkAuthError::InvalidResponse {
+            detail: "missing_turn_credential",
+        })?;
+
+    let mut raw_urls: Vec<&str> = Vec::new();
+    match obj.get("urls") {
+        Some(Value::Array(arr)) => {
+            raw_urls.extend(arr.iter().filter_map(Value::as_str).map(str::trim));
+        }
+        Some(Value::String(s)) => raw_urls.push(s.trim()),
+        _ => {}
+    }
+    if raw_urls.is_empty() {
+        if let Some(s) = obj.get("url").and_then(Value::as_str).map(str::trim) {
+            raw_urls.push(s);
+        }
+    }
+
+    let mut uris = Vec::new();
+    let mut host_ports = Vec::new();
+    let mut primary_udp: Option<String> = None;
+
+    for raw in raw_urls {
+        if let Some((is_tls, host_port)) = parse_turn_host_port(raw) {
+            if !is_tls && primary_udp.is_none() {
+                primary_udp = Some(host_port.clone());
+            }
+            uris.push(raw.to_owned());
+            host_ports.push(host_port);
+        }
+    }
+
+    let primary_address = primary_udp.or_else(|| host_ports.first().cloned()).ok_or(
+        VkAuthError::InvalidResponse {
+            detail: "missing_turn_urls",
+        },
+    )?;
+
+    let ttl_secs = obj
+        .get("ttl")
+        .and_then(json_i64)
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_TURN_TTL_SECS);
+
+    Ok(IssuedVkTurnCredentials {
+        username: Zeroizing::new(username.to_owned()),
+        password: Zeroizing::new(password.to_owned()),
+        uris,
+        host_ports,
+        primary_address,
+        ttl_secs,
+    })
+}
+
+/// Parses `turn:` / `turns:` URI into `(is_tls, "host:port")`. Rejects `stun:` and invalid hosts/ports.
+pub(crate) fn parse_turn_host_port(raw: &str) -> Option<(bool, String)> {
+    let (is_tls, rest, default_port) = if let Some(rest) = raw.strip_prefix("turns:") {
+        (true, rest, 5349u16)
+    } else {
+        let rest = raw.strip_prefix("turn:")?;
+        (false, rest, 3478u16)
+    };
+
+    let authority = rest.split('?').next().unwrap_or(rest);
+    if authority.is_empty() {
+        return None;
+    }
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let ipv6 = &after_open[..close];
+        ipv6.parse::<Ipv6Addr>().ok()?;
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let port_str = tail.strip_prefix(':')?;
+            parse_nonzero_port(port_str)?
+        };
+        return Some((is_tls, format!("[{ipv6}]:{port}")));
+    }
+
+    let (host, port) = match authority.rfind(':') {
+        Some(colon) => {
+            let host = &authority[..colon];
+            let port = parse_nonzero_port(&authority[colon + 1..])?;
+            (host, port)
+        }
+        None => (authority, default_port),
+    };
+
+    if !is_valid_host(host) {
+        return None;
+    }
+    Some((is_tls, format!("{host}:{port}")))
+}
+
+fn parse_nonzero_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_turn_server_and_prefers_udp_turn_address() {
+        let payload = serde_json::json!({
+            "turn_server": {
+                "urls": [
+                    "turns:turn.okcdn.ru:5349?transport=tcp",
+                    "turn:192.0.2.10:3478?transport=udp"
+                ],
+                "username": "u1",
+                "credential": "p1",
+                "ttl": 1800
+            }
+        });
+        let creds = parse_turn_credentials(&payload).expect("should parse");
+        assert_eq!(creds.username(), "u1");
+        assert_eq!(creds.password(), "p1");
+        assert_eq!(creds.server_count(), 2);
+        assert_eq!(creds.primary_address(), "192.0.2.10:3478");
+        assert_eq!(creds.ttl_secs(), 1800);
+
+        let relay = creds.to_relay_credentials(1_700_000_000);
+        assert_eq!(relay.address, "192.0.2.10:3478");
+        assert_eq!(relay.expires_at, 1_700_001_800);
+    }
+
+    #[test]
+    fn parses_ice_servers_skipping_leading_stun_entry() {
+        let payload = serde_json::json!({
+            "iceServers": [
+                { "urls": "stun:stun.example.com:3478" },
+                { "urls": "turn:turn.example.com:3478", "username": "u", "credential": "p" }
+            ]
+        });
+        let creds = parse_turn_credentials(&payload).expect("should parse");
+        assert_eq!(creds.primary_address(), "turn.example.com:3478");
+    }
+
+    #[test]
+    fn turn_uri_parser_handles_ipv6_defaults_and_rejects_invalid() {
+        assert_eq!(
+            parse_turn_host_port("turn:[2001:db8::1]:3478?transport=udp"),
+            Some((false, "[2001:db8::1]:3478".to_owned()))
+        );
+        assert_eq!(
+            parse_turn_host_port("turns:turn.vk.ru"),
+            Some((true, "turn.vk.ru:5349".to_owned()))
+        );
+        assert!(parse_turn_host_port("stun:192.0.2.1:3478").is_none());
+        assert!(parse_turn_host_port("turn:192.0.2.1:0").is_none());
+        assert!(parse_turn_host_port("turn:[]:3478").is_none());
+        assert!(parse_turn_host_port("turn:bad host:3478").is_none());
+    }
+
+    #[test]
+    fn normalize_ok_api_url_accepts_okcdn_and_rejects_foreign_hosts() {
+        assert_eq!(
+            normalize_ok_api_url("https://calls.okcdn.ru").unwrap(),
+            "https://calls.okcdn.ru/fb.do"
+        );
+        assert_eq!(
+            normalize_ok_api_url("https://calls.okcdn.ru/fb.do").unwrap(),
+            "https://calls.okcdn.ru/fb.do"
+        );
+        assert!(normalize_ok_api_url("http://calls.okcdn.ru").is_err());
+        assert!(normalize_ok_api_url("https://evil.example/fb.do").is_err());
+        assert!(normalize_ok_api_url("https://calls.okcdn.ru:8443/fb.do").is_err());
+    }
+
+    #[test]
+    fn detects_vk_and_ok_api_errors() {
+        assert_eq!(
+            extract_api_error_code(&serde_json::json!({
+                "error": { "error_code": 5, "error_msg": "auth failed" }
+            })),
+            Some(Some(5))
+        );
+        assert_eq!(
+            extract_api_error_code(&serde_json::json!({ "error_code": 102 })),
+            Some(Some(102))
+        );
+        assert_eq!(
+            extract_api_error_code(&serde_json::json!({ "error_code": 0, "session_key": "ok" })),
+            None
+        );
+        assert_eq!(
+            extract_api_error_code(&serde_json::json!({ "error": null })),
+            None
+        );
+    }
+}

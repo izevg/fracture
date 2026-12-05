@@ -11,6 +11,9 @@ use url::Url;
 pub mod canonical;
 pub mod manifest;
 pub mod plan;
+pub mod ports;
+pub mod providers;
+pub mod registry;
 
 pub use canonical::{
     canonical_outbound_from_link, canonicalize_json_rfc8785, inspect_raw_panel_json_eligibility,
@@ -27,6 +30,11 @@ pub use plan::{
     apply_path, match_profile_bindings, plan_relay_paths, MatchedProfile, PreparedRelay, RelayPath,
     TransportPolicy,
 };
+pub use ports::{
+    BindingPreparer, BoxFuture, NoopPreparer, PreparedBinding, ProviderAuthRequirement,
+    ProviderDescriptor, ProviderLifecycle, ProviderTimingPolicy, SessionResource,
+};
+pub use registry::{ProviderRegistry, DISABLED_PROVIDERS_ENV};
 
 /// Request header sent by Fracture on the first subscription GET to advertise
 /// capability discovery support.

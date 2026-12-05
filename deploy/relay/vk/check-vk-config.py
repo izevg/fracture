@@ -54,7 +54,7 @@ def validate(config, backend_port):
     require(user.keys() == {"uuid", "allowed_routes", "type", "peers"})
     require(str(uuid.UUID(user["uuid"])) == user["uuid"])
     require(user["allowed_routes"] == [route["id"]] and user["type"] == "relay")
-    require(type(user["peers"]) is int and user["peers"] == 1)
+    require(type(user["peers"]) is int and 1 <= user["peers"] <= 64)
 
 
 def main():

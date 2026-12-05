@@ -110,18 +110,18 @@ describe("MobileApp TV initial focus (async device profile)", () => {
     expect(document.activeElement).toBe(document.body);
   });
 
-  it("ArrowDown x4 walks the real rail in order", async () => {
+  it("ArrowDown walks the four TV tabs in order", async () => {
     await renderWithProfile(profile);
     const rail = container.querySelector<HTMLElement>('[data-nav="rail"]');
     const items = Array.from(rail?.querySelectorAll<HTMLElement>("[data-roving-item]") ?? []);
-    expect(items.length).toBeGreaterThanOrEqual(5);
+    expect(items).toHaveLength(4);
     act(() => items[0]?.focus());
     const visited: Element[] = [];
-    for (let i = 0; i < 4; i += 1) {
+    for (let i = 0; i < items.length - 1; i += 1) {
       key(document.activeElement ?? document.body, "ArrowDown");
       visited.push(document.activeElement as Element);
     }
-    expect(visited).toEqual(items.slice(1, 5));
+    expect(visited).toEqual(items.slice(1));
   });
 
   it("Left inside a tablist stays; Left from the heading goes to the rail", async () => {

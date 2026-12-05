@@ -13,6 +13,8 @@ import (
 
 	"fracture.local/relay/contract"
 	"fracture.local/relay/netenv"
+	"fracture.local/relay/ports"
+	"fracture.local/relay/registry"
 )
 
 func sampleVKJSON(t *testing.T, gen int64, deadlineMS int64) string {
@@ -56,15 +58,14 @@ func (f *fakeProv) Stop() error {
 
 func TestManagerPrepareLifecycleAndIdempotentStop(t *testing.T) {
 	prov := &fakeProv{}
-	m := NewManagerWithStarter(func(
+	m := NewManagerWithStarter(registry.Default(), func(
 		_ context.Context,
 		_ context.Context,
-		_ *contract.ValidatedRequest,
+		_ *registry.ValidatedCall,
 		_ *netenv.Env,
-		onReady func(int, []string),
-		_ func(string, string),
-	) (ProviderSession, error) {
-		onReady(43210, []string{"127.0.0.1:26000"})
+		cb ports.Callbacks,
+	) (ports.Session, error) {
+		cb.OnReady(43210, []string{"127.0.0.1:26000"})
 		return prov, nil
 	})
 
@@ -122,14 +123,13 @@ func TestManagerPrepareLifecycleAndIdempotentStop(t *testing.T) {
 
 func TestManagerPrepareRejectsInvalidSynchronouslyAndRespectsDeadline(t *testing.T) {
 	called := false
-	m := NewManagerWithStarter(func(
+	m := NewManagerWithStarter(registry.Default(), func(
 		_ context.Context,
 		prepCtx context.Context,
-		_ *contract.ValidatedRequest,
+		_ *registry.ValidatedCall,
 		_ *netenv.Env,
-		_ func(int, []string),
-		_ func(string, string),
-	) (ProviderSession, error) {
+		_ ports.Callbacks,
+	) (ports.Session, error) {
 		called = true
 		<-prepCtx.Done()
 		return nil, prepCtx.Err()
@@ -185,15 +185,14 @@ func TestManagerLeaseContextSurvivesPrepDeadlineAndConcurrentStopWaits(t *testin
 	leaseAliveAfterPrep := make(chan bool, 1)
 	ready := make(chan struct{})
 
-	m := NewManagerWithStarter(func(
+	m := NewManagerWithStarter(registry.Default(), func(
 		leaseCtx context.Context,
 		prepCtx context.Context,
-		_ *contract.ValidatedRequest,
+		_ *registry.ValidatedCall,
 		_ *netenv.Env,
-		onReady func(int, []string),
-		_ func(string, string),
-	) (ProviderSession, error) {
-		onReady(41111, []string{"127.0.0.1:26000"})
+		cb ports.Callbacks,
+	) (ports.Session, error) {
+		cb.OnReady(41111, []string{"127.0.0.1:26000"})
 		go func() {
 			<-prepCtx.Done()
 			leaseAliveAfterPrep <- (leaseCtx.Err() == nil)

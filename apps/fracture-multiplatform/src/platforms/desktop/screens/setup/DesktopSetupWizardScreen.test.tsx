@@ -50,12 +50,19 @@ describe("DesktopSetupWizardScreen machine wiring", () => {
     container.remove();
   });
 
-  it("clicks through welcome → permissions and Back stays on welcome", async () => {
+  it("advances from subscription to server selection and returns to subscription", async () => {
+    __resetMockState("configured-offline");
+    function ReopenHarness() {
+      const app = useDesktopApp();
+      return app.activeScreen === "setup-wizard" ? <DesktopSetupWizardScreen {...app} />
+        : <button type="button" onClick={app.navigateToSetupWizard}>Открыть мастер</button>;
+    }
     await act(async () => {
-      root.render(<Harness />);
+      root.render(<ReopenHarness />);
     });
+    await act(async () => container.querySelector("button")?.click());
     await vi.waitFor(() => {
-      expect(container.textContent).toMatch(/Добро пожаловать|Мастер/);
+      expect(container.textContent).toContain("Подключите подписку");
     });
 
     const next = Array.from(container.querySelectorAll("button")).find((btn) =>
@@ -66,7 +73,8 @@ describe("DesktopSetupWizardScreen machine wiring", () => {
       next?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
 
-    expect(container.textContent).toContain("Подготовка среды");
+    expect(container.textContent).toContain("Выберите сервер");
+    expect(container.textContent).toContain("Системный сервис запущен");
 
     const back = Array.from(container.querySelectorAll("button")).find(
       (btn) =>
@@ -77,7 +85,7 @@ describe("DesktopSetupWizardScreen machine wiring", () => {
       back?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
 
-    expect(container.textContent).not.toContain("Импорт подписки");
+    expect(container.textContent).toContain("Подключите подписку");
   });
 
   it("Закрыть мастер dismisses the wizard", async () => {
@@ -115,7 +123,7 @@ describe("DesktopSetupWizardScreen machine wiring", () => {
       root.render(<InvalidStepHarness />);
     });
     await vi.waitFor(() => {
-      expect(container.textContent).toContain("Добро пожаловать");
+      expect(container.textContent).toContain("Подключите подписку");
     });
     expect(container.textContent).not.toContain("Подключение к сервису");
   });

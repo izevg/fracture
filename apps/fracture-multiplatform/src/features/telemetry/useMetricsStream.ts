@@ -11,6 +11,9 @@ const BACKGROUND_POLL_MS = 60_000;
 /** Poll only when Android push listener registration failed. */
 export const MOBILE_PUSH_FALLBACK_POLL_MS = 10_000;
 const HISTORY_CAPACITY = 60;
+/** Matches Rust `STALE_AFTER_MS` and Android `VpnMetricsStore.STALE_AFTER_MS`. */
+export const METRICS_STALE_AFTER_MS = 15_000;
+const FRESHNESS_TICK_MS = 3_000;
 /** Same-session seq regression after a gap this long is a restarted sampler. */
 export const SEQ_REGRESSION_GAP_MS = 10_000;
 /** Clears stuck poll locks after hung IPC (wake / dead service). */
@@ -32,8 +35,8 @@ function isTransientTransportError(message: string): boolean {
 }
 
 type MetricsSample = RuntimeMetricsSnapshot & {
-  session_id?: string;
-  seq?: number;
+  session_id?: string | null;
+  seq?: number | null;
 };
 
 interface MetricsStoreState {
@@ -43,13 +46,18 @@ interface MetricsStoreState {
   error: string | null;
   sessionId: string | null;
   lastSeq: number | null;
-  /** Stream was stopped: the next committed sample restarts the history. */
+  /** Context key (profile + mode) so switching servers resets chart history cleanly. */
+  contextKey: string | null;
+  /** Monotonic receipt timestamp (ms) for client-side push staleness detection. */
+  lastReceivedMonoMs: number | null;
+  /** Stream was explicitly disconnected: next sample starts a fresh history. */
   resetPending: boolean;
 }
 
 interface MetricsSubscriber {
   platform: "desktop" | "mobile";
   connected: boolean;
+  sessionKey?: string;
 }
 
 let storeState: MetricsStoreState = {
@@ -59,6 +67,8 @@ let storeState: MetricsStoreState = {
   error: null,
   sessionId: null,
   lastSeq: null,
+  contextKey: null,
+  lastReceivedMonoMs: null,
   resetPending: false,
 };
 
@@ -66,8 +76,11 @@ const listeners = new Set<() => void>();
 const subscribers = new Map<symbol, MetricsSubscriber>();
 
 let pollIntervalId: ReturnType<typeof setInterval> | null = null;
+let freshnessIntervalId: ReturnType<typeof setInterval> | null = null;
 let polling = false;
 let pollGeneration = 0;
+let configuredForegroundPollMs = DEFAULT_POLL_MS;
+let configuredBackgroundPollMs = BACKGROUND_POLL_MS;
 let foregroundPollMs = DEFAULT_POLL_MS;
 let backgroundPollMs = BACKGROUND_POLL_MS;
 let mobilePushUnlisten: (() => void) | null = null;
@@ -76,6 +89,11 @@ let mobilePushStarting = false;
 /** Bumped on every stop; a stale start must undo its own registration. */
 let mobilePushGeneration = 0;
 let mobileFallbackActive = false;
+let desktopSeededSessionId: string | null = null;
+
+function monoNow(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
 
 function emit(): void {
   for (const listener of listeners) {
@@ -101,6 +119,18 @@ function shouldPoll(): boolean {
   return false;
 }
 
+function hasExplicitDisconnectedSubscriber(): boolean {
+  if (subscribers.size === 0) {
+    return false;
+  }
+  for (const subscriber of subscribers.values()) {
+    if (subscriber.connected) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function activePlatform(): "desktop" | "mobile" {
   for (const subscriber of subscribers.values()) {
     if (subscriber.connected) {
@@ -109,6 +139,15 @@ function activePlatform(): "desktop" | "mobile" {
   }
   const first = subscribers.values().next().value;
   return first?.platform ?? "desktop";
+}
+
+function activeContextKey(): string | null {
+  for (const subscriber of subscribers.values()) {
+    if (subscriber.connected && subscriber.sessionKey) {
+      return subscriber.sessionKey;
+    }
+  }
+  return null;
 }
 
 function currentPollIntervalMs(): number {
@@ -158,8 +197,40 @@ async function raceWithTimeout<T>(
   }
 }
 
+async function seedDesktopHistory(generation: number): Promise<void> {
+  if (
+    storeState.history.length > 1 &&
+    storeState.sessionId != null &&
+    storeState.sessionId === desktopSeededSessionId
+  ) {
+    return;
+  }
+  try {
+    const samples = await api.getMetricsHistory();
+    if (generation !== pollGeneration || !shouldPoll()) {
+      return;
+    }
+    let committed = false;
+    for (const sample of samples) {
+      if (commitSnapshot(sample)) {
+        committed = true;
+      }
+    }
+    if (committed) {
+      desktopSeededSessionId = storeState.sessionId;
+      emit();
+    }
+  } catch {
+    // Older desktop services without GetMetricsHistory gracefully fall back to getMetrics().
+  }
+}
+
 async function pollMetrics(): Promise<void> {
   if (!shouldPoll() || polling) {
+    if (!shouldPoll() && storeState.loading) {
+      storeState = { ...storeState, loading: false };
+      emit();
+    }
     return;
   }
 
@@ -167,7 +238,12 @@ async function pollMetrics(): Promise<void> {
   const controller = new AbortController();
   const generation = pollGeneration;
   try {
-    // AbortSignal is not passed to invoke — local cancel / late-resolve guard only.
+    if (activePlatform() === "desktop" && storeState.history.length === 0) {
+      await seedDesktopHistory(generation);
+      if (controller.signal.aborted || generation !== pollGeneration) {
+        return;
+      }
+    }
     const snapshot = await raceWithTimeout(
       activePlatform() === "desktop"
         ? api.getMetrics()
@@ -207,12 +283,38 @@ async function pollMetrics(): Promise<void> {
       error: message,
     };
   } finally {
-    // Clear this poll's lock when generation still owns the slot (timeout included).
     if (generation === pollGeneration) {
       polling = false;
     }
     emit();
   }
+}
+
+function stopFreshnessTicker(): void {
+  if (freshnessIntervalId != null) {
+    window.clearInterval(freshnessIntervalId);
+    freshnessIntervalId = null;
+  }
+}
+
+function ensureFreshnessTicker(): void {
+  if (freshnessIntervalId != null) {
+    return;
+  }
+  freshnessIntervalId = window.setInterval(() => {
+    const snap = storeState.snapshot;
+    const receivedAt = storeState.lastReceivedMonoMs;
+    if (!snap || snap.stale || receivedAt == null) {
+      return;
+    }
+    if (monoNow() - receivedAt > METRICS_STALE_AFTER_MS) {
+      storeState = {
+        ...storeState,
+        snapshot: { ...snap, stale: true },
+      };
+      emit();
+    }
+  }, FRESHNESS_TICK_MS);
 }
 
 function stopPolling(): void {
@@ -226,6 +328,7 @@ function stopPolling(): void {
 
 function startPolling(): void {
   stopPolling();
+  ensureFreshnessTicker();
   void pollMetrics();
   pollIntervalId = window.setInterval(() => {
     void pollMetrics();
@@ -233,14 +336,25 @@ function startPolling(): void {
 }
 
 function commitSnapshot(snapshot: MetricsSample): boolean {
-  const incomingSession = snapshot.session_id;
+  // Never store OS fallback counters as live tunnel metrics or chart points.
+  if (snapshot.source === "os_fallback") {
+    return false;
+  }
+  const hasRealSample =
+    snapshot.source !== "unavailable" || snapshot.ping_ms != null;
+  if (!hasRealSample && snapshot.sampled_at <= 0) {
+    return false;
+  }
+
+  const incomingSession = snapshot.session_id ?? undefined;
+  const incomingSeq = snapshot.seq ?? undefined;
   const sessionChanged =
     incomingSession != null &&
+    incomingSession !== "" &&
     storeState.sessionId != null &&
     incomingSession !== storeState.sessionId;
   const current = storeState.snapshot;
-  const seqRegressed = isStaleSeq(snapshot.seq, storeState.lastSeq);
-  // Same session id but counter went back after a long silence: sampler restarted.
+  const seqRegressed = isStaleSeq(incomingSeq, storeState.lastSeq);
   const regressedAfterGap =
     seqRegressed &&
     current != null &&
@@ -252,15 +366,24 @@ function commitSnapshot(snapshot: MetricsSample): boolean {
   if (!reset && current != null && current.sampled_at > snapshot.sampled_at) {
     return false;
   }
-  storeState = {
-    snapshot,
-    history: reset
+
+  const nextHistory = !hasRealSample
+    ? storeState.history
+    : reset
       ? appendHistoryOnReset(snapshot)
-      : appendHistory(snapshot),
+      : appendHistory(snapshot);
+
+  storeState = {
+    ...storeState,
+    snapshot,
+    history: nextHistory,
     loading: false,
     error: null,
-    sessionId: incomingSession ?? storeState.sessionId,
-    lastSeq: reset ? (snapshot.seq ?? null) : (snapshot.seq ?? storeState.lastSeq),
+    sessionId: incomingSession ?? (reset ? null : storeState.sessionId),
+    lastSeq: reset
+      ? (incomingSeq ?? null)
+      : (incomingSeq ?? storeState.lastSeq),
+    lastReceivedMonoMs: snapshot.stale ? storeState.lastReceivedMonoMs : monoNow(),
     resetPending: false,
   };
   return true;
@@ -290,12 +413,30 @@ function stopMobilePush(): void {
   mobilePushUnlisten = null;
   mobilePushActive = false;
   mobilePushStarting = false;
-  mobileFallbackActive = false;
+  if (mobileFallbackActive) {
+    mobileFallbackActive = false;
+    foregroundPollMs = configuredForegroundPollMs;
+    backgroundPollMs = configuredBackgroundPollMs;
+  }
 }
 
-/** Forget the previous sampler session so the next stream starts a fresh ordering. */
-function clearStreamSession(): void {
-  storeState = { ...storeState, sessionId: null, lastSeq: null, resetPending: true };
+/**
+ * Clears all session metrics immediately on disconnect/context change so stale
+ * numbers and sparklines from a previous session never stay on screen.
+ */
+function clearStreamData(): void {
+  desktopSeededSessionId = null;
+  storeState = {
+    snapshot: null,
+    history: [],
+    loading: false,
+    error: null,
+    sessionId: null,
+    lastSeq: null,
+    contextKey: null,
+    lastReceivedMonoMs: null,
+    resetPending: false,
+  };
 }
 
 let historyUnavailableWarned = false;
@@ -337,6 +478,7 @@ async function startMobilePush(): Promise<void> {
     return;
   }
   mobilePushStarting = true;
+  ensureFreshnessTicker();
   const generation = mobilePushGeneration;
   try {
     await seedMobileMetrics(generation);
@@ -347,7 +489,6 @@ async function startMobilePush(): Promise<void> {
       applySnapshot(sample);
     });
     if (generation !== mobilePushGeneration) {
-      // Stopped (or restarted) while registering: drop this late listener.
       unlisten();
       return;
     }
@@ -377,11 +518,30 @@ function reconcilePolling(): void {
   if (!shouldPoll()) {
     stopPolling();
     stopMobilePush();
-    clearStreamSession();
-    storeState = { ...storeState, loading: false };
+    stopFreshnessTicker();
+    // Only clear stored telemetry when a mounted subscriber explicitly became
+    // disconnected (not when all screens briefly unmounted during tab navigation).
+    if (hasExplicitDisconnectedSubscriber()) {
+      clearStreamData();
+    } else {
+      storeState = { ...storeState, loading: false };
+    }
     emit();
     return;
   }
+
+  const nextContext = activeContextKey();
+  if (
+    nextContext != null &&
+    storeState.contextKey != null &&
+    nextContext !== storeState.contextKey
+  ) {
+    clearStreamData();
+  }
+  if (nextContext != null && nextContext !== storeState.contextKey) {
+    storeState = { ...storeState, contextKey: nextContext };
+  }
+
   if (activePlatform() === "mobile") {
     void startMobilePush();
     return;
@@ -411,16 +571,16 @@ export function __isMetricsStreamPollingForTests(): boolean {
 
 /** Test helper — isolate module store between cases. */
 export function __resetMetricsStoreForTests(): void {
+  stopPolling();
+  stopMobilePush();
+  stopFreshnessTicker();
   historyUnavailableWarned = false;
-  storeState = {
-    snapshot: null,
-    history: [],
-    loading: false,
-    error: null,
-    sessionId: null,
-    lastSeq: null,
-    resetPending: false,
-  };
+  desktopSeededSessionId = null;
+  configuredForegroundPollMs = DEFAULT_POLL_MS;
+  configuredBackgroundPollMs = BACKGROUND_POLL_MS;
+  foregroundPollMs = DEFAULT_POLL_MS;
+  backgroundPollMs = BACKGROUND_POLL_MS;
+  clearStreamData();
   emit();
 }
 
@@ -434,6 +594,8 @@ subscribeAppForeground(() => {
 export interface UseMetricsStreamOptions {
   platform: "desktop" | "mobile";
   connected: boolean;
+  /** Optional key (e.g. `${profileTag}|${mode}`) to reset history on server/mode switch. */
+  sessionKey?: string;
   pollIntervalMs?: number;
   backgroundPollIntervalMs?: number;
   enabled?: boolean;
@@ -442,6 +604,7 @@ export interface UseMetricsStreamOptions {
 export function useMetricsStream({
   platform,
   connected,
+  sessionKey,
   pollIntervalMs = DEFAULT_POLL_MS,
   backgroundPollIntervalMs = BACKGROUND_POLL_MS,
   enabled = true,
@@ -449,6 +612,8 @@ export function useMetricsStream({
   const subscriberId = useRef(Symbol("metrics-subscriber"));
 
   useEffect(() => {
+    configuredForegroundPollMs = pollIntervalMs;
+    configuredBackgroundPollMs = backgroundPollIntervalMs;
     if (!mobileFallbackActive) {
       foregroundPollMs = pollIntervalMs;
       backgroundPollMs = backgroundPollIntervalMs;
@@ -462,13 +627,14 @@ export function useMetricsStream({
     subscribers.set(subscriberId.current, {
       platform,
       connected: enabled && connected,
+      sessionKey,
     });
     reconcilePolling();
     return () => {
       subscribers.delete(subscriberId.current);
       reconcilePolling();
     };
-  }, [platform, connected, enabled]);
+  }, [platform, connected, enabled, sessionKey]);
 
   const { snapshot, history, loading, error } = useSyncExternalStore(
     subscribeStore,
@@ -476,21 +642,25 @@ export function useMetricsStream({
     getStoreSnapshot,
   );
 
-  const freshness = deriveMetricFreshness(
-    snapshot,
-    enabled && connected,
-    loading,
-  );
+  const active = enabled && connected;
+  const visibleSnapshot = active ? snapshot : null;
+  const visibleHistory = active ? history : [];
+  const freshness = deriveMetricFreshness(visibleSnapshot, active, loading);
 
   const refresh = useCallback(async () => {
+    if (!shouldPoll()) {
+      storeState = { ...storeState, loading: false };
+      emit();
+      return;
+    }
     storeState = { ...storeState, loading: true };
     emit();
     await pollMetrics();
   }, []);
 
   return {
-    snapshot,
-    history,
+    snapshot: visibleSnapshot,
+    history: visibleHistory,
     freshness,
     loading,
     error,

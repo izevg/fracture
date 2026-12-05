@@ -22,6 +22,10 @@ pub const TUNNEL_INBOUND_TAG: &str = "tun-in";
 /// Tag of the Xray metrics inbound/endpoint block.
 pub const METRICS_INBOUND_TAG: &str = "fracture-metrics";
 
+pub const DIRECT_PATH_LABEL: &str = "Direct";
+pub const ICE_SIGNALING_LABEL: &str = "Сигнальный канал ICE";
+pub const WEBRTC_SIGNALING_LABEL: &str = "Сигнальный канал WebRTC";
+
 /// Small probe target 1: Cloudflare trace; expects HTTP 200. canon.connect-carousel C5.
 pub const PROBE_URL_CF_TRACE: &str = "https://1.1.1.1/cdn-cgi/trace";
 
@@ -38,3 +42,10 @@ pub const PROBE_URL_BULK_256K: &str = "https://speed.cloudflare.com/__down?bytes
 
 /// Bytes the bulk probe must read in full. canon.connect-carousel C5.
 pub const PROBE_BULK_MIN_BYTES: u64 = 262_144;
+
+/// Sustained bulk download target (4 MiB) used by `CompareTransportPaths` on
+/// fast links so throughput is not capped by cold TLS handshake + 256 KiB RTT.
+pub const PROBE_URL_BULK_4M: &str = "https://speed.cloudflare.com/__down?bytes=4194304";
+
+/// Target byte count for the sustained bulk throughput benchmark (4 MiB).
+pub const PROBE_BULK_BENCHMARK_BYTES: u64 = 4_194_304;

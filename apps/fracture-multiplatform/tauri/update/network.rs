@@ -1,11 +1,12 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{redirect, Client, Proxy, Response, StatusCode, Url};
 use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 
-use proxy_core::update::DesktopUpdateError as Error;
+use proxy_core::update::{DesktopUpdateError as Error, UpdateProgressEvent};
 
 use super::release::{
     Asset, GithubRelease, Release, SignedManifest, GITHUB_REPOSITORY, MANIFEST_NAME,
@@ -14,6 +15,22 @@ use super::release::{
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(600);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(super) fn progress(phase: &str, downloaded_bytes: u64, total: u64) -> UpdateProgressEvent {
+    UpdateProgressEvent {
+        phase: phase.to_owned(),
+        downloaded_bytes,
+        total_bytes: Some(total),
+        percent: Some((downloaded_bytes.saturating_mul(100) / total.max(1)).min(100) as u8),
+    }
+}
+
+pub(super) fn emit_progress(app: &AppHandle, event: UpdateProgressEvent) {
+    if let Err(error) = app.emit("desktop-update-progress", event) {
+        log::warn!("[fracture] Could not emit update progress: {error}");
+    }
+}
 
 pub(super) fn client(local_proxy: Option<u16>) -> Result<Client, Error> {
     let mut builder = Client::builder()
@@ -115,7 +132,9 @@ pub(super) async fn download(
     release: &Release,
     asset: &Asset,
     path: &Path,
+    mut report: impl FnMut(UpdateProgressEvent) + Send,
 ) -> Result<(), Error> {
+    report(progress("downloading", 0, asset.size));
     let mut response = client
         .get(release.asset_url(&asset.name))
         .timeout(PACKAGE_TIMEOUT)
@@ -135,6 +154,8 @@ pub(super) async fn download(
         .map_err(|_| Error::InstallFailed)?;
     let mut size = 0;
     let mut hasher = Sha256::new();
+    let mut last_reported = Instant::now();
+    let mut last_percent = 0;
     while let Some(bytes) = response.chunk().await.map_err(network_error)? {
         size += bytes.len() as u64;
         if size > asset.size {
@@ -144,7 +165,14 @@ pub(super) async fn download(
         file.write_all(&bytes)
             .await
             .map_err(|_| Error::InstallFailed)?;
+        let percent = size * 100 / asset.size;
+        if percent > last_percent || last_reported.elapsed() >= PROGRESS_INTERVAL {
+            report(progress("downloading", size, asset.size));
+            last_percent = percent;
+            last_reported = Instant::now();
+        }
     }
+    report(progress("verifying", size, asset.size));
     asset.validate(size, hasher)?;
     file.sync_all().await.map_err(|_| Error::InstallFailed)
 }

@@ -97,6 +97,7 @@ mod tests {
     fn sample(at_s: i64, rx: u64, tx: u64) -> AndroidVpnMetricsSample {
         AndroidVpnMetricsSample {
             ping_ms: None,
+            ping_sampled_at: None,
             rx_bytes_total: rx,
             tx_bytes_total: tx,
             rx_bps: None,
@@ -104,6 +105,7 @@ mod tests {
             sampled_at: at_s * 1000,
             source: MetricsSource::ProcessCounters,
             stale: false,
+            connected_since: None,
             session_id: "s1".into(),
             seq: at_s as u64,
         }

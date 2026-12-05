@@ -239,6 +239,7 @@ async fn linux_proxy_requires_a_registered_desktop_before_starting() {
             IpcCommand::Connect {
                 mode: Some(ConnectionMode::Proxy),
                 allow_relay_fallback: None,
+                preferred_binding_id: None,
             },
             peer,
         )
@@ -300,6 +301,7 @@ async fn actor_rolls_back_linux_proxy_on_disconnect_and_desktop_loss() {
     let connect = IpcCommand::Connect {
         mode: Some(ConnectionMode::Proxy),
         allow_relay_fallback: None,
+        preferred_binding_id: None,
     };
 
     let first = timeout(BUDGET, async {

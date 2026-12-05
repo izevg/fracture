@@ -6,6 +6,7 @@ import {
   checkDesktopUpdate,
   getAutomaticUpdateChecks,
   installDesktopUpdate,
+  openExternalUrl,
   openDesktopReleases,
 } from "@/shared/ipc/tauri";
 import type { DesktopUpdate } from "@/types";
@@ -33,6 +34,7 @@ const meta = {
     mocked(checkDesktopUpdate).mockResolvedValue(offer);
     mocked(installDesktopUpdate).mockResolvedValue(undefined);
     mocked(openDesktopReleases).mockResolvedValue(undefined);
+    mocked(openExternalUrl).mockResolvedValue(undefined);
   },
 } satisfies Meta<typeof UpdatePanel>;
 
@@ -48,9 +50,8 @@ export const Available: Story = {
     await userEvent.click(canvas.getByText("Что изменилось"));
     await expect(heading).toBeVisible();
     await expect(canvas.getAllByRole("listitem")).toHaveLength(2);
-    await expect(canvas.getByRole("link", { name: "Список релизов" })).toHaveAttribute(
-      "href", "https://github.com/izevg/fracture/releases",
-    );
+    await userEvent.click(canvas.getByRole("link", { name: "Список релизов" }));
+    await expect(openExternalUrl).toHaveBeenCalledWith("https://github.com/izevg/fracture/releases");
   },
 };
 

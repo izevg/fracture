@@ -5,4 +5,4 @@ mod enable;
 mod relay;
 mod running;
 
-pub(super) use relay::RelaySession;
+pub(super) use relay::{relay_executable, RelaySession};

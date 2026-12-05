@@ -20,6 +20,12 @@ fn main() {
                 tauri_build::InlinedPlugin::new()
                     .commands(proxy_core_acl_commands())
                     .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
+            )
+            .plugin(
+                "android-vk-auth",
+                tauri_build::InlinedPlugin::new()
+                    .commands(proxy_core_acl_commands())
+                    .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
             ),
     ) {
         panic!("tauri_build failed: {error:#}");

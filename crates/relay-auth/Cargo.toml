@@ -1,0 +1,21 @@
+[package]
+name = "relay-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Cross-platform relay authorization and ICE signaling credential issuance for Fracture"
+
+[dependencies]
+chrono = { workspace = true }
+proxy-core = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+uuid = { workspace = true }
+zeroize = "1"

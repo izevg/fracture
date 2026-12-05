@@ -69,6 +69,7 @@ pub struct ConnectState {
 pub struct ActiveRelayMetadata {
     pub session_id: String,
     pub binding_id: PublisherId,
+    pub provider: RelayProvider,
     pub profile_identity: ProfileIdentity,
     pub outbound_digest: Digest256,
     pub binding_digest: Digest256,
@@ -101,6 +102,8 @@ struct Inner {
     pending_relay: Option<ActiveRelayMetadata>,
     /// Metadata of the currently verified running relay lease (never secrets, no second timer).
     active_relay: Option<ActiveRelayMetadata>,
+    /// Active VK Calls room created for a dynamic wire-2 VK TURN session.
+    active_vk_call: Option<relay_auth::ActiveVkCall>,
 }
 
 impl Default for ConnectState {
@@ -115,6 +118,16 @@ impl Default for ConnectState {
 }
 
 impl ConnectState {
+    pub(crate) fn replace_active_vk_call(&self, next: Option<relay_auth::ActiveVkCall>) {
+        let prev = {
+            let mut inner = self.lock();
+            std::mem::replace(&mut inner.active_vk_call, next)
+        };
+        if let Some(call) = prev {
+            tauri::async_runtime::spawn(crate::relay_auth::finish_vk_call_best_effort(call));
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -548,6 +561,9 @@ pub async fn connect(
 /// controlled-reconnect marker so the stop publishes as a real Disconnect. Best effort and
 /// idempotent; never touches the VPN session.
 pub fn on_user_disconnect(app: &AppHandle) {
+    if let Some(foundation) = app.try_state::<MobileFoundationState>() {
+        foundation.connect.replace_active_vk_call(None);
+    }
     if let Err(error) = vpn_plugin::stop_probe_core(app) {
         log::warn!("[fracture] stopProbeCore on disconnect failed: {error}");
     }
@@ -761,6 +777,52 @@ pub(super) async fn start_session(
             Err(error)
         }
     }
+}
+
+pub(super) async fn stop_relay_public(
+    app: &AppHandle,
+    session_id: Option<String>,
+    lease: Option<i64>,
+) {
+    stop_relay_async(app, session_id, lease).await;
+}
+
+/// Runs a single-candidate probe core for on-demand path comparison and returns
+/// the raw `CandidateResult` for latency + bulk speed summarization.
+pub(super) async fn probe_single_outbound<P, F>(
+    app: &AppHandle,
+    outbound: &Value,
+    probe: P,
+) -> Option<CandidateResult>
+where
+    P: FnOnce(ProbeEndpoint) -> F,
+    F: std::future::Future<Output = Option<CandidateResult>>,
+{
+    let env = LiveEnv;
+    let first_port = env.free_port_range(1).await?;
+    let (user, pass) = env.random_auth();
+    let candidate = Candidate {
+        index: 0,
+        overlay: ConnectOverlay::default(),
+        origin: CandidateOrigin::Profile,
+    };
+    let config =
+        build_probe_config(outbound, &[candidate], first_port, (&user, &pass), None).ok()?;
+    let config_json = serde_json::to_string(&config).ok()?;
+    let core = PluginProbeCore { app: app.clone() };
+    if core.start(config_json).await.is_err() {
+        let _ = core.stop().await;
+        return None;
+    }
+    let endpoint = ProbeEndpoint {
+        index: candidate.index,
+        socks_port: first_port,
+        user,
+        pass,
+    };
+    let result = probe(endpoint).await;
+    let _ = core.stop().await;
+    result
 }
 
 async fn stop_relay_async(app: &AppHandle, session_id: Option<String>, lease: Option<i64>) {
@@ -1035,14 +1097,30 @@ async fn try_prepare_relay_spec(
             if prepare_budget == 0 {
                 continue;
             }
-            let Ok(request_json) =
-                discovery::plan::build_prepare_request_json(generation, binding, prepare_budget)
-            else {
+            let (effective_binding, vk_call) =
+                match crate::relay_auth::upgrade_mobile_vk_binding_if_needed(app, binding).await {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        log::warn!(
+                            "[fracture] mobile ICE signaling credential issuance failed: {error}"
+                        );
+                        continue;
+                    }
+                };
+            let Ok(request_json) = discovery::plan::build_prepare_request_json(
+                generation,
+                &effective_binding,
+                prepare_budget,
+            ) else {
+                if let Some(call) = vk_call {
+                    crate::relay_auth::finish_vk_call_best_effort(call).await;
+                }
                 continue;
             };
             let mut meta = ActiveRelayMetadata {
                 session_id: relay_session_id.clone(),
                 binding_id: binding_id.clone(),
+                provider: binding.provider,
                 profile_identity: planned.fingerprint.profile_identity.clone(),
                 outbound_digest: planned.fingerprint.outbound_digest.clone(),
                 binding_digest: discovery::plan::binding_credentials_digest(binding),
@@ -1068,27 +1146,40 @@ async fn try_prepare_relay_spec(
             let ready = match prepared {
                 Ok(Ok(result)) => result,
                 Ok(Err(RelayPrepareError::Unavailable(_))) => {
+                    if let Some(call) = vk_call {
+                        crate::relay_auth::finish_vk_call_best_effort(call).await;
+                    }
                     state.set_pending_relay(generation, None);
                     return None;
                 }
                 Ok(Err(RelayPrepareError::Canceled(_))) => {
+                    if let Some(call) = vk_call {
+                        crate::relay_auth::finish_vk_call_best_effort(call).await;
+                    }
                     state.set_pending_relay(generation, None);
                     stop_relay_async(app, Some(relay_session_id), None).await;
                     return None;
                 }
                 Ok(Err(error)) => {
+                    if let Some(call) = vk_call {
+                        crate::relay_auth::finish_vk_call_best_effort(call).await;
+                    }
                     log::warn!("[fracture] relay prepare for binding skipped: {error}");
                     state.set_pending_relay(generation, None);
                     stop_relay_async(app, Some(relay_session_id), None).await;
                     continue;
                 }
                 Err(error) => {
+                    if let Some(call) = vk_call {
+                        crate::relay_auth::finish_vk_call_best_effort(call).await;
+                    }
                     log::warn!("[fracture] relay prepare task failed: {error}");
                     state.set_pending_relay(generation, None);
                     stop_relay_async(app, Some(relay_session_id), None).await;
                     continue;
                 }
             };
+            state.replace_active_vk_call(vk_call);
 
             if !still_valid() || boottime_ms() >= lease_deadline_ms {
                 state.set_pending_relay(generation, None);
@@ -1116,6 +1207,7 @@ async fn try_prepare_relay_spec(
                 continue;
             };
 
+            let prepare_ms = u32::try_from(boottime_ms().saturating_sub(prepare_started_ms)).ok();
             let probe_core = PluginProbeCore { app: app.clone() };
             let is_cancelled = || !still_valid() || boottime_ms() >= lease_deadline_ms;
             let provider = binding.provider;
@@ -1123,13 +1215,15 @@ async fn try_prepare_relay_spec(
                 "[fracture] relay prepared (provider={provider:?}, elapsed_ms={})",
                 boottime_ms().saturating_sub(prepare_started_ms)
             );
+            let measured_result = std::sync::Arc::new(Mutex::new(None));
+            let measured_sink = std::sync::Arc::clone(&measured_result);
             let egress_ok = verify_relay_outbound_egress(
                 &probe_core,
                 &LiveEnv,
                 &relay_outbound,
                 &is_cancelled,
                 |endpoint| async move {
-                    match provider {
+                    let outcome = match provider {
                         RelayProvider::TelemostSfu => {
                             let remaining_ms = lease_deadline_ms.saturating_sub(boottime_ms());
                             let deadline = tokio::time::Instant::now()
@@ -1145,10 +1239,28 @@ async fn try_prepare_relay_spec(
                         )
                         .await
                         .pop(),
+                    };
+                    if let Ok(mut guard) = measured_sink.lock() {
+                        *guard = outcome.clone();
                     }
+                    outcome
                 },
             )
             .await;
+            if let Some(ref probe_res) = measured_result.lock().ok().and_then(|guard| guard.clone())
+            {
+                let measured_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_millis()).ok())
+                    .unwrap_or(0);
+                super::paths::record_probe_result(
+                    binding_id.as_str(),
+                    probe_res,
+                    prepare_ms,
+                    measured_at,
+                );
+            }
 
             if !egress_ok || !still_valid() || boottime_ms() >= lease_deadline_ms {
                 log::warn!(
@@ -1629,6 +1741,7 @@ mod tests {
                     status: if ok { t.expect_status } else { None },
                     bytes: if ok { t.min_bytes.unwrap_or(0) } else { 0 },
                     elapsed_ms: 12,
+                    transfer_ms: None,
                     error_kind: if ok {
                         None
                     } else {
@@ -1714,6 +1827,7 @@ mod tests {
         let meta = ActiveRelayMetadata {
             session_id: "sid-pending".to_string(),
             binding_id: PublisherId::parse("vk-1").unwrap(),
+            provider: RelayProvider::VkTurn,
             profile_identity: fp.profile_identity,
             outbound_digest: fp.outbound_digest,
             binding_digest: Digest256::parse("b".repeat(64)).unwrap(),

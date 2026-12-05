@@ -44,7 +44,7 @@ jobs:
           npm run build
           test -s public/index.html && test -s public/ru/index.html
           test -s public/guide/install/index.html && test -s public/ru/guide/install/index.html
-          for route in server/first-server server/telemost server/relay-discovery research/dpi-tspu; do
+          for route in server/first-server server/signaling-relays server/relay-discovery research/dpi-tspu; do
             test -s "public/$route/index.html" && test -s "public/ru/$route/index.html"
           done
           test -s public/media/fracture-connection.webp

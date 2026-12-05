@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from updates import ASSETS, write_manifest
+from updates import ASSETS, XRAY_PIN, write_manifest
 
 HERE = Path(__file__).resolve().parent
 VERSION = "1.2.3"
@@ -47,6 +47,7 @@ class ReleaseTest(unittest.TestCase):
 
         manifest = json.loads((self.root / "fracture-updates.json").read_text())
         self.assertEqual(manifest["version"], VERSION)
+        self.assertEqual(manifest["xray_version"], XRAY_PIN.read_text().strip().removeprefix("v"))
         self.assertEqual(
             manifest["assets"],
             {

@@ -85,6 +85,7 @@ fn result(index: u8, pass: bool) -> CandidateResult {
             status: pass.then_some(200),
             bytes: if pass { target_bytes(t.min_bytes) } else { 0 },
             elapsed_ms: 1,
+            transfer_ms: None,
             error_kind: (!pass).then_some(ProbeErrorKind::ReadTimeout),
         })
         .collect();

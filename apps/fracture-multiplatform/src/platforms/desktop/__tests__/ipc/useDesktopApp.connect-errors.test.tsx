@@ -113,6 +113,32 @@ describe("useDesktopApp connect errors and supported modes", () => {
     );
   });
 
+  it("selects a relay directly and reconnects with fallback disabled when Direct is selected", async () => {
+    await mount();
+    const connect = vi.spyOn(api, "connect");
+    const disconnect = vi.spyOn(api, "disconnect");
+    const { paths } = await api.getTransportPaths(true);
+    const relay = paths.find((path) => path.kind === "vk_turn");
+    const direct = paths.find((path) => path.kind === "direct");
+    if (!latest || !relay || !direct) throw new Error("Missing desktop transport fixtures");
+    const selectPath = latest.selectTransportPath;
+
+    await act(async () => {
+      await Promise.all([selectPath(relay), selectPath(direct)]);
+    });
+    expect(connect).toHaveBeenCalledExactlyOnceWith(true, relay.id);
+    expect(latest.preferredPathId).toBe(relay.id);
+    expect(disconnect).not.toHaveBeenCalled();
+
+    const selectDirect = latest.selectTransportPath;
+    await act(async () => { await selectDirect(direct); });
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(connect).toHaveBeenNthCalledWith(2, false, null);
+    expect(latest.preferredPathId).toBe("direct");
+    expect(latest.connectionPhase).toBe("connected");
+    expect(saveRelayPreference).not.toHaveBeenCalled();
+  });
+
   it("keeps Direct by default and persists explicit consent before a relay retry", async () => {
     const order: string[] = [];
     const connect = vi.spyOn(api, "connect")

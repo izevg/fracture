@@ -16,7 +16,6 @@ docs/architecture/wl-bypass/
 
 ```text
 crates/proxy-core/src/relay/{mod.rs,manifest.rs,profile.rs,plan.rs}
-crates/proxy-core/src/relay/wire/{mod.rs,vk.rs,telemost.rs}
 crates/proxy-core/tests/relay/{main.rs,manifest.rs,profile.rs,plan.rs}
 crates/proxy-service/src/relay/{mod.rs,lease.rs,sidecar.rs,cache.rs}
 crates/proxy-service/tests/relay/{main.rs,discovery.rs,lifecycle.rs,egress.rs}
@@ -29,21 +28,14 @@ apps/fracture-multiplatform/gen/android/app/src/test/java/io/fracture/client/vpn
 adapters/relay/{go.mod,go.sum}
 adapters/relay/mobile/{mobile.go,mobile_test.go}
 adapters/relay/internal/session/{session.go,network.go,events.go,session_test.go}
-adapters/relay/internal/vk/{client.go,client_test.go}
-adapters/relay/internal/telemost/{joiner.go,creator.go,stream.go,stream_test.go}
 adapters/relay/cmd/fracture-relay/{main.go,control.go}
-adapters/relay/cmd/fracture-telemost-creator/main.go
 build/relay/{build.sh,manifest.sh}
-build/relay/pins/{turnable.txt,telemost.txt,mobile.txt}
-build/relay/patches/{turnable-listener.patch,turnable-network.patch,telemost-stream.patch}
 build/relay/android/{go.mod,go.sum,bind.go}
 
 crates/relay-publisher/Cargo.toml
 crates/relay-publisher/src/{main.rs,discovery.rs,authority.rs,inventory.rs}
 crates/relay-publisher/tests/discovery/{main.rs,auth.rs,mapping.rs}
 deploy/relay/systemd/{fracture-relay@.service,fracture-relay-publisher.service}
-deploy/relay/systemd/fracture-relay@vk.service.d/exec.conf
-deploy/relay/systemd/fracture-relay@telemost.service.d/exec.conf
 deploy/relay/ingress/{discovery.conf,publisher.conf}
 deploy/relay/runbook/{canary.md,rollback.md}
 ```

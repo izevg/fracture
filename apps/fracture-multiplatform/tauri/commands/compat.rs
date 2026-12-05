@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxy_core::{
     compute_bps, infer_log_level, is_stale, metrics_listen_port, parse_xray_debug_vars,
-    redact_log_message, LogEvent, LogLevel, LogSource, LogTailResponse, MetricsSource,
-    RuntimeMetricsSnapshot, XrayInboundProfile,
+    redact_log_message, ConnectionMode, LogEvent, LogLevel, LogSource, LogTailResponse,
+    MetricsSource, RuntimeMetricsSnapshot, XrayInboundProfile,
 };
 use proxy_ipc::paths::product::default_log_dir;
 use serde_json::Value;
@@ -149,8 +149,15 @@ pub fn tail_logs_from_disk(
     }
 }
 
+pub fn reset_metrics_cache() {
+    if let Ok(mut cache) = metrics_cache().lock() {
+        *cache = None;
+    }
+}
+
 pub async fn sample_metrics_from_xray(
     local_port: u16,
+    mode: ConnectionMode,
     active_outbound_tag: Option<&str>,
 ) -> Result<RuntimeMetricsSnapshot, String> {
     let metrics_port = metrics_listen_port(local_port).map_err(|error| error.user_message)?;
@@ -158,6 +165,7 @@ pub async fn sample_metrics_from_xray(
 
     let client = reqwest::Client::builder()
         .timeout(METRICS_HTTP_TIMEOUT)
+        .no_proxy()
         .build()
         .map_err(|error| format!("Could not initialize metrics client: {error}"))?;
 
@@ -170,13 +178,12 @@ pub async fn sample_metrics_from_xray(
         .await
         .map_err(|error| format!("Could not parse Xray metrics response: {error}"))?;
 
+    let inbound_tag = match mode {
+        ConnectionMode::Proxy => XrayInboundProfile::DesktopMixed.inbound_tag(),
+        ConnectionMode::Tunnel => proxy_core::consts::net::TUNNEL_INBOUND_TAG,
+    };
     let now = now_ms();
-    let mut snapshot = parse_xray_debug_vars(
-        &body,
-        XrayInboundProfile::DesktopMixed.inbound_tag(),
-        active_outbound_tag,
-        now,
-    );
+    let mut snapshot = parse_xray_debug_vars(&body, inbound_tag, active_outbound_tag, now);
 
     let mut cache = metrics_cache().lock().expect("compat metrics cache lock");
 
@@ -189,7 +196,8 @@ pub async fn sample_metrics_from_xray(
     }
 
     if let Some(previous) = cache.as_ref() {
-        if snapshot.rx_bytes_total == 0
+        if snapshot.source != MetricsSource::XrayStats
+            && snapshot.rx_bytes_total == 0
             && snapshot.tx_bytes_total == 0
             && previous.source != MetricsSource::Unavailable
         {
@@ -197,7 +205,10 @@ pub async fn sample_metrics_from_xray(
             snapshot.tx_bytes_total = previous.tx_bytes_total;
         }
 
-        if snapshot.sampled_at > previous.sampled_at {
+        if snapshot.sampled_at > previous.sampled_at
+            && snapshot.rx_bytes_total >= previous.rx_bytes_total
+            && snapshot.tx_bytes_total >= previous.tx_bytes_total
+        {
             let delta_ms =
                 u64::try_from(snapshot.sampled_at - previous.sampled_at).unwrap_or(u64::MAX);
             snapshot.rx_bps = compute_bps(

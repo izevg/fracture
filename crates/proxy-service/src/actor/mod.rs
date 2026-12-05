@@ -6,6 +6,14 @@ mod op;
 
 pub use handle::ServiceHandle;
 
+pub(crate) fn desktop_relay_executable() -> Option<std::path::PathBuf> {
+    engine_ops::relay_executable()
+}
+
+pub(crate) fn relay_executable_available() -> bool {
+    desktop_relay_executable().is_some()
+}
+
 use op::{ActorOp, ActorRequest};
 
 use std::future::Future;
@@ -15,11 +23,12 @@ use std::time::{Duration, Instant};
 
 use proxy_core::{
     apply_runtime_capability_gates, IpcCommand, IpcErrorKind, IpcResponse, ProxyError, ProxyStatus,
-    StatusSnapshot, SubscriptionProgressPhase,
+    StatusSnapshot, SubscriptionProgressPhase, VkAuthStatus,
 };
 use proxy_ipc::{PeerIdentity, ProgressSink};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{interval, MissedTickBehavior};
+use zeroize::Zeroizing;
 
 use crate::ops::{config_ops, status::cached_proxy_status};
 use crate::runtime::supervisor::{SupervisorConfig, XraySupervisor};
@@ -87,6 +96,9 @@ struct ServiceActor {
     state: InnerState,
     rx: mpsc::Receiver<ActorControl>,
     status_tx: watch::Sender<StatusSnapshot>,
+    vk_auth: crate::relay_auth::VkAuthStore,
+    vk_auth_status_tx: watch::Sender<VkAuthStatus>,
+    vk_auth_token_tx: watch::Sender<Option<Zeroizing<String>>>,
     supervisor: XraySupervisor,
     listening: bool,
     active_outbound: Option<String>,
@@ -102,6 +114,7 @@ struct ServiceActor {
     engine_swap: bool,
     relay: Option<engine_ops::RelaySession>,
     allow_relay_fallback: bool,
+    preferred_binding_id: Option<String>,
     /// Bumped by the handle on every Disconnect; aborts a carousel in flight.
     abort_rx: watch::Receiver<u64>,
     /// Disconnect generation this connect/re-probe belongs to; a later bump aborts it.
@@ -115,7 +128,11 @@ struct ServiceActor {
 impl ServiceActor {
     async fn run(mut self) {
         self.reconcile_startup().await;
-        self.active_outbound = refresh_active_outbound(&self.state.xray_config_path);
+        let _ = crate::subscription::cache::cached_links(&mut self.state).await;
+        self.active_outbound = refresh_active_outbound(
+            &self.state.xray_config_path,
+            self.state.config.selected_profile_tag.as_deref(),
+        );
         self.publish();
 
         let mut listen_ticks = interval(LISTEN_POLL);
@@ -243,9 +260,17 @@ impl ServiceActor {
             ActorRequest::Enable {
                 mode,
                 allow_relay_fallback,
+                preferred_binding_id,
             } => {
-                self.start_enable(mode, allow_relay_fallback, abort_gen, reply, &peer)
-                    .await;
+                self.start_enable(
+                    mode,
+                    allow_relay_fallback,
+                    preferred_binding_id,
+                    abort_gen,
+                    reply,
+                    &peer,
+                )
+                .await;
                 return;
             }
             ActorRequest::Op(op) => op,
@@ -372,7 +397,10 @@ impl ServiceActor {
                     self.follow_saved_mode(&mut responses, peer).await;
                 }
                 self.sync_exit_watch();
-                self.active_outbound = refresh_active_outbound(&self.state.xray_config_path);
+                self.active_outbound = refresh_active_outbound(
+                    &self.state.xray_config_path,
+                    self.state.config.selected_profile_tag.as_deref(),
+                );
                 self.publish();
                 responses
             }
@@ -388,7 +416,10 @@ impl ServiceActor {
                 )
                 .await;
                 self.sync_exit_watch();
-                self.active_outbound = refresh_active_outbound(&self.state.xray_config_path);
+                self.active_outbound = refresh_active_outbound(
+                    &self.state.xray_config_path,
+                    self.state.config.selected_profile_tag.as_deref(),
+                );
                 self.publish();
                 responses
             }
@@ -408,6 +439,26 @@ impl ServiceActor {
                 )
                 .await
             }
+            ActorOp::SaveVkAuthToken {
+                access_token,
+                user_id,
+                expires_in_secs,
+            } => match self.vk_auth.save(access_token, user_id, expires_in_secs) {
+                Ok(status) => {
+                    let _ = self.vk_auth_status_tx.send(status.clone());
+                    let _ = self.vk_auth_token_tx.send(self.vk_auth.access_token());
+                    vec![IpcResponse::VkAuthStatus { status }]
+                }
+                Err(error) => vec![IpcResponse::err(error)],
+            },
+            ActorOp::ClearVkAuthToken => match self.vk_auth.clear() {
+                Ok(status) => {
+                    let _ = self.vk_auth_status_tx.send(status.clone());
+                    let _ = self.vk_auth_token_tx.send(None);
+                    vec![IpcResponse::VkAuthStatus { status }]
+                }
+                Err(error) => vec![IpcResponse::err(error)],
+            },
         }
     }
 
@@ -420,7 +471,11 @@ impl ServiceActor {
             self.supervisor.state = crate::runtime::supervisor::EngineState::Starting;
             self.enable_started_at = Some(Instant::now());
         }
-        self.active_outbound = refresh_active_outbound(&self.state.xray_config_path);
+        self.active_outbound = refresh_active_outbound(
+            &self.state.xray_config_path,
+            self.state.config.selected_profile_tag.as_deref(),
+        );
+        crate::telemetry::paths::clear_measurements();
         self.cached_proxy = cached_proxy_status(&self.state);
         self.publish();
     }
@@ -475,6 +530,9 @@ pub async fn spawn_with_supervisor(
     let (tx, rx) = mpsc::channel(32);
     let initial = StatusSnapshot::default();
     let (status_tx, status_rx) = watch::channel(initial);
+    let vk_auth = crate::relay_auth::VkAuthStore::load_from_state_dir(&state.state_dir);
+    let (vk_auth_status_tx, vk_auth_status_rx) = watch::channel(vk_auth.status());
+    let (vk_auth_token_tx, vk_auth_token_rx) = watch::channel(vk_auth.access_token());
     let exit_rx = state.xray_engine.subscribe_exit();
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (abort_tx, abort_rx) = watch::channel(0u64);
@@ -486,6 +544,9 @@ pub async fn spawn_with_supervisor(
         state,
         rx,
         status_tx,
+        vk_auth,
+        vk_auth_status_tx,
+        vk_auth_token_tx,
         supervisor: XraySupervisor::new(supervisor_config),
         listening: false,
         active_outbound: None,
@@ -497,6 +558,7 @@ pub async fn spawn_with_supervisor(
         engine_swap: false,
         relay: None,
         allow_relay_fallback: false,
+        preferred_binding_id: None,
         abort_rx,
         connect_gen: 0,
         exit_rx,
@@ -510,6 +572,8 @@ pub async fn spawn_with_supervisor(
     let handle = ServiceHandle {
         tx,
         status: status_rx,
+        vk_auth_status: vk_auth_status_rx,
+        vk_auth_token: vk_auth_token_rx,
         xray_error_log_path,
         cancel: cancel_tx,
         abort: abort_tx,

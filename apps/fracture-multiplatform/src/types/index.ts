@@ -21,6 +21,8 @@ export type {
   LogTailRequest,
   LogTailResponse,
   MetricsSource,
+  PathAvailability,
+  PathProbeState,
   ProfileDescriptor,
   ProfileFeature,
   ProfileProtocol,
@@ -38,11 +40,16 @@ export type {
   SubscriptionProgress,
   SubscriptionProgressPhase,
   SubscriptionSource,
+  TransportPathKind,
+  TransportPathMetrics,
+  TransportPathsSnapshot,
   TransportTuningConfig,
   TransportTuningProfile,
   TunnelSettings,
   TunnelDnsDegraded,
   TunnelStatus,
+  VkAuthStatus,
+  VkTurnTestResult,
   WhitelistEntry,
 } from "./generated";
 
@@ -50,6 +57,16 @@ import type { BuildInfo } from "./generated/BuildInfo";
 import type { ConnectMethodStatus } from "./generated/ConnectMethodStatus";
 import type { RuntimeMetricsSnapshot } from "./generated/RuntimeMetricsSnapshot";
 import type { OnboardingPersistence as GeneratedOnboardingPersistence } from "./generated/OnboardingPersistence";
+
+export type {
+  DesktopPermissionsStatus,
+  FeatureVariant,
+  MacosSettingsPane,
+  TvPairingMode,
+  TvPairingReceivedPayload,
+  TvPairingSession,
+  UpdateProgressEvent,
+} from "./platformFeatures";
 
 export type WizardStepId =
   | "welcome"
@@ -120,13 +137,16 @@ export type AndroidSettingsAction =
   | "battery_optimization_settings"
   | "vpn_settings"
   | "request_notifications_permission"
+  | "install_unknown_apps"
   | "manual";
 
 export type OpenSettingsTarget =
   | "app_notifications"
   | "app_details"
   | "battery_request"
+  | "battery_settings"
   | "vpn_settings"
+  | "install_unknown_apps"
   | "system_settings"
   | "none";
 
@@ -161,6 +181,8 @@ export interface AndroidPermissionStatus {
   sdk_version: number;
   notifications_enabled: boolean | null;
   battery_optimization_ignored: boolean | null;
+  can_install_packages?: boolean;
+  installer_source?: "play_store" | "sideload" | "unknown";
 }
 
 export interface MobileRuntimeView {

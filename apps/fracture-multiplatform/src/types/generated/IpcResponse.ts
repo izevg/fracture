@@ -9,9 +9,12 @@ import type { StatusSnapshot } from "./StatusSnapshot";
 import type { SubscriptionCapabilities } from "./SubscriptionCapabilities";
 import type { SubscriptionMetadata } from "./SubscriptionMetadata";
 import type { SubscriptionProgress } from "./SubscriptionProgress";
+import type { TransportPathsSnapshot } from "./TransportPathsSnapshot";
+import type { VkAuthStatus } from "./VkAuthStatus";
+import type { VkTurnTestResult } from "./VkTurnTestResult";
 import type { WhitelistEntry } from "./WhitelistEntry";
 
 /**
  * Typed response envelope returned by the service.
  */
-export type IpcResponse =  { "response": "status", snapshot: StatusSnapshot, } | { "response": "metrics", snapshot: RuntimeMetricsSnapshot, } | { "response": "config", config: AppConfig, } | { "response": "rules", whitelist: Array<WhitelistEntry>, bypass: Array<BypassEntry>, } | { "response": "subscription", metadata: SubscriptionMetadata, } | { "response": "progress", progress: SubscriptionProgress, } | { "response": "xray_config_preview", config: Record<string, unknown>, capabilities: SubscriptionCapabilities, selected_profile_tag: string | null, } | { "response": "log_tail", events: Array<LogEvent>, next_cursor: number | null, } | { "response": "ok" } | { "response": "error", kind: IpcErrorKind, message: string, error: ProxyError, };
+export type IpcResponse =  { "response": "status", snapshot: StatusSnapshot, } | { "response": "metrics", snapshot: RuntimeMetricsSnapshot, } | { "response": "metrics_history", latest: RuntimeMetricsSnapshot, samples: Array<RuntimeMetricsSnapshot>, } | { "response": "transport_paths", snapshot: TransportPathsSnapshot, } | { "response": "config", config: AppConfig, } | { "response": "rules", whitelist: Array<WhitelistEntry>, bypass: Array<BypassEntry>, } | { "response": "subscription", metadata: SubscriptionMetadata, } | { "response": "progress", progress: SubscriptionProgress, } | { "response": "xray_config_preview", config: Record<string, unknown>, capabilities: SubscriptionCapabilities, selected_profile_tag: string | null, } | { "response": "log_tail", events: Array<LogEvent>, next_cursor: number | null, } | { "response": "vk_auth_status", status: VkAuthStatus, } | { "response": "vk_turn_test", result: VkTurnTestResult, } | { "response": "ok" } | { "response": "error", kind: IpcErrorKind, message: string, error: ProxyError, };

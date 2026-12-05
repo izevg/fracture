@@ -4,6 +4,7 @@
 mod android;
 #[cfg(desktop)]
 mod commands;
+mod external;
 #[cfg(desktop)]
 mod ipc;
 #[cfg(desktop)]
@@ -12,11 +13,13 @@ mod macos;
 #[cfg_attr(not(mobile), allow(dead_code))]
 mod mobile;
 mod preferences;
+mod relay_auth;
 mod relay_preferences;
 #[cfg(test)]
 mod stamp;
 #[cfg(desktop)]
 mod tray;
+mod tv_pair;
 #[cfg(desktop)]
 mod types;
 #[cfg(desktop)]
@@ -81,8 +84,20 @@ pub fn run() {
             .setup(setup_desktop)
             .invoke_handler(tauri::generate_handler![
                 commands::get_status,
+                commands::permissions::get_desktop_permissions_status,
+                commands::permissions::open_macos_settings,
+                external::open_external_url,
+                tv_pair::start_tv_pairing,
+                tv_pair::stop_tv_pairing,
+                tv_pair::get_tv_pairing_status,
                 relay_preferences::get_allow_relay_fallback,
                 relay_preferences::set_allow_relay_fallback,
+                relay_auth::get_vk_auth_status,
+                relay_auth::start_vk_login,
+                relay_auth::open_vk_auth_in_browser,
+                relay_auth::complete_vk_login_from_url,
+                relay_auth::logout_vk,
+                relay_auth::test_vk_turn_credentials,
                 commands::connect,
                 commands::disable_proxy,
                 commands::restart_engine,
@@ -98,6 +113,9 @@ pub fn run() {
                 commands::open_logs,
                 commands::tail_logs,
                 commands::get_metrics,
+                commands::get_metrics_history,
+                commands::get_transport_paths,
+                commands::compare_transport_paths,
                 commands::get_macos_daemon_status,
                 commands::get_macos_service_freshness,
                 commands::get_app_build,
@@ -133,7 +151,8 @@ pub fn run() {
         android::logger::init();
         let builder = tauri::Builder::default()
             .plugin(android::settings_plugin::init())
-            .plugin(android::vpn_plugin::init());
+            .plugin(android::vpn_plugin::init())
+            .plugin(android::relay_auth::init());
         #[cfg(target_os = "android")]
         let builder = builder
             .plugin(android::update::init())
@@ -141,8 +160,18 @@ pub fn run() {
         builder
             .setup(setup_mobile)
             .invoke_handler(tauri::generate_handler![
+                external::open_external_url,
+                tv_pair::start_tv_pairing,
+                tv_pair::stop_tv_pairing,
+                tv_pair::get_tv_pairing_status,
                 relay_preferences::get_allow_relay_fallback,
                 relay_preferences::set_allow_relay_fallback,
+                relay_auth::get_vk_auth_status,
+                relay_auth::start_vk_login,
+                relay_auth::open_vk_auth_in_browser,
+                relay_auth::complete_vk_login_from_url,
+                relay_auth::logout_vk,
+                relay_auth::test_vk_turn_credentials,
                 #[cfg(target_os = "android")]
                 update::check_desktop_update,
                 #[cfg(target_os = "android")]
@@ -160,6 +189,7 @@ pub fn run() {
                 mobile::open_android_settings,
                 mobile::get_device_profile,
                 mobile::preview_android_xray_config,
+                mobile::preview_xray_config,
                 mobile::install_android_subscription,
                 mobile::get_stored_android_subscription,
                 mobile::delete_android_subscription,
@@ -173,6 +203,8 @@ pub fn run() {
                 mobile::get_android_vpn_logs,
                 mobile::get_android_vpn_metrics,
                 mobile::get_android_vpn_metrics_history,
+                mobile::get_android_transport_paths,
+                mobile::compare_android_transport_paths,
                 mobile::get_android_routing,
                 mobile::save_android_routing,
                 mobile::get_mobile_onboarding,

@@ -1,11 +1,13 @@
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { openExternalUrl } from "@/shared/ipc/tauri";
+
 function externalUrl(href: string | undefined): string | undefined {
   if (!href) return undefined;
   try {
     const url = new URL(href);
-    if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) {
+    if (url.protocol === "https:" && !url.username && !url.password) {
       return url.href;
     }
   } catch {
@@ -18,9 +20,18 @@ const components: Components = {
   a({ children, href }) {
     const url = externalUrl(href);
     return url ? (
-      <a className="neo-focus-ring text-tertiary-fixed underline" href={url} target="_blank" rel="noopener noreferrer">
+      <button
+        type="button"
+        role="link"
+        className="neo-focus-ring inline min-h-11 text-start text-tertiary-fixed underline"
+        onClick={() => {
+          void openExternalUrl(url).catch((error: unknown) => {
+            console.warn("[fracture] opening release notes link failed", error);
+          });
+        }}
+      >
         {children}
-      </a>
+      </button>
     ) : children;
   },
   img: ({ alt }) => alt,

@@ -1,7 +1,34 @@
 //! macOS SMAppService registration for the embedded LaunchDaemon (macOS 13+).
 
 use proxy_core::BuildInfo;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacosSettingsPane {
+    LoginItems,
+    Network,
+    Notifications,
+    PrivacySecurity,
+    FullDiskAccess,
+    Firewall,
+    SystemExtensions,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacosSettingsPane {
+    fn url(self) -> &'static str {
+        match self {
+            Self::LoginItems => "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+            Self::Network => "x-apple.systempreferences:com.apple.Network-Settings.extension",
+            Self::Notifications => "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+            Self::PrivacySecurity => "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension",
+            Self::FullDiskAccess => "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
+            Self::Firewall => "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall",
+            Self::SystemExtensions => "x-apple.systempreferences:com.apple.System-Extensions-Settings.extension",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,8 +213,12 @@ mod platform {
     }
 
     pub fn open_login_items_settings() -> Result<(), String> {
-        // Opens Login Items & Extensions (background items approval UI).
-        open::that("x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        open_settings(super::MacosSettingsPane::LoginItems)
+    }
+
+    pub fn open_settings(pane: super::MacosSettingsPane) -> Result<(), String> {
+        open::that(pane.url())
+            .or_else(|_| open::that("x-apple.systempreferences:com.apple.SystemPreferences"))
             .map_err(|error| format!("Could not open System Settings: {error}"))
     }
 
@@ -625,6 +656,10 @@ mod platform {
         Err("macOS background service management is only available on macOS.".to_string())
     }
 
+    pub fn open_settings(_: super::MacosSettingsPane) -> Result<(), String> {
+        Err("macOS System Settings is only available on macOS.".to_string())
+    }
+
     pub fn install_unsigned_daemon() -> Result<MacosDaemonRegistrationView, String> {
         Err("macOS unsigned service fallback is only available on macOS.".to_string())
     }
@@ -647,7 +682,7 @@ pub use platform::refresh_daemon;
 
 pub use platform::{
     get_registration_status, get_service_freshness, install_unsigned_daemon,
-    open_login_items_settings, register_daemon, unregister_daemon,
+    open_login_items_settings, open_settings, register_daemon, unregister_daemon,
 };
 
 #[cfg(test)]
@@ -656,6 +691,35 @@ mod tests {
 
     fn build(sha: &str) -> BuildInfo {
         BuildInfo::new("1.0.6", sha)
+    }
+
+    #[test]
+    fn system_settings_panes_deserialize_and_use_extension_urls() {
+        for (pane, suffix) in [
+            ("login_items", "com.apple.LoginItems-Settings.extension"),
+            ("network", "com.apple.Network-Settings.extension"),
+            (
+                "notifications",
+                "com.apple.Notifications-Settings.extension",
+            ),
+            (
+                "privacy_security",
+                "com.apple.settings.PrivacySecurity.extension",
+            ),
+            (
+                "full_disk_access",
+                "com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
+            ),
+            ("firewall", "com.apple.Network-Settings.extension?Firewall"),
+            (
+                "system_extensions",
+                "com.apple.System-Extensions-Settings.extension",
+            ),
+        ] {
+            let parsed: MacosSettingsPane =
+                serde_json::from_value(serde_json::json!(pane)).unwrap();
+            assert_eq!(parsed.url(), format!("x-apple.systempreferences:{suffix}"));
+        }
     }
 
     #[test]

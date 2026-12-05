@@ -9,32 +9,31 @@ import (
 
 	"fracture.local/relay/contract"
 	"fracture.local/relay/netenv"
-	"fracture.local/relay/telemost"
-	"fracture.local/relay/vk"
+	"fracture.local/relay/ports"
+	"fracture.local/relay/registry"
 )
 
 // ProviderSession is an active provider runtime that can be stopped deterministically.
-type ProviderSession interface {
-	Stop() error
-}
+type ProviderSession = ports.Session
 
-// StartFunc starts a provider session for a validated request.
+// StartFunc starts a provider session for a validated provider call.
 // leaseCtx lives for the lifetime of the active lease until Stop/StopAll;
 // prepCtx carries only the bounded startup deadline_ms.
 type StartFunc func(
 	leaseCtx context.Context,
 	prepCtx context.Context,
-	req *contract.ValidatedRequest,
+	call *registry.ValidatedCall,
 	env *netenv.Env,
-	onReady func(loopbackPort int, endpoints []string),
-	onLost func(errorKind string, reason string),
-) (ProviderSession, error)
+	cb ports.Callbacks,
+) (ports.Session, error)
 
 // Manager owns active relay leases, enforces generation/deadline/stop lifecycles, and serializes events.
+// It depends solely on ports + registry and never imports concrete bypass provider packages.
 type Manager struct {
 	nextLease atomic.Int64
 	mu        sync.Mutex
 	leases    map[int64]*leaseEntry
+	reg       *registry.Registry
 	starter   StartFunc
 }
 
@@ -52,48 +51,49 @@ type leaseEntry struct {
 	mu        sync.Mutex
 	stopped   bool
 	lastPhase string
-	prov      ProviderSession
+	prov      ports.Session
 	emitMu    sync.Mutex
 	onEvent   func(contract.Event)
 }
 
-// NewManager creates a Manager using the production VK and Telemost adapters.
-func NewManager() *Manager {
-	return NewManagerWithStarter(defaultStart)
+// NewManager creates a Manager backed by the supplied Provider Registry.
+func NewManager(reg *registry.Registry) *Manager {
+	return NewManagerWithStarter(reg, nil)
 }
 
 // NewManagerWithStarter creates a Manager with an injected provider starter (for testing).
-func NewManagerWithStarter(starter StartFunc) *Manager {
+func NewManagerWithStarter(reg *registry.Registry, starter StartFunc) *Manager {
+	if reg == nil {
+		reg = registry.New()
+	}
 	if starter == nil {
 		starter = defaultStart
 	}
 	return &Manager{
 		leases:  make(map[int64]*leaseEntry),
+		reg:     reg,
 		starter: starter,
 	}
+}
+
+// Registry returns the provider registry bound to this Manager (used for capability discovery).
+func (m *Manager) Registry() *registry.Registry {
+	return m.reg
 }
 
 func defaultStart(
 	leaseCtx context.Context,
 	prepCtx context.Context,
-	req *contract.ValidatedRequest,
+	call *registry.ValidatedCall,
 	env *netenv.Env,
-	onReady func(loopbackPort int, endpoints []string),
-	onLost func(errorKind string, reason string),
-) (ProviderSession, error) {
-	switch req.Provider {
-	case contract.ProviderVKTurn:
-		return vk.Start(leaseCtx, prepCtx, req, env, onReady, onLost)
-	case contract.ProviderTelemostSFU:
-		return telemost.Start(leaseCtx, prepCtx, req, env, onReady, onLost)
-	default:
-		return nil, &contract.TypedError{Kind: contract.ErrKindUnsupportedProvider, Reason: "unsupported provider"}
-	}
+	cb ports.Callbacks,
+) (ports.Session, error) {
+	return call.Provider.Start(leaseCtx, prepCtx, call.Request, call.Params, env, cb)
 }
 
-// Prepare validates rawRequest synchronously, allocates a positive lease ID prior to network work,
-// optionally invokes onAccepted with the lease metadata before emitting preparing/ready/failed,
-// and launches the provider session asynchronously.
+// Prepare validates rawRequest synchronously via the Registry, allocates a positive lease ID
+// prior to network work, optionally invokes onAccepted with the lease metadata before emitting
+// preparing/ready/failed, and launches the provider session asynchronously.
 func (m *Manager) Prepare(
 	rawRequest string,
 	hooks netenv.Hooks,
@@ -102,7 +102,7 @@ func (m *Manager) Prepare(
 	onAccepted func(lease int64, generation int64, epoch int64),
 	onEvent func(contract.Event),
 ) (int64, error) {
-	parsed, terr := contract.ParseAndValidateRequest(rawRequest)
+	call, terr := m.reg.ParseAndValidate(rawRequest)
 	if terr != nil {
 		return 0, terr
 	}
@@ -110,13 +110,14 @@ func (m *Manager) Prepare(
 		return 0, &contract.TypedError{Kind: contract.ErrKindInvalidRequest, Reason: "network hooks required"}
 	}
 
+	req := call.Request
 	leaseID := m.nextLease.Add(1)
 	leaseCtx, leaseCancel := context.WithCancel(context.Background())
 
 	entry := &leaseEntry{
 		lease:       leaseID,
-		generation:  parsed.Generation,
-		epoch:       parsed.NetworkEpoch,
+		generation:  req.Generation,
+		epoch:       req.NetworkEpoch,
 		leaseCancel: leaseCancel,
 		done:        make(chan struct{}),
 		stopDone:    make(chan struct{}),
@@ -129,31 +130,31 @@ func (m *Manager) Prepare(
 	m.mu.Unlock()
 
 	if onAccepted != nil {
-		onAccepted(leaseID, parsed.Generation, parsed.NetworkEpoch)
+		onAccepted(leaseID, req.Generation, req.NetworkEpoch)
 	}
 
 	env := &netenv.Env{
 		Hooks:           hooks,
-		NetworkEpoch:    parsed.NetworkEpoch,
-		PhysicalIfIndex: parsed.PhysicalIfIndex,
-		ResolverAddrs:   parsed.ResolverAddrs,
+		NetworkEpoch:    req.NetworkEpoch,
+		PhysicalIfIndex: req.PhysicalIfIndex,
+		ResolverAddrs:   req.ResolverAddrs,
 		EndpointGate:    gate,
 		RequireHooks:    requireHooks,
 	}
 
-	go m.runLease(leaseCtx, entry, parsed, env)
+	go m.runLease(leaseCtx, entry, call, env)
 	return leaseID, nil
 }
 
 func (m *Manager) runLease(
 	leaseCtx context.Context,
 	entry *leaseEntry,
-	parsed *contract.ValidatedRequest,
+	call *registry.ValidatedCall,
 	env *netenv.Env,
 ) {
 	defer close(entry.done)
 
-	prepCtx, prepCancel := context.WithTimeout(leaseCtx, time.Duration(parsed.DeadlineMS)*time.Millisecond)
+	prepCtx, prepCancel := context.WithTimeout(leaseCtx, time.Duration(call.Request.DeadlineMS)*time.Millisecond)
 	defer prepCancel()
 
 	entry.emit(contract.Event{
@@ -173,43 +174,45 @@ func (m *Manager) runLease(
 	prov, err := m.starter(
 		leaseCtx,
 		prepCtx,
-		parsed,
+		call,
 		env,
-		func(port int, endpoints []string) {
-			readyEmitted.Do(func() {
+		ports.Callbacks{
+			OnReady: func(port int, endpoints []string) {
+				readyEmitted.Do(func() {
+					if entry.isStopped() {
+						return
+					}
+					entry.mu.Lock()
+					entry.lastPhase = contract.PhaseReady
+					entry.mu.Unlock()
+					entry.emit(contract.Event{
+						Version:           contract.ContractVersion,
+						Lease:             entry.lease,
+						Generation:        entry.generation,
+						NetworkEpoch:      entry.epoch,
+						Kind:              contract.EventReady,
+						Phase:             contract.PhaseReady,
+						LoopbackPort:      port,
+						PhysicalEndpoints: endpoints,
+					})
+				})
+			},
+			OnLost: func(errorKind string, reason string) {
 				if entry.isStopped() {
 					return
 				}
-				entry.mu.Lock()
-				entry.lastPhase = contract.PhaseReady
-				entry.mu.Unlock()
 				entry.emit(contract.Event{
-					Version:           contract.ContractVersion,
-					Lease:             entry.lease,
-					Generation:        entry.generation,
-					NetworkEpoch:      entry.epoch,
-					Kind:              contract.EventReady,
-					Phase:             contract.PhaseReady,
-					LoopbackPort:      port,
-					PhysicalEndpoints: endpoints,
+					Version:      contract.ContractVersion,
+					Lease:        entry.lease,
+					Generation:   entry.generation,
+					NetworkEpoch: entry.epoch,
+					Kind:         contract.EventLost,
+					Phase:        contract.PhaseLost,
+					ErrorKind:    errorKind,
+					LastPhase:    entry.currentPhase(),
+					Reason:       reason,
 				})
-			})
-		},
-		func(errorKind string, reason string) {
-			if entry.isStopped() {
-				return
-			}
-			entry.emit(contract.Event{
-				Version:      contract.ContractVersion,
-				Lease:        entry.lease,
-				Generation:   entry.generation,
-				NetworkEpoch: entry.epoch,
-				Kind:         contract.EventLost,
-				Phase:        contract.PhaseLost,
-				ErrorKind:    errorKind,
-				LastPhase:    entry.currentPhase(),
-				Reason:       reason,
-			})
+			},
 		},
 	)
 

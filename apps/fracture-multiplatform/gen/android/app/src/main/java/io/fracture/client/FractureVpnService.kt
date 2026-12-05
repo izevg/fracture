@@ -17,7 +17,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.ResultReceiver
 import android.os.SystemClock
+import androidx.core.content.IntentCompat
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.fracture.client.core.ReconnectPolicy
@@ -35,6 +37,7 @@ import io.fracture.client.vpn.relay.RelaySessionCoordinator
 import io.fracture.client.vpn.relay.RelaySocketProtector
 import io.fracture.client.vpn.relay.RelayStartGate
 import io.fracture.client.vpn.relay.egress.RelayEgressPlan
+import io.fracture.client.vpn.telemetry.AndroidTunnelPingProbe
 import io.fracture.client.vpn.relay.recovery.RelayRecoveryAttempt
 import io.fracture.client.vpn.relay.recovery.RelayRecoveryNative
 import io.fracture.client.vpn.relay.recovery.RelayRecoveryPlan
@@ -59,10 +62,12 @@ class FractureVpnService : VpnService() {
 
         const val ACTION_START = "io.fracture.client.vpn.START"
         const val ACTION_STOP = "io.fracture.client.vpn.STOP"
+        const val ACTION_RESUME_AFTER_UPDATE = "io.fracture.client.vpn.RESUME_AFTER_UPDATE"
         const val ACTION_PREPARE_RELAY = "io.fracture.client.vpn.PREPARE_RELAY"
         const val ACTION_STOP_RELAY_IF_IDLE = "io.fracture.client.vpn.STOP_RELAY_IF_IDLE"
         const val EXTRA_SPEC_PATH = "spec_path"
         const val EXTRA_DESIRE_SEQ = "desire_seq"
+        const val EXTRA_STOP_RESULT = "stop_result"
         const val EXTRA_RELAY_REQUEST = "relay_request"
         const val EXTRA_RELAY_SESSION_ID = "relay_session_id"
         const val EXTRA_RELAY_GENERATION = "relay_generation"
@@ -75,6 +80,11 @@ class FractureVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val LOG_SYNC_INTERVAL_MS = 2000L
         private const val METRICS_STOP_AWAIT_MS = 1500L
+        private const val PING_DIRECT_FOREGROUND_MS = 10_000L
+        private const val PING_RELAY_FOREGROUND_MS = 15_000L
+        private const val PING_BACKGROUND_MS = 30_000L
+        private const val PING_DIRECT_TIMEOUT_MS = 5_000
+        private const val PING_RELAY_TIMEOUT_MS = 10_000
     }
 
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -83,6 +93,10 @@ class FractureVpnService : VpnService() {
     private val ioExecutor: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "fracture-vpn-io").apply { isDaemon = true }
+        }
+    private val pingExecutor: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "fracture-vpn-ping").apply { isDaemon = true }
         }
     private val recoveryExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "fracture-relay-recovery").apply { isDaemon = true }
@@ -120,6 +134,11 @@ class FractureVpnService : VpnService() {
     private var recoveredRelayOwner: Pair<Long, String>? = null
     private var logSyncFuture: ScheduledFuture<*>? = null
     private var metricsSyncFuture: ScheduledFuture<*>? = null
+    private var pingSyncFuture: ScheduledFuture<*>? = null
+    @Volatile
+    private var activePingProbe: AndroidTunnelPingProbe? = null
+    @Volatile
+    private var activeSessionIsRelay: Boolean = false
     private val metricsRunning = AtomicBoolean(false)
     private val metricsGeneration = AtomicLong(0L)
     private val logSyncRunning = AtomicBoolean(false)
@@ -170,9 +189,11 @@ class FractureVpnService : VpnService() {
                 // User STOP is never filtered by session id (RC5). Record the OFF seq on main
                 // so a START still queued on the executor sees it before establish().
                 val stopSeq = intent.getLongExtra(EXTRA_DESIRE_SEQ, 0L)
+                val result = IntentCompat.getParcelableExtra(intent, EXTRA_STOP_RESULT, ResultReceiver::class.java)
                 latestStopSeq.accumulateAndGet(stopSeq) { a, b -> maxOf(a, b) }
                 runOnLifecycle {
                     stopVpnInternal(userInitiated = true, stopStartId = startId)
+                    result?.send(0, null)
                 }
                 return START_NOT_STICKY
             }
@@ -285,7 +306,7 @@ class FractureVpnService : VpnService() {
                 }
                 return START_NOT_STICKY
             }
-            null -> return handleStickyRestart(startId)
+            null, ACTION_RESUME_AFTER_UPDATE -> return handleStickyRestart(startId)
             else -> return START_NOT_STICKY
         }
     }
@@ -345,10 +366,12 @@ class FractureVpnService : VpnService() {
                 }
                 updateVpnStatus(destroyStatus, message)
             }
-            if (cleanup) {
+            if (cleanup || !VpnStatusStore.isReconnectDesired()) {
                 clearMetricsSession()
             }
+            activePingProbe = null
             ioExecutor.shutdownNow()
+            pingExecutor.shutdownNow()
             recoveryExecutor.shutdownNow()
             lifecycleDestroyed = true
             relayProtector.unbindVpnService(this)
@@ -956,15 +979,91 @@ class FractureVpnService : VpnService() {
      * Called on the lifecycle thread; the chain itself lives on [ioExecutor] and
      * carries a generation token so a stale tick can never reschedule.
      */
-    private fun startMetricsSync(preserveSession: Boolean) {
+    private fun startMetricsSync(
+        preserveSession: Boolean,
+        initialPingMs: Int? = null,
+    ) {
         val generation = metricsGeneration.incrementAndGet()
         val sessionKey = resolveMetricsSessionId(preserveSession)
         VpnMetricsStore.configureSession(sessionKey)
+        if (initialPingMs != null && initialPingMs > 0) {
+            VpnMetricsStore.recordPing(initialPingMs, expectedSessionId = sessionKey)
+        }
         metricsRunning.set(true)
         runOnIo {
             metricsSyncFuture?.cancel(false)
             metricsSyncFuture = null
             tickMetrics(generation, sessionKey)
+        }
+        val probe = activePingProbe
+        val isRelay = activeSessionIsRelay
+        if (probe != null && !pingExecutor.isShutdown) {
+            val initialDelay = if (initialPingMs != null) {
+                if (isRelay) PING_RELAY_FOREGROUND_MS else PING_DIRECT_FOREGROUND_MS
+            } else {
+                500L
+            }
+            try {
+                pingSyncFuture?.cancel(false)
+                pingSyncFuture = pingExecutor.schedule(
+                    { tickPing(generation, sessionKey, probe, isRelay) },
+                    initialDelay,
+                    TimeUnit.MILLISECONDS,
+                )
+            } catch (_: RejectedExecutionException) {
+                // Destroyed: chain ends.
+            }
+        }
+    }
+
+    /** Runs on [pingExecutor] only so slow network RTT probes never stall byte-counter ticks. */
+    private fun tickPing(
+        generation: Long,
+        sessionKey: String,
+        probe: AndroidTunnelPingProbe,
+        isRelay: Boolean,
+    ) {
+        if (!VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation)) {
+            return
+        }
+        try {
+            if (VpnStatusStore.current().state == VpnStatusStore.State.CONNECTED) {
+                val timeoutMs = if (isRelay) PING_RELAY_TIMEOUT_MS else PING_DIRECT_TIMEOUT_MS
+                val rttMs = probe.measureRttMs(timeoutMs) {
+                    VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation) &&
+                        VpnStatusStore.current().state == VpnStatusStore.State.CONNECTED &&
+                        !destroyRequested
+                }
+                if (VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation)) {
+                    VpnMetricsStore.recordPing(rttMs, expectedSessionId = sessionKey)
+                }
+            }
+        } catch (error: Exception) {
+            logWarn(VpnLogStore.Source.SERVICE, "[fracture] ping probe tick failed", error)
+            if (VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation)) {
+                VpnMetricsStore.recordPing(null, expectedSessionId = sessionKey)
+            }
+        }
+        if (!VpnServiceLifecycle.shouldRescheduleMetricsTick(metricsGeneration.get(), generation)) {
+            return
+        }
+        val delayMs = try {
+            if (isAppInForeground()) {
+                if (isRelay) PING_RELAY_FOREGROUND_MS else PING_DIRECT_FOREGROUND_MS
+            } else {
+                PING_BACKGROUND_MS
+            }
+        } catch (_: Exception) {
+            PING_BACKGROUND_MS
+        }
+        try {
+            pingSyncFuture = pingExecutor.schedule(
+                { tickPing(generation, sessionKey, probe, isRelay) },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (_: RejectedExecutionException) {
+            // Destroyed: chain ends.
         }
     }
 
@@ -1009,6 +1108,8 @@ class FractureVpnService : VpnService() {
     private fun stopMetricsSync(await: Boolean = false) {
         metricsGeneration.incrementAndGet()
         metricsRunning.set(false)
+        pingSyncFuture?.cancel(true)
+        pingSyncFuture = null
         val done = runOnIo {
             metricsSyncFuture?.cancel(false)
             metricsSyncFuture = null
@@ -1599,6 +1700,7 @@ class FractureVpnService : VpnService() {
         }
 
         val relayEgress = if (needsRelay) RelayEgressPlan.prepare(spec) else null
+        val directPingProbe = if (!needsRelay) AndroidTunnelPingProbe.prepareDirect(spec) else null
         try {
             if (needsRelay && relayEgress == null) {
                 throw XrayRuntimeException(
@@ -1606,9 +1708,10 @@ class FractureVpnService : VpnService() {
                     "Не удалось подготовить проверку рабочего relay-маршрута",
                 )
             }
-            VpnLogStore.resetXrayErrorLogOffset()
+            VpnLogStore.capXrayErrorLog(applicationContext)
             logInfo(VpnLogStore.Source.XRAY, "Starting Xray runtime")
-            runtimeOwner = XrayRuntime.start(applicationContext, tunInterface, relayEgress?.runtimeSpec ?: spec)
+            val launchSpec = relayEgress?.runtimeSpec ?: directPingProbe?.runtimeSpec ?: spec
+            runtimeOwner = XrayRuntime.start(applicationContext, tunInterface, launchSpec)
             logInfo(VpnLogStore.Source.XRAY, "Xray runtime started")
             startLogSync()
         } catch (error: XrayRuntimeException) {
@@ -1729,13 +1832,20 @@ class FractureVpnService : VpnService() {
         hadSuccessfulSession.set(true)
         reconnectAttempts = 0
         cancelReconnectTimeout()
+        activePingProbe = relayEgress?.primaryPingEndpoint()
+            ?.let { AndroidTunnelPingProbe.fromEndpoint(it) }
+            ?: directPingProbe
+        activeSessionIsRelay = needsRelay
         updateVpnStatus(
             VpnStatusStore.State.CONNECTED,
             "VPN подключен",
             activeOutbound = activeOutbound,
             listening = true,
         )
-        startMetricsSync(preserveSession = !userInitiated)
+        startMetricsSync(
+            preserveSession = !userInitiated,
+            initialPingMs = relayEgress?.lastVerifiedPingMs,
+        )
         updateForegroundNotification(getString(R.string.vpn_notification_text_connected))
     }
 
@@ -1751,8 +1861,9 @@ class FractureVpnService : VpnService() {
         if (userInitiated) {
             hadSuccessfulSession.set(false)
             reconnectAttempts = 0
-            clearMetricsSession()
         }
+        clearMetricsSession()
+        activePingProbe = null
 
         val currentStatus = VpnStatusStore.current()
         val outboundSnapshot = activeOutbound ?: currentStatus.activeOutbound
@@ -1790,6 +1901,10 @@ class FractureVpnService : VpnService() {
 
     private fun teardownAndStopSelf(stopStartId: Int, relayScope: String? = relayRecovery?.plan?.sessionId) {
         teardownFdBarrier(relayScope)
+        activePingProbe = null
+        if (!VpnStatusStore.isReconnectDesired()) {
+            clearMetricsSession()
+        }
         activeOutbound = null
         finishStop(stopStartId)
     }

@@ -8,10 +8,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -21,6 +24,8 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import io.fracture.client.device.AndroidDeviceProfiles
+import java.net.Inet4Address
+import java.util.concurrent.Executors
 
 @InvokeArg
 class OpenSettingsArgs {
@@ -36,15 +41,41 @@ class OpenSettingsArgs {
   ],
 )
 class AndroidSettingsPlugin(private val activity: Activity) : Plugin(activity) {
-  private var notificationPromptShown = false
+  private companion object {
+    const val NOTIFICATION_PROMPT_SHOWN = "notification_prompt_shown"
+    val preferencesWorker = Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "fracture-settings-prefs")
+    }
+  }
 
-  override fun onResume() {
+  private val preferences = activity.getSharedPreferences("fracture-settings", Context.MODE_PRIVATE)
+  private var notificationPromptShown = preferences.getBoolean(NOTIFICATION_PROMPT_SHOWN, false)
+
+  override fun onResume(activity: AppCompatActivity) {
     emitPermissionStatus()
   }
 
   @Command
   fun getPermissionStatus(invoke: Invoke) {
-    invoke.resolve(currentPermissionStatus())
+    activity.runOnUiThread { invoke.resolve(currentPermissionStatus()) }
+  }
+
+  @Suppress("DEPRECATION") // Inspect physical LANs even when a VPN or cellular owns the default route.
+  @Command
+  fun getLanIpv4(invoke: Invoke) {
+    val manager = activity.getSystemService(ConnectivityManager::class.java)
+    val ip = manager?.allNetworks.orEmpty().asSequence()
+      .filter { network ->
+        val caps = manager?.getNetworkCapabilities(network)
+        caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+          (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+      }
+      .flatMap { manager?.getLinkProperties(it)?.linkAddresses.orEmpty().asSequence() }
+      .mapNotNull { it.address as? Inet4Address }
+      .firstOrNull { !it.isLoopbackAddress && !it.isAnyLocalAddress }
+      ?.hostAddress
+    invoke.resolve(JSObject().apply { ip?.let { put("ip", it) } })
   }
 
   @Command
@@ -63,24 +94,29 @@ class AndroidSettingsPlugin(private val activity: Activity) : Plugin(activity) {
     when (action) {
       "manual" -> invoke.reject("Open settings manually")
       AndroidSettingsIntents.ACTION_REQUEST_NOTIFICATIONS_PERMISSION ->
-        requestNotificationsPermission(invoke)
+        activity.runOnUiThread { requestNotificationsPermission(invoke) }
       else -> launchSettingsAction(invoke, action)
     }
   }
 
   @PermissionCallback
   fun onPostNotificationResult(invoke: Invoke) {
-    emitPermissionStatus()
-    val granted =
-      ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) ==
-        PackageManager.PERMISSION_GRANTED
-    invoke.resolve(
-      openResult(
-        if (granted) AndroidSettingsIntents.OPENED_APP_NOTIFICATIONS
-        else AndroidSettingsIntents.OPENED_NONE,
-        fallbackUsed = false,
-      ),
-    )
+    notificationPromptShown = true
+    preferencesWorker.execute {
+      if (!preferences.edit().putBoolean(NOTIFICATION_PROMPT_SHOWN, true).commit()) {
+        android.util.Log.w("FractureSettings", "Could not save notification prompt state")
+      }
+      activity.runOnUiThread {
+        emitPermissionStatus()
+        invoke.resolve(
+          openResult(
+            if (notificationPermissionGranted()) AndroidSettingsIntents.OPENED_APP_NOTIFICATIONS
+            else AndroidSettingsIntents.OPENED_NONE,
+            fallbackUsed = false,
+          ),
+        )
+      }
+    }
   }
 
   /**
@@ -93,33 +129,24 @@ class AndroidSettingsPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve(openResult(AndroidSettingsIntents.OPENED_NONE, fallbackUsed = false))
       return
     }
-    val granted =
-      ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) ==
-        PackageManager.PERMISSION_GRANTED
-    if (granted) {
+    if (notificationPermissionGranted()) {
       invoke.resolve(
         openResult(AndroidSettingsIntents.OPENED_APP_NOTIFICATIONS, fallbackUsed = false),
       )
       return
     }
-    if (
-      !activity.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) &&
-      notificationPromptShown
-    ) {
-      // Permanently denied: the dialog will not appear.
-      invoke.resolve(openResult(AndroidSettingsIntents.OPENED_NONE, fallbackUsed = false))
+    if (notificationsPermanentlyDenied()) {
+      launchSettingsAction(invoke, AndroidSettingsIntents.ACTION_APP_NOTIFICATIONS, fallback = true)
       return
     }
-    notificationPromptShown = true
     requestPermissionForAlias("postNotification", invoke, "onPostNotificationResult")
   }
 
-  private fun launchSettingsAction(invoke: Invoke, action: String) {
+  private fun launchSettingsAction(invoke: Invoke, action: String, fallback: Boolean = false) {
     val chain =
       AndroidSettingsIntents.resolveSettingsIntentChain(
         action = action,
         state = SettingsIntentState(batteryExempt = isBatteryExempt()),
-        sdk = Build.VERSION.SDK_INT,
       )
     if (chain.isEmpty()) {
       invoke.reject("Unsupported settings action: $action")
@@ -127,32 +154,29 @@ class AndroidSettingsPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     activity.runOnUiThread {
-      val selected =
-        AndroidSettingsIntents.selectResolvable(chain) { step ->
-          canResolve(AndroidSettingsIntents.toIntent(activity.packageName, step.launch))
+      var launchError: Exception? = null
+      val selected = AndroidSettingsIntents.selectResolvable(chain) { step ->
+        val intent = AndroidSettingsIntents.toIntent(activity.packageName, step.launch)
+        try {
+          // startActivity can succeed even if package visibility hides resolveActivity.
+          activity.startActivity(intent)
+          true
+        } catch (error: ActivityNotFoundException) {
+          launchError = error
+          false
+        } catch (error: SecurityException) {
+          launchError = error
+          false
         }
-      if (selected == null) {
-        invoke.reject("No app can handle this settings screen on this device")
-        return@runOnUiThread
       }
-      val (step, fallbackUsed) = selected
-      try {
-        startSettingsIntent(AndroidSettingsIntents.toIntent(activity.packageName, step.launch))
-        invoke.resolve(openResult(step.opened, fallbackUsed))
-      } catch (error: Exception) {
-        invoke.reject(settingsLaunchErrorMessage(error))
+      if (selected != null) {
+        val (step, fallbackUsed) = selected
+        invoke.resolve(openResult(step.opened, fallback || fallbackUsed))
+      } else {
+        invoke.reject(launchError?.let(::settingsLaunchErrorMessage)
+          ?: "No app can handle this settings screen on this device")
       }
     }
-  }
-
-  private fun canResolve(intent: Intent): Boolean {
-    return activity.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) != null
-  }
-
-  private fun startSettingsIntent(intent: Intent) {
-    // Started from Activity — do not force FLAG_ACTIVITY_NEW_TASK (singleTask
-    // MainActivity + NEW_TASK can produce broken task stacking on some OEMs).
-    activity.startActivity(intent)
   }
 
   private fun settingsLaunchErrorMessage(error: Exception): String {
@@ -182,7 +206,29 @@ class AndroidSettingsPlugin(private val activity: Activity) : Plugin(activity) {
       "battery_optimization_ignored",
       powerManager.isIgnoringBatteryOptimizations(activity.packageName),
     )
+    ret.put("notifications_permanently_denied", notificationsPermanentlyDenied())
+    ret.put("can_install_packages", activity.packageManager.canRequestPackageInstalls())
+    ret.put("installer_source", installerSource())
     return ret
+  }
+
+  private fun notificationPermissionGranted() =
+    ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) ==
+      PackageManager.PERMISSION_GRANTED
+
+  private fun notificationsPermanentlyDenied() =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && notificationPromptShown &&
+      !notificationPermissionGranted() &&
+      !activity.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+
+  @Suppress("DEPRECATION")
+  private fun installerSource() = AndroidSettingsIntents.classifyInstallerSource {
+    val manager = activity.packageManager
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      manager.getInstallSourceInfo(activity.packageName).installingPackageName
+    } else {
+      manager.getInstallerPackageName(activity.packageName)
+    }
   }
 
   private fun currentDeviceProfile(): JSObject {

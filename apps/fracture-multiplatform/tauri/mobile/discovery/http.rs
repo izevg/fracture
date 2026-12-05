@@ -1,6 +1,7 @@
 //! Two-GET same-origin HTTPS discovery transport (`Fracture-Discovery: 1` and
 //! `Fracture-Capabilities`) delegating URL, manifest, and revision validation to `proxy_core::relay`.
 
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxy_core::relay::{
@@ -64,6 +65,7 @@ pub fn resolve_capabilities_url(
 enum SecondStatusAction {
     Proceed,
     RetryPair,
+    DegradeUnavailable,
 }
 
 fn classify_second_status(
@@ -83,10 +85,35 @@ fn classify_second_status(
     if code == 401 || code == 403 {
         return Err(DiscoveryError::Revoked(code));
     }
+    if code == 408 || code == 429 || status.is_server_error() {
+        return Ok(SecondStatusAction::DegradeUnavailable);
+    }
     if !status.is_success() {
         return Err(DiscoveryError::HttpStatus(code));
     }
     Ok(SecondStatusAction::Proceed)
+}
+
+fn degrade_second_unavailable(
+    configured_url: &Url,
+    content: String,
+    actual_digest: &Digest256,
+    stored_manifest: Option<&StoredRelayManifest>,
+) -> DiscoveryFetchOutcome {
+    let now = now_unix_secs();
+    if let Some(prev) = stored_manifest.filter(|prev| {
+        normalized_url_eq(&prev.source_url, configured_url.as_str())
+            && &prev.raw_subscription_digest == actual_digest
+            && prev.manifest.expires_at > now
+            && prev.manifest.expires_at
+                <= now.saturating_add(proxy_core::relay::MAX_MANIFEST_TTL_SECS)
+    }) {
+        return DiscoveryFetchOutcome::WithManifest {
+            content,
+            stored_manifest: prev.clone(),
+        };
+    }
+    DiscoveryFetchOutcome::DirectOnly { content }
 }
 
 fn now_unix_secs() -> i64 {
@@ -103,27 +130,38 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
-fn build_first_client() -> Result<reqwest::Client, DiscoveryError> {
+static FIRST_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SECOND_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn build_first_client() -> Result<&'static reqwest::Client, DiscoveryError> {
+    if let Some(client) = FIRST_CLIENT.get() {
+        return Ok(client);
+    }
     // Allow standard redirects for legacy Direct URLs without discovery; if `Fracture-Capabilities`
     // is present on the response, `resolve_capabilities_url` enforces HTTPS + same-origin against
     // the configured URL after GET #1 completes. Total deadline is enforced via `timeout_at`.
-    reqwest::Client::builder()
+    let built = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
         .no_proxy()
         .redirect(Policy::limited(5))
         .build()
-        .map_err(|err| DiscoveryError::Transport(sanitize_transport_error(&err).to_string()))
+        .map_err(|err| DiscoveryError::Transport(sanitize_transport_error(&err).to_string()))?;
+    Ok(FIRST_CLIENT.get_or_init(|| built))
 }
 
-fn build_second_client() -> Result<reqwest::Client, DiscoveryError> {
-    reqwest::Client::builder()
+fn build_second_client() -> Result<&'static reqwest::Client, DiscoveryError> {
+    if let Some(client) = SECOND_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
         .no_proxy()
         .redirect(Policy::none())
         .build()
-        .map_err(|err| DiscoveryError::Transport(sanitize_transport_error(&err).to_string()))
+        .map_err(|err| DiscoveryError::Transport(sanitize_transport_error(&err).to_string()))?;
+    Ok(SECOND_CLIENT.get_or_init(|| built))
 }
 
 async fn read_bounded_body(
@@ -309,16 +347,30 @@ async fn fetch_with_discovery_limits(
             return Ok(DiscoveryFetchOutcome::DirectOnly { content });
         };
 
-        let second_resp = tokio::time::timeout_at(deadline, second_client.get(cap_url).send())
-            .await
-            .map_err(|_| DiscoveryError::Transport("request timed out".to_string()))?
-            .map_err(|err| DiscoveryError::Transport(sanitize_transport_error(&err).to_string()))?;
+        let second_resp =
+            match tokio::time::timeout_at(deadline, second_client.get(cap_url).send()).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(_)) | Err(_) => {
+                    return Ok(degrade_second_unavailable(
+                        &configured_url,
+                        content,
+                        &actual_digest,
+                        stored_manifest,
+                    ));
+                }
+            };
 
-        if matches!(
-            classify_second_status(second_resp.status(), attempt)?,
-            SecondStatusAction::RetryPair
-        ) {
-            continue;
+        match classify_second_status(second_resp.status(), attempt)? {
+            SecondStatusAction::RetryPair => continue,
+            SecondStatusAction::DegradeUnavailable => {
+                return Ok(degrade_second_unavailable(
+                    &configured_url,
+                    content,
+                    &actual_digest,
+                    stored_manifest,
+                ));
+            }
+            SecondStatusAction::Proceed => {}
         }
         if !is_json_content_type(second_resp.headers()) {
             return Err(DiscoveryError::InvalidResponseFormat);
@@ -717,5 +769,21 @@ mod tests {
         origin_srv.await.unwrap();
         target_srv.await.unwrap();
         assert_eq!(err, DiscoveryError::HttpStatus(403));
+    }
+
+    #[test]
+    fn second_get_5xx_429_408_degrade_instead_of_aborting_subscription_refresh() {
+        for status in [
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert_eq!(
+                classify_second_status(status, 0).expect("transient status degrades"),
+                SecondStatusAction::DegradeUnavailable
+            );
+        }
     }
 }

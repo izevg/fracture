@@ -108,7 +108,7 @@ impl From<PublisherId> for String {
 }
 
 /// Supported relay transport providers in contract v1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayProvider {
     VkTurn,
@@ -529,7 +529,7 @@ fn validate_vk_turn_credentials(
                     .rsplit_once(':')
                     .is_none_or(|(host, _)| url::Host::parse(host).is_err())
             {
-                return Err(invalid("address must be a TURN server host and UDP port"));
+                return Err(invalid("address must be a relay server host and UDP port"));
             }
             if [&c.username, &c.password]
                 .into_iter()
@@ -541,7 +541,7 @@ fn validate_vk_turn_credentials(
         }
         (Some(_), true) => Err(invalid("credentials expire before the binding")),
         _ => Err(invalid(
-            "credentials are required only for VK wire version 2",
+            "relay credentials are required only for ICE signaling wire version 2",
         )),
     }
 }
@@ -557,7 +557,7 @@ fn validate_vk_turn_parameters(params: &VkTurnParameters) -> Result<(), RelayErr
     if client.platform_id != "vk.com" {
         return Err(RelayError::InvalidManifestField {
             field: "turnable_client.platform_id",
-            reason: "must be \"vk.com\"",
+            reason: "must match the platform used by the ICE signaling channel",
         });
     }
     if Uuid::parse_str(&client.user_uuid).is_err() {

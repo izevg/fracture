@@ -17,12 +17,14 @@ import type {
   AndroidSettingsAction,
   DeviceProfile,
   DesktopUpdate,
+  DesktopPermissionsStatus,
   OpenSettingsResult,
   LogCursor,
   LogLevel,
   LogSource,
   LogTailResponse,
   MacosDaemonRegistrationView,
+  MacosSettingsPane,
   BuildInfo,
   MacosServiceFreshnessView,
   MobileRuntimeView,
@@ -35,7 +37,14 @@ import type {
   SubscriptionMetadata,
   SubscriptionProgress,
   SubscriptionResult,
+  TransportPathsSnapshot,
   TransportTuningConfig,
+  TvPairingMode,
+  TvPairingReceivedPayload,
+  TvPairingSession,
+  UpdateProgressEvent,
+  VkAuthStatus,
+  VkTurnTestResult,
   XrayConfigPreviewView,
 } from "@/types";
 
@@ -102,6 +111,40 @@ export async function getAndroidPermissionStatus(): Promise<AndroidPermissionSta
     return (await mockApi()).getAndroidPermissionStatus();
   }
   return invoke<AndroidPermissionStatus>("get_android_permission_status");
+}
+
+export async function openMacosSettings(pane: MacosSettingsPane): Promise<void> {
+  if (useMockIpc()) return (await mockApi()).openMacosSettings(pane);
+  return invoke("open_macos_settings", { pane });
+}
+
+export async function getDesktopPermissionsStatus(): Promise<DesktopPermissionsStatus> {
+  if (useMockIpc()) return (await mockApi()).getDesktopPermissionsStatus();
+  return invoke<DesktopPermissionsStatus>("get_desktop_permissions_status");
+}
+
+export async function startTvPairing(mode: TvPairingMode): Promise<TvPairingSession> {
+  if (useMockIpc()) return (await mockApi()).startTvPairing(mode);
+  return invoke<TvPairingSession>("start_tv_pairing", { mode });
+}
+
+export async function stopTvPairing(): Promise<void> {
+  if (useMockIpc()) return (await mockApi()).stopTvPairing();
+  return invoke("stop_tv_pairing");
+}
+
+export async function getTvPairingStatus(): Promise<TvPairingSession | null> {
+  if (useMockIpc()) return (await mockApi()).getTvPairingStatus();
+  return invoke<TvPairingSession | null>("get_tv_pairing_status");
+}
+
+export async function onTvPairingReceived(
+  cb: (payload: TvPairingReceivedPayload) => void,
+): Promise<UnlistenFn> {
+  const event = "tv-pairing-received";
+  const handler = wrapListener(event, cb);
+  if (useMockIpc()) return (await mockApi()).onTvPairingReceived(handler);
+  return listen<TvPairingReceivedPayload>(event, ({ payload }) => handler(payload));
 }
 
 export async function openAndroidSettings(
@@ -312,13 +355,26 @@ export async function disableProxy(): Promise<void> {
  * Start the configured connection mode with the optional consent for relay fallback.
  * Unsupported modes reject with a typed `unsupported` error.
  */
-export async function connect(allowRelayFallback?: boolean): Promise<void> {
+export async function connect(
+  allowRelayFallback?: boolean,
+  preferredBindingId?: string | null,
+): Promise<void> {
   if (useMockIpc()) {
-    return (await mockApi()).connect();
+    return (await mockApi()).connect(allowRelayFallback, preferredBindingId);
   }
-  return allowRelayFallback === undefined
+  const payload: {
+    allowRelayFallback?: boolean;
+    preferredBindingId?: string | null;
+  } = {};
+  if (allowRelayFallback !== undefined) {
+    payload.allowRelayFallback = allowRelayFallback;
+  }
+  if (preferredBindingId !== undefined) {
+    payload.preferredBindingId = preferredBindingId;
+  }
+  return Object.keys(payload).length === 0
     ? invoke("connect")
-    : invoke("connect", { allowRelayFallback });
+    : invoke("connect", payload);
 }
 
 export async function getAllowRelayFallback(): Promise<boolean> {
@@ -507,6 +563,37 @@ export async function getMetrics(): Promise<RuntimeMetricsSnapshot> {
   return invoke<RuntimeMetricsSnapshot>("get_metrics");
 }
 
+export async function getMetricsHistory(): Promise<RuntimeMetricsSnapshot[]> {
+  if (useMockIpc()) {
+    return (await mockApi()).getMetricsHistory();
+  }
+  return invoke<RuntimeMetricsSnapshot[]>("get_metrics_history");
+}
+
+export async function getTransportPaths(
+  allowRelayFallback?: boolean,
+): Promise<TransportPathsSnapshot> {
+  if (useMockIpc()) {
+    return (await mockApi()).getTransportPaths(allowRelayFallback);
+  }
+  return invoke<TransportPathsSnapshot>(
+    "get_transport_paths",
+    allowRelayFallback === undefined ? undefined : { allowRelayFallback },
+  );
+}
+
+export async function compareTransportPaths(
+  allowRelayFallback?: boolean,
+): Promise<TransportPathsSnapshot> {
+  if (useMockIpc()) {
+    return (await mockApi()).compareTransportPaths(allowRelayFallback);
+  }
+  return invoke<TransportPathsSnapshot>(
+    "compare_transport_paths",
+    allowRelayFallback === undefined ? undefined : { allowRelayFallback },
+  );
+}
+
 export async function getAndroidVpnMetrics(): Promise<RuntimeMetricsSnapshot> {
   if (useMockIpc()) {
     return (await mockApi()).getAndroidVpnMetrics();
@@ -522,6 +609,30 @@ export async function getAndroidVpnMetricsHistory(): Promise<
     return (await mockApi()).getAndroidVpnMetricsHistory();
   }
   return invoke<AndroidVpnMetricsSample[]>("get_android_vpn_metrics_history");
+}
+
+export async function getAndroidTransportPaths(
+  allowRelayFallback?: boolean,
+): Promise<TransportPathsSnapshot> {
+  if (useMockIpc()) {
+    return (await mockApi()).getAndroidTransportPaths(allowRelayFallback);
+  }
+  return invoke<TransportPathsSnapshot>(
+    "get_android_transport_paths",
+    allowRelayFallback === undefined ? undefined : { allowRelayFallback },
+  );
+}
+
+export async function compareAndroidTransportPaths(
+  allowRelayFallback?: boolean,
+): Promise<TransportPathsSnapshot> {
+  if (useMockIpc()) {
+    return (await mockApi()).compareAndroidTransportPaths(allowRelayFallback);
+  }
+  return invoke<TransportPathsSnapshot>(
+    "compare_android_transport_paths",
+    allowRelayFallback === undefined ? undefined : { allowRelayFallback },
+  );
 }
 
 export async function getMacosDaemonStatus(): Promise<MacosDaemonRegistrationView> {
@@ -681,7 +792,28 @@ function isDesktopUpdate(update: unknown): update is DesktopUpdate {
     || (update.status === "available" && "version" in update && typeof update.version === "string"
       && "notes" in update && typeof update.notes === "string"
       && "can_install" in update && typeof update.can_install === "boolean"
-      && "staged" in update && typeof update.staged === "boolean");
+      && "staged" in update && typeof update.staged === "boolean"
+      && (!("download_size_bytes" in update) || update.download_size_bytes == null
+        || (typeof update.download_size_bytes === "number" && Number.isFinite(update.download_size_bytes) && update.download_size_bytes >= 0))
+      && (!("build_number" in update) || update.build_number == null || typeof update.build_number === "string")
+      && (!("xray_version" in update) || update.xray_version == null || typeof update.xray_version === "string")
+      && (!("installer_source" in update) || update.installer_source == null || typeof update.installer_source === "string"));
+}
+
+export async function onUpdateProgress(cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> {
+  const event = "desktop-update-progress";
+  const handler = wrapListener(event, cb);
+  if (useMockIpc()) return (await mockApi()).onUpdateProgress(handler);
+  return listen<UpdateProgressEvent>(event, ({ payload }) => handler(payload));
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const destination = new URL(url);
+  if (destination.protocol !== "https:" || destination.username || destination.password) {
+    throw new Error("Invalid external URL");
+  }
+  if (useMockIpc()) return (await mockApi()).openExternalUrl(destination.href);
+  return invoke("open_external_url", { url: destination.href });
 }
 
 export async function installDesktopUpdate(version: string): Promise<void> {
@@ -738,4 +870,119 @@ export async function listenDesktopUpdateNotice(
       wrapListener(DESKTOP_UPDATE_NOTICE_EVENT, handler)(payload);
     }
   });
+}
+
+function isVkAuthStatus(value: unknown): value is VkAuthStatus {
+  if (typeof value !== "object" || value === null || !("connected" in value)) {
+    return false;
+  }
+  if (typeof value.connected !== "boolean") return false;
+  if (
+    "user_id" in value &&
+    value.user_id !== undefined &&
+    value.user_id !== null &&
+    typeof value.user_id !== "string"
+  ) {
+    return false;
+  }
+  if (
+    "expires_at" in value &&
+    value.expires_at !== undefined &&
+    value.expires_at !== null &&
+    typeof value.expires_at !== "number"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isVkTurnTestResult(value: unknown): value is VkTurnTestResult {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("server_count" in value) ||
+    !("ttl_secs" in value)
+  ) {
+    return false;
+  }
+  if (typeof value.server_count !== "number" || typeof value.ttl_secs !== "number") {
+    return false;
+  }
+  if (
+    "primary_address" in value &&
+    value.primary_address !== undefined &&
+    value.primary_address !== null &&
+    typeof value.primary_address !== "string"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export async function getVkAuthStatus(): Promise<VkAuthStatus> {
+  if (useMockIpc()) {
+    return (await mockApi()).getVkAuthStatus();
+  }
+  const value = await invoke<unknown>("get_vk_auth_status");
+  if (!isVkAuthStatus(value)) {
+    throw new Error("Invalid relay authorization status response");
+  }
+  return value;
+}
+
+export async function startVkLogin(): Promise<VkAuthStatus> {
+  if (useMockIpc()) {
+    return (await mockApi()).startVkLogin();
+  }
+  const value = await invoke<unknown>("start_vk_login");
+  if (!isVkAuthStatus(value)) {
+    throw new Error("Invalid relay login response");
+  }
+  return value;
+}
+
+export async function openVkAuthInBrowser(): Promise<string> {
+  if (useMockIpc()) {
+    return (await mockApi()).openVkAuthInBrowser();
+  }
+  const value = await invoke<unknown>("open_vk_auth_in_browser");
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error("Invalid relay browser authorization URL response");
+  }
+  return value;
+}
+
+export async function completeVkLoginFromUrl(redirectUrl: string): Promise<VkAuthStatus> {
+  if (useMockIpc()) {
+    return (await mockApi()).completeVkLoginFromUrl(redirectUrl);
+  }
+  const value = await invoke<unknown>("complete_vk_login_from_url", {
+    redirectUrl,
+  });
+  if (!isVkAuthStatus(value)) {
+    throw new Error("Invalid relay login response");
+  }
+  return value;
+}
+
+export async function logoutVk(): Promise<VkAuthStatus> {
+  if (useMockIpc()) {
+    return (await mockApi()).logoutVk();
+  }
+  const value = await invoke<unknown>("logout_vk");
+  if (!isVkAuthStatus(value)) {
+    throw new Error("Invalid relay logout response");
+  }
+  return value;
+}
+
+export async function testVkTurnCredentials(): Promise<VkTurnTestResult> {
+  if (useMockIpc()) {
+    return (await mockApi()).testVkTurnCredentials();
+  }
+  const value = await invoke<unknown>("test_vk_turn_credentials");
+  if (!isVkTurnTestResult(value)) {
+    throw new Error("Invalid relay channel test response");
+  }
+  return value;
 }

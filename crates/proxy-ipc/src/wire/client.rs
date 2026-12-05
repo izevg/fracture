@@ -37,6 +37,14 @@ impl IpcClient {
         receive_response_from(&mut self.stream, READ_FRAME_TIMEOUT).await
     }
 
+    /// Receives the next response frame with an explicit per-frame read timeout.
+    pub async fn receive_response_with_timeout(
+        &mut self,
+        read_timeout: Duration,
+    ) -> Result<IpcResponse, IpcError> {
+        receive_response_from(&mut self.stream, read_timeout).await
+    }
+
     /// Sends a command and collects responses until a terminal (non-progress) frame.
     pub async fn call(&mut self, command: IpcCommand) -> Result<Vec<IpcResponse>, IpcError> {
         call_on(&mut self.stream, command, READ_FRAME_TIMEOUT).await

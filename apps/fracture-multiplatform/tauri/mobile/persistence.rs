@@ -33,34 +33,26 @@ pub(crate) fn subscription_file_path(app: &AppHandle) -> Result<PathBuf, String>
         .map_err(|error| format!("Failed to resolve subscription storage path: {error}"))
 }
 
-pub(super) fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "Invalid subscription storage path".to_string())?;
     fs::create_dir_all(parent)
         .map_err(|error| format!("Failed to create storage directory: {error}"))?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("subscription.json");
-    let temp_path = parent.join(format!(".{file_name}.tmp"));
-
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp_path)
-            .map_err(|error| format!("Failed to open subscription temp file: {error}"))?;
-        file.write_all(contents.as_bytes())
-            .map_err(|error| format!("Failed to write subscription temp file: {error}"))?;
-        file.sync_all()
-            .map_err(|error| format!("Failed to sync subscription temp file: {error}"))?;
-    }
-
-    fs::rename(&temp_path, path)
-        .map_err(|error| format!("Failed to finalize subscription storage: {error}"))
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("Failed to open storage temp file: {error}"))?;
+    temporary
+        .write_all(contents.as_bytes())
+        .map_err(|error| format!("Failed to write storage temp file: {error}"))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("Failed to sync storage temp file: {error}"))?;
+    temporary
+        .persist(path)
+        .map(|_| ())
+        .map_err(|error| format!("Failed to finalize storage file: {error}"))
 }
 
 pub fn write_subscription_file(

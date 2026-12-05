@@ -12,6 +12,8 @@ import (
 
 	"fracture.local/relay/contract"
 	"fracture.local/relay/netenv"
+	"fracture.local/relay/ports"
+	"fracture.local/relay/registry"
 	"fracture.local/relay/session"
 )
 
@@ -81,15 +83,14 @@ func TestMobilePrepareAndStop(t *testing.T) {
 		t.Fatal("expected error when events is nil")
 	}
 
-	m := session.NewManagerWithStarter(func(
+	m := session.NewManagerWithStarter(registry.Default(), func(
 		_ context.Context,
 		_ context.Context,
-		_ *contract.ValidatedRequest,
+		_ *registry.ValidatedCall,
 		_ *netenv.Env,
-		onReady func(int, []string),
-		_ func(string, string),
-	) (session.ProviderSession, error) {
-		onReady(51234, []string{"127.0.0.1:26000"})
+		cb ports.Callbacks,
+	) (ports.Session, error) {
+		cb.OnReady(51234, []string{"127.0.0.1:26000"})
 		return noopProv{}, nil
 	})
 

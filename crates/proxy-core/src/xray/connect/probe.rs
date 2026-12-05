@@ -114,6 +114,9 @@ pub struct TargetResult {
     pub bytes: u64,
     #[serde(default)]
     pub elapsed_ms: u32,
+    /// Pure body download duration after HTTP response headers arrived (Bulk only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_ms: Option<u32>,
     #[serde(default)]
     pub error_kind: Option<ProbeErrorKind>,
 }
@@ -253,6 +256,7 @@ mod tests {
             status: Some(503),
             bytes: 10,
             elapsed_ms: 20,
+            transfer_ms: None,
             error_kind: Some(k),
         })
         .collect();

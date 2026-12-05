@@ -20,10 +20,9 @@ use crate::mobile::StoredMobileSubscription;
 
 const CONTROL_CONTRACT_VERSION: u32 = 1;
 pub fn prepare_budget_ms(provider: RelayProvider) -> u64 {
-    match provider {
-        RelayProvider::VkTurn => 15_000,
-        RelayProvider::TelemostSfu => 30_000,
-    }
+    proxy_core::relay::ProviderRegistry::from_env()
+        .timing(provider)
+        .prepare_budget_ms
 }
 
 #[cfg(target_os = "android")]
@@ -483,6 +482,11 @@ fn patch_config_json(
 
     let patched = apply_path(target, expected_identity, selected_path, prepared_relay)?;
     *target = patched;
+    // Strip burstObservatory on Android relay configs so unread parallel probes
+    // never contend with RelayEgressPlan or user traffic on Telemost SFU links.
+    if let Some(object) = root.as_object_mut() {
+        object.remove("burstObservatory");
+    }
     serde_json::to_string(&root).map_err(|e| RelayPlanError::Patch(e.to_string()))
 }
 

@@ -178,6 +178,7 @@ impl Harness {
         self.call(IpcCommand::Connect {
             mode,
             allow_relay_fallback: None,
+            preferred_binding_id: None,
         })
         .await
         .pop()

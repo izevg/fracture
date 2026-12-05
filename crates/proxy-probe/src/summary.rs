@@ -41,6 +41,7 @@ mod tests {
                     status: Some(204),
                     bytes: 0,
                     elapsed_ms: 310,
+                    transfer_ms: None,
                     error_kind: None,
                 },
                 TargetResult {
@@ -49,6 +50,7 @@ mod tests {
                     status: None,
                     bytes: 1024,
                     elapsed_ms: 6001,
+                    transfer_ms: None,
                     error_kind: Some(ProbeErrorKind::ReadTimeout),
                 },
             ],

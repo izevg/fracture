@@ -30,6 +30,8 @@ proxy-core = { workspace = true }
 proxy-ipc = { workspace = true }
 proxy-os = { workspace = true }
 proxy-probe = { workspace = true }
+relay-auth = { workspace = true }
+zeroize = "1"
 ipnet = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tokio = { workspace = true }

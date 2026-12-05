@@ -1,21 +1,23 @@
 import { cva, type VariantProps } from "class-variance-authority";
+import { Children } from "react";
 
 import { Button, type ButtonProps } from "@/shared/ui/action/button";
 import { cn } from "@/shared/ui/utils";
 
 const neoButtonVariants = cva(
   [
-    "neo-hover-glow neo-active-press",
     "font-label-caps text-label-caps uppercase tracking-widest",
-    "rounded-lg border shadow-none",
-    "transition-colors duration-300 ease-out",
+    "max-w-full min-w-0 rounded-md border shadow-none [&_svg]:shrink-0",
+    "transition-[scale,background-color,border-color,color] motion-safe:active:scale-[0.97]",
+    "[transition-duration:var(--neo-motion-press),var(--neo-motion-hover),var(--neo-motion-hover),var(--neo-motion-hover)]",
+    "[transition-timing-function:ease-out,var(--neo-ease-emil),var(--neo-ease-emil),var(--neo-ease-emil)]",
     "neo-focus-ring",
   ],
   {
     variants: {
       variant: {
         primary:
-          "border-primary-fixed/30 bg-primary-fixed text-on-primary-fixed hover:bg-primary-fixed-dim hover:border-primary-fixed/50 neo-connected-glow-reduced",
+          "border-primary-fixed/30 bg-primary-fixed text-on-primary-fixed hover:bg-primary-fixed-dim hover:border-primary-fixed/50",
         secondary:
           "border-secondary-fixed/30 bg-secondary-container text-on-secondary-container hover:bg-secondary-container/90 hover:border-secondary-fixed/50",
         ghost:
@@ -24,22 +26,16 @@ const neoButtonVariants = cva(
           "border-error/30 bg-error-container text-on-error-container hover:bg-error-container/90 hover:border-error/50",
       },
       size: {
-        default: "h-9 px-4 py-2",
-        sm: "h-8 px-3 text-[10px]",
-        lg: "h-10 px-8 text-xs",
-        icon: "h-9 w-9 p-0",
+        default: "min-h-[44px] px-4 py-2",
+        sm: "min-h-[44px] px-3 py-2 text-[10px]",
+        lg: "min-h-[56px] px-6 py-2 text-xs",
+        icon: "size-11 p-0",
       },
       wrap: {
-        true: "h-auto whitespace-normal break-words text-center",
-        false: "whitespace-nowrap",
+        true: "h-auto whitespace-normal wrap-anywhere break-words text-center",
+        false: "overflow-hidden text-ellipsis whitespace-nowrap [&>span]:truncate",
       },
     },
-    compoundVariants: [
-      { wrap: true, size: "default", class: "min-h-9" },
-      { wrap: true, size: "sm", class: "min-h-8" },
-      { wrap: true, size: "lg", class: "min-h-10" },
-      { wrap: true, size: "icon", class: "min-h-9" },
-    ],
     defaultVariants: {
       variant: "primary",
       size: "default",
@@ -66,15 +62,20 @@ export function NeoButton({
   size,
   wrap = false,
   asChild = false,
+  children,
   ...props
 }: NeoButtonProps) {
   return (
     <Button
       asChild={asChild}
       variant={null}
-      size={size === "icon" ? "default" : size}
+      size={null}
       className={cn(neoButtonVariants({ variant, size, wrap }), className)}
       {...props}
-    />
+    >
+      {asChild || wrap ? children : Children.map(children, (child) => (
+        typeof child === "string" || typeof child === "number" ? <span>{child}</span> : child
+      ))}
+    </Button>
   );
 }

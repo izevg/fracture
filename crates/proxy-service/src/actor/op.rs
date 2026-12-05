@@ -28,6 +28,12 @@ pub(super) enum ActorOp {
     PreviewXrayConfig {
         transport_tuning: Option<proxy_core::TransportTuningConfig>,
     },
+    SaveVkAuthToken {
+        access_token: String,
+        user_id: Option<String>,
+        expires_in_secs: Option<u64>,
+    },
+    ClearVkAuthToken,
     /// Internal: the session's quality collapsed (canon.connect-carousel C7).
     /// Raised only by the test hook; the actor's own poll calls the handler directly.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -43,6 +49,7 @@ pub(super) enum ActorRequest {
     Enable {
         mode: Option<ConnectionMode>,
         allow_relay_fallback: bool,
+        preferred_binding_id: Option<String>,
     },
     Op(ActorOp),
 }
@@ -55,13 +62,19 @@ impl TryFrom<IpcCommand> for ActorRequest {
             IpcCommand::EnableProxy => Ok(Self::Enable {
                 mode: Some(ConnectionMode::Proxy),
                 allow_relay_fallback: false,
+                preferred_binding_id: None,
             }),
             IpcCommand::Connect {
                 mode,
                 allow_relay_fallback,
+                preferred_binding_id,
             } => Ok(Self::Enable {
                 mode,
-                allow_relay_fallback: allow_relay_fallback.unwrap_or_default(),
+                allow_relay_fallback: allow_relay_fallback.unwrap_or_default()
+                    || preferred_binding_id.is_some(),
+                preferred_binding_id: preferred_binding_id
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty()),
             }),
             other => ActorOp::try_from(other).map(Self::Op),
         }
@@ -88,9 +101,24 @@ impl TryFrom<IpcCommand> for ActorOp {
             IpcCommand::PreviewXrayConfig { transport_tuning } => {
                 Self::PreviewXrayConfig { transport_tuning }
             }
+            IpcCommand::SaveVkAuthToken {
+                access_token,
+                user_id,
+                expires_in_secs,
+            } => Self::SaveVkAuthToken {
+                access_token,
+                user_id,
+                expires_in_secs,
+            },
+            IpcCommand::ClearVkAuthToken => Self::ClearVkAuthToken,
             other @ (IpcCommand::GetStatus
             | IpcCommand::GetMetrics
+            | IpcCommand::GetMetricsHistory
+            | IpcCommand::GetTransportPaths { .. }
+            | IpcCommand::CompareTransportPaths { .. }
             | IpcCommand::TailLogs { .. }
+            | IpcCommand::GetVkAuthStatus
+            | IpcCommand::TestVkTurnCredentials
             | IpcCommand::EnableProxy
             | IpcCommand::Connect { .. }) => return Err(other),
         })
@@ -101,12 +129,13 @@ impl TryFrom<IpcCommand> for ActorOp {
 mod tests {
     use super::*;
 
-    fn enable_options(command: IpcCommand) -> (Option<ConnectionMode>, bool) {
+    fn enable_options(command: IpcCommand) -> (Option<ConnectionMode>, bool, Option<String>) {
         match ActorRequest::try_from(command) {
             Ok(ActorRequest::Enable {
                 mode,
                 allow_relay_fallback,
-            }) => (mode, allow_relay_fallback),
+                preferred_binding_id,
+            }) => (mode, allow_relay_fallback, preferred_binding_id),
             _ => panic!("expected an Enable request"),
         }
     }
@@ -116,9 +145,10 @@ mod tests {
         assert_eq!(
             enable_options(IpcCommand::Connect {
                 mode: None,
-                allow_relay_fallback: None
+                allow_relay_fallback: None,
+                preferred_binding_id: None,
             }),
-            (None, false),
+            (None, false, None),
         );
     }
 
@@ -126,7 +156,7 @@ mod tests {
     fn legacy_enable_proxy_is_always_proxy() {
         assert_eq!(
             enable_options(IpcCommand::EnableProxy),
-            (Some(ConnectionMode::Proxy), false),
+            (Some(ConnectionMode::Proxy), false, None),
         );
     }
 
@@ -135,10 +165,18 @@ mod tests {
         let command = IpcCommand::Connect {
             mode: Some(ConnectionMode::Proxy),
             allow_relay_fallback: Some(true),
+            preferred_binding_id: Some("vk-turn-fvds1".to_string()),
         };
 
         let options = enable_options(command);
 
-        assert_eq!(options, (Some(ConnectionMode::Proxy), true));
+        assert_eq!(
+            options,
+            (
+                Some(ConnectionMode::Proxy),
+                true,
+                Some("vk-turn-fvds1".to_string())
+            )
+        );
     }
 }

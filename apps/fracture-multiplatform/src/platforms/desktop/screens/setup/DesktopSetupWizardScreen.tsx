@@ -1,559 +1,174 @@
-import {
-  AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  RefreshCw,
-  Shield,
-  Wifi,
-} from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect } from "react";
+import { ArrowLeft, ArrowRight, CircleCheck, ShieldAlert, Wifi } from "lucide-react";
 
-import { RelayFallbackControls } from "@/features/connection";
-import {
-  NeoButton,
-  NeoConnectionToggle,
-  NeoInputFrame,
-  NEO_CARD_HOVER_TITLE_CLASS,
-  NeoPanel,
-  NeoProgressBar,
-  NeoScreenFrame,
-  NeoWizardProgress,
-} from "@/design-system/neo";
-import { ProfileSelector } from "@/features/profile";
+import { NeoBadge, NeoButton, NeoPanel, NeoProgressBar, NeoScreenFrame, NeoWizardProgress } from "@/design-system/neo";
+import { registerWizardBackHandler } from "@/features/navigation";
+import { supportedProfiles } from "@/features/profile";
+import { useTransportPaths } from "@/features/telemetry";
+import { ServerCards } from "@/platforms/desktop/screens/servers/ServerCards";
+import { SubscriptionSourceFields } from "@/platforms/desktop/screens/servers/SubscriptionSourceFields";
 import type { DesktopAppState } from "@/platforms/desktop/useDesktopApp";
-import {
-  connectionPhaseLabel,
-  isConnectingVisual,
-} from "@/shared/connection/phase";
-import { wizardStepIndex } from "@/features/onboarding";
-import {
-  ONBOARDING_WIZARD_STEPS,
-  resolveWizardReadinessIndex,
-  wizardStepState,
-} from "@/features/onboarding";
-import { cn } from "@/shared/ui/utils";
-import type { SubscriptionProgressPhase } from "@/types";
+import { connectionPhaseLabel } from "@/shared/connection/phase";
+import { formatPingWithUnit } from "@/shared/format/metric";
+import type { WizardStepId } from "@/types";
 
 import { DesktopServiceSetup, type DesktopServiceSetupProps } from "./DesktopServiceSetup";
 
-type Props = Pick<
-  DesktopAppState,
-  | "bootstrapError"
-  | "displayError"
-  | "busy"
-  | "openLogs"
-  | "retryBootstrap"
-  | "onboardingReadiness"
-  | "onboardingPersistence"
-  | "dismissOnboarding"
-  | "completeOnboarding"
-  | "setOnboardingWizardStep"
-  | "setActiveScreen"
-  | "onboardingViewStep"
-  | "onboardingBootstrap"
-  | "onboardingCanAdvance"
-  | "onboardingNext"
-  | "onboardingBack"
-  | "onboardingGoto"
-  | "subscriptionDraft"
-  | "setSubscriptionDraft"
-  | "handleInstallSubscription"
-  | "hasInstalledSubscription"
-  | "subscriptionProgress"
-  | "progressPhase"
-  | "progressPct"
-  | "PHASE_LABELS"
-  | "capabilities"
-  | "selectedProfileTag"
-  | "profileSelectionNotice"
-  | "selectProfile"
-  | "isConnected"
-  | "connectionPhase"
-  | "connectionMode"
-  | "connectionPolicy"
-  | "handleConnectionToggle"
-  | "relayFallback"
-  | "status"
-  | "refreshStatus"
-> & Omit<DesktopServiceSetupProps, "ready" | "error">;
+type Props = Pick<DesktopAppState,
+  | "bootstrapError" | "displayError" | "serviceError" | "onboardingReadiness"
+  | "dismissOnboarding" | "completeOnboarding" | "setActiveScreen" | "onboardingViewStep"
+  | "onboardingBootstrap" | "onboardingGoto" | "subscriptionDraft" | "setSubscriptionDraft"
+  | "handleInstallSubscription" | "hasInstalledSubscription" | "subscriptionProgress"
+  | "progressPhase" | "progressPct" | "PHASE_LABELS" | "capabilities" | "selectedProfileTag"
+  | "profileSelectionNotice" | "selectProfile" | "isConnected" | "connectionPhase" | "connectionMode"
+  | "connectionPolicy" | "connectionBusy" | "handleConnectionToggle" | "snapshot"
+> & Omit<DesktopServiceSetupProps, "ready" | "error" | "embedded">;
 
-function ReadinessStatusPanel({
-  blockers,
-  recommended,
-}: {
-  blockers: string[];
-  recommended: string | null;
-}) {
-  if (blockers.length === 0 && !recommended) {
-    return null;
-  }
+const steps = ["Подписка", "Сервер", "Проверка"];
+const viewIndex: Record<WizardStepId, number> = { welcome: 0, subscription: 0, permissions: 1, profile: 1, connect: 2 };
+
+export function DesktopSetupWizardScreen(app: Props) {
+  const step = viewIndex[app.onboardingViewStep] ?? 0;
+  const { permissions_ready: serviceReady, has_supported_profile: profileReady } = app.onboardingReadiness;
+  const booting = app.onboardingBootstrap === "loading";
+  const blocked = app.busy || app.connectionBusy || booting;
+  const profiles = supportedProfiles(app.capabilities);
+  const paths = useTransportPaths({
+    platform: "desktop", enabled: Boolean(app.selectedProfileTag) && serviceReady && step > 0,
+    allowRelayFallback: false,
+    refreshKey: `${app.selectedProfileTag}|${app.connectionPhase}|${app.connectionMode}`,
+  });
+  const direct = paths.snapshot?.paths.find((path) => path.kind === "direct");
+  const finish = () => { app.completeOnboarding(); app.setActiveScreen("connection"); };
+  const { dismissOnboarding, setActiveScreen, onboardingGoto } = app;
+  const skip = useCallback(() => { dismissOnboarding(); setActiveScreen("connection"); }, [dismissOnboarding, setActiveScreen]);
+  const previous = useCallback(() => {
+    if (step === 0) skip();
+    else onboardingGoto(step === 1 ? "welcome" : "profile");
+  }, [onboardingGoto, skip, step]);
+  useEffect(() => registerWizardBackHandler(() => {
+    previous();
+    return "handled";
+  }), [previous]);
+  const goToServer = () => app.onboardingGoto(serviceReady && app.hasInstalledSubscription ? "profile" : "permissions");
+  const error = app.serviceError ?? app.bootstrapError ?? app.displayError ?? null;
 
   return (
-    <NeoPanel className="space-y-2 border-outline-variant/30 bg-surface-container-low p-4">
-      {blockers.length > 0 ? (
-        <ul className="space-y-1 text-sm text-on-surface-variant">
-          {blockers.map((blocker) => (
-            <li key={blocker} className="flex gap-2">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-primary-fixed-dim" />
-              <span>{blocker}</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {recommended ? (
-        <p className="text-sm text-primary-fixed">{recommended}</p>
-      ) : null}
-    </NeoPanel>
-  );
-}
-
-export function DesktopSetupWizardScreen({
-  bootstrapError,
-  displayError,
-  busy,
-  openLogs,
-  retryBootstrap,
-  onboardingReadiness,
-  dismissOnboarding,
-  completeOnboarding,
-  setActiveScreen,
-  onboardingViewStep,
-  onboardingBootstrap,
-  onboardingCanAdvance,
-  onboardingNext,
-  onboardingBack,
-  subscriptionDraft,
-  setSubscriptionDraft,
-  handleInstallSubscription,
-  hasInstalledSubscription,
-  subscriptionProgress,
-  progressPhase,
-  progressPct,
-  PHASE_LABELS,
-  capabilities,
-  selectedProfileTag,
-  profileSelectionNotice,
-  selectProfile,
-  isConnected,
-  connectionPhase,
-  connectionMode,
-  connectionPolicy,
-  handleConnectionToggle,
-  relayFallback,
-  refreshStatus,
-  ...service
-}: Props) {
-  const readinessIndex = resolveWizardReadinessIndex(onboardingReadiness.phase);
-  const viewStepIndex = wizardStepIndex(onboardingViewStep);
-  const [altSubscriptionSource, setAltSubscriptionSource] = useState(false);
-
-  const canAdvance = onboardingCanAdvance;
-
-  const handleSkip = useCallback(() => {
-    dismissOnboarding();
-    setActiveScreen("connection");
-  }, [dismissOnboarding, setActiveScreen]);
-
-  const progressSteps = useMemo(
-    () =>
-      ONBOARDING_WIZARD_STEPS.map((step, index) => ({
-        label: step.title.split(" ").slice(0, 1).join(" "),
-        state: wizardStepState(index, readinessIndex, viewStepIndex),
-        stepNumber: index + 1,
-        icon:
-          wizardStepState(index, readinessIndex, viewStepIndex) === "complete" ? (
-            <Check className="size-4" />
-          ) : undefined,
-      })),
-    [readinessIndex, viewStepIndex],
-  );
-
-  const progressPercent =
-    readinessIndex <= 0
-      ? 0
-      : Math.round((readinessIndex / (ONBOARDING_WIZARD_STEPS.length - 1)) * 100);
-
-  const error = bootstrapError ?? displayError;
-  const currentStep =
-    ONBOARDING_WIZARD_STEPS[viewStepIndex] ?? ONBOARDING_WIZARD_STEPS[0];
-  const toggleLabel = connectionPhaseLabel(connectionPhase);
-
-  const renderStepContent = () => {
-    if (!currentStep) {
-      return null;
-    }
-    switch (currentStep.id) {
-      case "welcome":
-        return (
-          <div className="space-y-6">
-            <div className="flex items-start gap-4">
-              <Shield className="size-10 shrink-0 text-primary-fixed neo-text-glow-primary" />
-              <div className="space-y-3">
-                <h2 className="font-display text-headline-lg-mobile text-on-surface md:text-headline-lg">
-                  Добро пожаловать в Fracture
-                </h2>
-                <p className="font-body-md text-body-md text-on-surface-variant">
-                  Fracture — клиент VLESS-подписок с системным прокси и Xray. За несколько шагов вы
-                  импортируете подписку, выберете поддерживаемый профиль и включите подключение.
-                </p>
-              </div>
+    <NeoScreenFrame data-screen="desktop-setup" title="Мастер настройки" mainClassName="justify-center">
+      <NeoPanel elevated className="mx-auto w-full max-w-[660px] overflow-hidden">
+        <NeoWizardProgress progress={step > 0 ? 100 : 0} steps={steps.map((label, index) => ({
+          label, stepNumber: index + 1, state: index < step ? "complete" : index === step ? "active" : "pending",
+        }))} />
+        <div className="grid gap-5 p-5 md:p-7">
+          {booting && <p role="status" className="text-sm text-on-surface-variant">Загружаем состояние приложения…</p>}
+          {(app.onboardingBootstrap === "failed" || app.bootstrapError) && (
+            <div className="grid justify-items-start gap-2">
+              <p role="alert" className="text-sm text-error">{error ?? "Не удалось загрузить состояние приложения."}</p>
+              {step !== 1 && <NeoButton variant="secondary" disabled={app.busy} onClick={() => void app.retryBootstrap()}>Повторить</NeoButton>}
             </div>
-            <ul className="grid gap-3 sm:grid-cols-3">
-              <NeoPanel className="p-4">
-                <p className="font-label-caps text-label-caps text-primary-fixed">1. Подписка</p>
-                <p className="mt-2 text-sm text-on-surface-variant">
-                  URL VLESS-подписки от провайдера или локальный файл с ссылками.
-                </p>
-              </NeoPanel>
-              <NeoPanel className="p-4">
-                <p className="font-label-caps text-label-caps text-primary-fixed">
-                  2. Разрешения
-                </p>
-                <p className="mt-2 text-sm text-on-surface-variant">
-                  Фоновая служба Fracture управляет подключением и системным прокси.
-                </p>
-              </NeoPanel>
-              <NeoPanel className="p-4">
-                <p className="font-label-caps text-label-caps text-primary-fixed">
-                  3. Подключение
-                </p>
-                <p className="mt-2 text-sm text-on-surface-variant">
-                  Выбор поддерживаемого профиля и включение прокси одним переключателем.
-                </p>
-              </NeoPanel>
-            </ul>
-          </div>
-        );
+          )}
 
-      case "permissions":
-        return (
-          <div className="space-y-4">
-            <div>
-              <h2 className="font-display text-headline-lg-mobile text-on-surface md:text-headline-lg">
-                Подготовка среды
-              </h2>
-              <p className="mt-2 font-body-md text-body-md text-on-surface-variant">
-                Приложению нужна фоновая служба Fracture, которая управляет подключением и
-                системным прокси. Настройте её один раз — дальше Fracture будет работать из трея.
-              </p>
-            </div>
-            <DesktopServiceSetup
-              {...service}
-              busy={busy}
-              openLogs={openLogs}
-              retryBootstrap={retryBootstrap}
-              ready={!bootstrapError && onboardingReadiness.permissions_ready}
-              error={error ?? null}
-            />
-          </div>
-        );
-
-      case "subscription":
-        return (
-          <div className="space-y-4">
-            <div>
-              <h2 className="font-display text-headline-lg-mobile text-on-surface md:text-headline-lg">
-                Импорт подписки
-              </h2>
-              <p className="mt-2 font-body-md text-body-md text-on-surface-variant">
-                Скопируйте URL подписки из личного кабинета провайдера. Fracture разберёт VLESS-ссылки,
-                проверит конфиг через Xray и покажет поддерживаемые профили.
-              </p>
-            </div>
-
-            {hasInstalledSubscription ? (
-              <NeoPanel className="border-primary-fixed/30 bg-primary-container/5 p-4">
-                <p className="text-sm text-on-surface">
-                  Подписка уже установлена. Перейдите к выбору профиля или обновите подписку на
-                  экране «Подписки».
-                </p>
-                <NeoButton
-                  variant="secondary"
-                  size="sm"
-                  className="mt-3"
-                  onClick={() => setActiveScreen("subscriptions")}
-                >
-                  Открыть «Подписки»
-                </NeoButton>
-              </NeoPanel>
-            ) : (
-              <div className="space-y-4">
-                {!altSubscriptionSource ? (
-                  <NeoInputFrame
-                    label="URL подписки"
-                    type="url"
-                    value={subscriptionDraft.url}
-                    onChange={(e) =>
-                      setSubscriptionDraft((d) => ({ ...d, url: e.target.value, sourceType: "url" }))
-                    }
-                    placeholder="https://example.com/subscription"
-                  />
-                ) : subscriptionDraft.sourceType === "url" ? (
-                  <NeoInputFrame
-                    label="URL подписки"
-                    type="url"
-                    value={subscriptionDraft.url}
-                    onChange={(e) =>
-                      setSubscriptionDraft((d) => ({ ...d, url: e.target.value }))
-                    }
-                    placeholder="https://example.com/subscription"
-                  />
-                ) : (
-                  <NeoInputFrame
-                    label="Путь к локальному файлу"
-                    value={subscriptionDraft.localFile}
-                    onChange={(e) =>
-                      setSubscriptionDraft((d) => ({ ...d, localFile: e.target.value }))
-                    }
-                    placeholder="/path/to/subscription.txt"
-                  />
-                )}
-
-                <NeoButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setAltSubscriptionSource((v) => !v);
-                    if (!altSubscriptionSource) {
-                      setSubscriptionDraft((d) => ({ ...d, sourceType: "local_file" }));
-                    } else {
-                      setSubscriptionDraft((d) => ({ ...d, sourceType: "url" }));
-                    }
-                  }}
-                >
-                  {altSubscriptionSource ? "Только URL" : "Другой способ"}
-                </NeoButton>
-
-                <div className="flex flex-wrap gap-2">
-                  <NeoButton disabled={busy} onClick={handleInstallSubscription}>
-                    Установить подписку
-                  </NeoButton>
-                  <NeoButton
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => setActiveScreen("subscriptions")}
-                  >
-                    Открыть «Подписки»
-                  </NeoButton>
-                </div>
-
-                {subscriptionProgress && (
-                  <NeoPanel interactive className="space-y-2 p-4">
-                    <div
-                      className={cn(
-                        "font-label-caps text-label-caps uppercase text-on-surface",
-                        NEO_CARD_HOVER_TITLE_CLASS,
-                      )}
-                    >
-                      {PHASE_LABELS[progressPhase as SubscriptionProgressPhase]}
+          {step === 0 && (
+            <>
+              <header>
+                <h2 className="font-display text-headline-lg-mobile">Подключите подписку</h2>
+                <p className="mt-1 text-sm text-on-surface-variant">Вставьте ссылку от провайдера или импортируйте локальный файл.</p>
+              </header>
+              {app.hasInstalledSubscription ? (
+                <p className="text-sm text-primary-fixed">Подписка загружена · серверов: {profiles.length}</p>
+              ) : (
+                <form id="desktop-wizard-source" className="grid gap-3" onSubmit={(event) => {
+                  event.preventDefault();
+                  if (!blocked && serviceReady) void app.handleInstallSubscription();
+                }}>
+                  <SubscriptionSourceFields draft={app.subscriptionDraft} disabled={blocked} onChange={app.setSubscriptionDraft} />
+                  {app.subscriptionProgress && (
+                    <div role="status" className="grid gap-2 text-sm text-on-surface-variant">
+                      {app.PHASE_LABELS[app.progressPhase]} {app.subscriptionProgress.message}
+                      <NeoProgressBar value={app.progressPct} />
                     </div>
-                    <NeoProgressBar
-                      value={progressPct}
-                      variant={
-                        progressPhase === "error"
-                          ? "error"
-                          : progressPhase === "done"
-                            ? "done"
-                            : "default"
-                      }
-                    />
-                    {subscriptionProgress.message && (
-                      <p className="font-code-sm text-code-sm text-on-surface-variant">
-                        {subscriptionProgress.message}
-                      </p>
-                    )}
-                  </NeoPanel>
-                )}
-              </div>
-            )}
-          </div>
-        );
+                  )}
+                </form>
+              )}
+            </>
+          )}
 
-      case "profile":
-        return (
-          <div className="space-y-4">
-            <div>
-              <h2 className="font-display text-headline-lg-mobile text-on-surface md:text-headline-lg">
-                Выбор профиля
-              </h2>
-              <p className="mt-2 font-body-md text-body-md text-on-surface-variant">
-                Выберите поддерживаемый VLESS-профиль для подключения. Неподдерживаемые ссылки
-                будут пропущены — причины показаны ниже.
-              </p>
-            </div>
-            <ProfileSelector
-              capabilities={capabilities}
-              selectedTag={selectedProfileTag}
-              notice={profileSelectionNotice}
-              busy={busy}
-              compact
-              onSelect={(tag) => void selectProfile(tag)}
-            />
-          </div>
-        );
-
-      case "connect":
-        return (
-          <div className="space-y-6">
-            <div>
-              <h2 className="font-display text-headline-lg-mobile text-on-surface md:text-headline-lg">
-                Подключение
-              </h2>
-              <p className="mt-2 font-body-md text-body-md text-on-surface-variant">
-                Включите системный прокси Fracture. После успешного подключения мастер завершится
-                автоматически — переключатель также доступен на экране «Подключение».
-              </p>
-            </div>
-
-            <div className="flex flex-col items-center gap-4 py-4">
-              <NeoConnectionToggle
-                phase={connectionPhase}
-                connected={connectionPhase === "connected"}
-                connecting={isConnectingVisual(connectionPhase)}
-                onToggle={() => void handleConnectionToggle()}
-                label={toggleLabel}
-                disabled={connectionPolicy.disabled}
-                size="md"
-              />
-              {connectionMode === "proxy" ? <RelayFallbackControls {...relayFallback} /> : null}
-              {!onboardingReadiness.has_supported_profile && (
-                <p className="text-center text-sm text-on-surface-variant">
-                  Сначала выберите поддерживаемый профиль на предыдущем шаге.
+          {step === 1 && (
+            <>
+              <header>
+                <h2 className="font-display text-headline-lg-mobile">{serviceReady ? "Выберите сервер" : "Подготовка среды"}</h2>
+                {app.hasInstalledSubscription && <p className="mt-1 text-sm text-on-surface-variant">Подписка загружена · серверов: {profiles.length}</p>}
+              </header>
+              {profiles.length > 0 && (
+                <ServerCards profiles={profiles} selectedTag={app.selectedProfileTag} paths={paths.snapshot?.paths}
+                  disabled={blocked || !serviceReady} onSelect={(tag) => void app.selectProfile(tag)} />
+              )}
+              {app.profileSelectionNotice && <p role="status" className="text-sm text-tertiary-fixed">{app.profileSelectionNotice}</p>}
+              {serviceReady ? (
+                <p role="status" className="flex items-center gap-2 rounded-lg border border-primary-fixed/35 bg-primary-fixed/10 p-3 text-sm text-primary-fixed">
+                  <CircleCheck aria-hidden className="size-4" /> Системный сервис запущен
                 </p>
+              ) : (
+                <DesktopServiceSetup {...app} embedded ready={serviceReady} error={error}
+                  serviceBuild={app.snapshot?.service.build} />
+              )}
+              {serviceReady && app.hasInstalledSubscription && !profiles.length && (
+                <NeoButton variant="secondary" className="justify-self-start" onClick={() => app.setActiveScreen("subscriptions")}>Заменить подписку</NeoButton>
+              )}
+            </>
+          )}
+
+          {step === 2 && (
+            <>
+              <header>
+                <h2 className="font-display text-headline-lg-mobile">Проверьте подключение</h2>
+                <p className="mt-1 text-sm text-on-surface-variant">Измерьте задержку прямого пути и подключитесь к выбранному серверу.</p>
+              </header>
+              <NeoPanel className="flex flex-wrap items-center justify-between gap-2 p-3">
+                <div className="grid gap-1">
+                  <p className="flex items-center gap-2 font-display"><Wifi aria-hidden className="size-4 text-tertiary-fixed" /> Direct</p>
+                  <p className="font-mono text-sm text-on-surface-variant">{formatPingWithUnit(direct?.ping_ms)}</p>
+                </div>
+                <NeoButton variant="secondary" disabled={blocked || paths.comparing} onClick={() => void paths.compare()}>
+                  {paths.comparing ? "Проверяем…" : direct?.measured_at ? "Повторить проверку" : "Быстрая проверка"}
+                </NeoButton>
+              </NeoPanel>
+              <NeoBadge variant={app.isConnected ? "connected" : "default"} className="justify-self-start">{connectionPhaseLabel(app.connectionPhase)}</NeoBadge>
+              {(paths.error || app.displayError) && (
+                <p role="alert" className="flex gap-2 text-sm text-error"><ShieldAlert aria-hidden className="size-4 shrink-0" />{app.displayError ?? "Не удалось проверить соединение."}</p>
+              )}
+            </>
+          )}
+
+          <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-outline-variant/35 pt-3">
+            <div className="flex flex-wrap gap-2">
+              <NeoButton variant="ghost" disabled={app.busy} onClick={skip}>Пропустить</NeoButton>
+              <NeoButton variant="ghost" disabled={app.busy} onClick={skip}>Закрыть мастер</NeoButton>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {step > 0 && <NeoButton variant="ghost" disabled={blocked} onClick={previous}>
+                <ArrowLeft aria-hidden className="size-4" /> Назад
+              </NeoButton>}
+              {step === 0 && (app.hasInstalledSubscription || !serviceReady ? (
+                <NeoButton disabled={blocked} onClick={goToServer}>{serviceReady ? "Далее" : "Далее · Подготовка среды"} <ArrowRight aria-hidden className="size-4" /></NeoButton>
+              ) : (
+                <NeoButton type="submit" form="desktop-wizard-source" disabled={blocked}>Загрузить подписку</NeoButton>
+              ))}
+              {step === 1 && serviceReady && (
+                <NeoButton disabled={blocked || (app.hasInstalledSubscription && !profileReady)} onClick={() => app.onboardingGoto(app.hasInstalledSubscription ? "connect" : "subscription")}>
+                  {app.hasInstalledSubscription ? "Проверить связь" : "Импорт подписки"} <ArrowRight aria-hidden className="size-4" />
+                </NeoButton>
+              )}
+              {step === 2 && (
+                <NeoButton disabled={blocked || (!app.isConnected && app.connectionPolicy.disabled)}
+                  onClick={app.isConnected ? finish : app.handleConnectionToggle}>
+                  {app.isConnected ? "Завершить" : "Подключиться"}
+                </NeoButton>
               )}
             </div>
-
-            {displayError && (
-              <NeoPanel className="border-error/40 bg-error-container/10 p-4" role="alert">
-                <p className="font-code-sm text-code-sm text-error">{displayError}</p>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <NeoButton
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => void handleConnectionToggle()}
-                  >
-                    <RefreshCw className="mr-1.5 size-4" />
-                    Повторить
-                  </NeoButton>
-                  <NeoButton
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => void refreshStatus()}
-                  >
-                    Обновить статус
-                  </NeoButton>
-                  <NeoButton
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setActiveScreen("connection")}
-                  >
-                    <Wifi className="mr-1.5 size-4" />
-                    Экран «Подключение»
-                  </NeoButton>
-                </div>
-              </NeoPanel>
-            )}
-
-            {isConnected && (
-              <NeoPanel className="border-primary-fixed/30 bg-primary-container/5 p-4">
-                <p className="flex items-center gap-2 text-sm text-on-surface">
-                  <Check className="size-4 text-primary-fixed" />
-                  Прокси подключён. Мастер настройки завершён.
-                </p>
-              </NeoPanel>
-            )}
-          </div>
-        );
-
-      default:
-        return null;
-    }
-  };
-
-  return (
-    <NeoScreenFrame title="Мастер настройки">
-      <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-        <NeoPanel elevated className="overflow-hidden">
-          <NeoWizardProgress
-            progress={progressPercent}
-            steps={progressSteps}
-          />
-
-          <div className="space-y-6 p-6 md:p-8">
-            <ReadinessStatusPanel
-              blockers={onboardingReadiness.blockers}
-              recommended={onboardingReadiness.recommended}
-            />
-
-            {onboardingBootstrap === "failed" ? (
-              <NeoPanel className="space-y-3 border-error/40 bg-error-container/10 p-4">
-                <p className="text-sm text-error">
-                  Не удалось загрузить состояние приложения за 8 с.
-                </p>
-                <NeoButton
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void retryBootstrap()}
-                >
-                  <RefreshCw className="mr-2 size-4" />
-                  Повторить
-                </NeoButton>
-              </NeoPanel>
-            ) : null}
-
-            {renderStepContent()}
-
-            <div className="flex flex-col gap-3 border-t border-outline-variant/30 pt-6 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex flex-wrap gap-2">
-                <NeoButton variant="ghost" disabled={busy} onClick={handleSkip}>
-                  Пропустить
-                </NeoButton>
-                <NeoButton
-                  variant="ghost"
-                  disabled={busy}
-                  onClick={handleSkip}
-                >
-                  Закрыть мастер
-                </NeoButton>
-              </div>
-
-              <div className="flex flex-1 flex-wrap justify-end gap-2">
-                <NeoButton
-                  variant="ghost"
-                  disabled={busy || viewStepIndex === 0}
-                  onClick={() => onboardingBack()}
-                >
-                  <ArrowLeft className="mr-2 size-4" />
-                  Назад
-                </NeoButton>
-                {viewStepIndex < ONBOARDING_WIZARD_STEPS.length - 1 ? (
-                  <NeoButton
-                    disabled={busy || !canAdvance}
-                    onClick={() => onboardingNext()}
-                  >
-                    Далее
-                    <ArrowRight className="ml-2 size-4" />
-                  </NeoButton>
-                ) : (
-                  <NeoButton
-                    disabled={busy}
-                    onClick={() => {
-                      completeOnboarding();
-                      setActiveScreen("connection");
-                    }}
-                  >
-                    Завершить
-                  </NeoButton>
-                )}
-              </div>
-            </div>
-          </div>
-        </NeoPanel>
-      </div>
+          </footer>
+        </div>
+      </NeoPanel>
     </NeoScreenFrame>
   );
 }

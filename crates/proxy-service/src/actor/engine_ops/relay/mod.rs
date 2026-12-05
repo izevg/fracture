@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use proxy_core::{
     consts::service::RELAY_CONNECT_BUDGET_MS,
-    relay::{PreparedRelay, RelayProvider},
+    relay::{PreparedRelay, ProviderRegistry, RelayProvider, SessionResource},
 };
 use proxy_core::{IpcErrorKind, ProxyError};
 use tokio::time::{timeout_at, Instant};
@@ -19,7 +19,10 @@ const RELAY_CONNECT_BUDGET: Duration = Duration::from_millis(RELAY_CONNECT_BUDGE
 
 pub(in crate::actor) struct RelaySession {
     relay: ActiveRelay,
+    resource: Option<Box<dyn SessionResource>>,
     pub(in crate::actor) tag: String,
+    pub(in crate::actor) binding_id: String,
+    pub(in crate::actor) provider: RelayProvider,
     revision: u64,
 }
 
@@ -33,7 +36,7 @@ impl RelaySession {
 }
 
 #[cfg(target_os = "macos")]
-fn relay_executable() -> Option<PathBuf> {
+pub(crate) fn relay_executable() -> Option<PathBuf> {
     relay_executable_for_service(&std::env::current_exe().ok()?)
 }
 
@@ -59,7 +62,7 @@ fn relay_executable_for_service(executable: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn relay_executable() -> Option<PathBuf> {
+pub(crate) fn relay_executable() -> Option<PathBuf> {
     None
 }
 
@@ -113,7 +116,15 @@ impl ServiceActor {
         let Some(executable) = relay_executable() else {
             return Ok(false);
         };
-        let candidates = planning::candidates(&self.state, chrono::Utc::now().timestamp());
+        let registry = ProviderRegistry::from_env();
+        let mut candidates = planning::candidates(&self.state, chrono::Utc::now().timestamp());
+        candidates.retain(|candidate| registry.is_binding_usable(&candidate.binding));
+        if let Some(ref wanted) = self.preferred_binding_id {
+            candidates.retain(|candidate| candidate.binding.binding_id.as_str() == wanted);
+            if candidates.is_empty() {
+                return Ok(false);
+            }
+        }
         let deadline = Instant::now() + RELAY_CONNECT_BUDGET;
         let generation = i64::try_from(self.connect_gen.saturating_add(1)).unwrap_or(i64::MAX);
         let session = SessionKey {
@@ -125,28 +136,66 @@ impl ServiceActor {
             if Instant::now() >= deadline {
                 break;
             }
-            let candidate_budget = match candidate.binding.provider {
-                RelayProvider::VkTurn => Duration::from_secs(35),
-                RelayProvider::TelemostSfu => Duration::from_secs(65),
-            };
+            let timing = registry.timing(candidate.binding.provider);
+            let candidate_budget = Duration::from_secs(timing.connect_budget_secs);
             let deadline = deadline.min(Instant::now() + candidate_budget);
             let started_at = Instant::now();
-            let prepared = self
+            let vk_token = self.vk_auth.access_token();
+            let prepared_binding = self
+                .until_aborted(crate::relay_auth::prepare_binding(
+                    &candidate.binding,
+                    vk_token.as_deref().map(String::as_str),
+                ))
+                .await
+                .ok_or_else(cancelled_error)?;
+            let proxy_core::relay::PreparedBinding {
+                binding: effective_binding,
+                resource,
+            } = match prepared_binding {
+                Ok(pb) => pb,
+                Err(error) => {
+                    let prep = u32::try_from(started_at.elapsed().as_millis()).ok();
+                    crate::telemetry::paths::record_probe_failure(
+                        candidate.binding.binding_id.as_str(),
+                        &error.code,
+                        prep,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            let prepared = match self
                 .until_aborted(ActiveRelay::prepare(
                     &executable,
-                    &candidate.binding,
+                    &effective_binding,
                     session,
                     deadline,
                 ))
                 .await
-                .ok_or_else(cancelled_error)?;
+            {
+                Some(result) => result,
+                None => {
+                    crate::relay_auth::release_session_resource(resource).await;
+                    return Err(cancelled_error());
+                }
+            };
             let mut relay = match prepared {
                 Ok(relay) => relay,
                 Err(error) => {
+                    crate::relay_auth::release_session_resource(resource).await;
+                    let prep = u32::try_from(started_at.elapsed().as_millis()).ok();
+                    crate::telemetry::paths::record_probe_failure(
+                        candidate.binding.binding_id.as_str(),
+                        "relay.prepare_failed",
+                        prep,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
                     last_error = Some(relay_error(error));
                     continue;
                 }
             };
+            let prepare_ms = u32::try_from(started_at.elapsed().as_millis()).ok();
             tracing::info!(
                 provider = candidate.binding.provider.as_str(),
                 elapsed_ms = started_at.elapsed().as_millis() as u64,
@@ -159,14 +208,23 @@ impl ServiceActor {
                 physical_endpoints: Vec::new(),
             };
             let Some(config) = candidate.build_config(&self.state, &prepared) else {
+                let _ = relay.stop().await;
+                crate::relay_auth::release_session_resource(resource).await;
                 continue;
             };
-            self.supervisor
+            if let Err(error) = self
+                .supervisor
                 .stop_child(&mut self.state.xray_engine)
                 .await
-                .map_err(engine_error)?;
+            {
+                let _ = relay.stop().await;
+                crate::relay_auth::release_session_resource(resource).await;
+                return Err(engine_error(error));
+            }
             self.sync_exit_watch();
             if self.connect_aborted() {
+                let _ = relay.stop().await;
+                crate::relay_auth::release_session_resource(resource).await;
                 return Err(cancelled_error());
             }
             let listen_deadline = deadline.min(Instant::now() + LISTEN_BUDGET);
@@ -180,10 +238,14 @@ impl ServiceActor {
             match started {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
+                    let _ = relay.stop().await;
+                    crate::relay_auth::release_session_resource(resource).await;
                     last_error = Some(engine_error(error));
                     continue;
                 }
                 Err(_) => {
+                    let _ = relay.stop().await;
+                    crate::relay_auth::release_session_resource(resource).await;
                     last_error = Some(relay_error(SidecarError::Deadline));
                     continue;
                 }
@@ -191,6 +253,7 @@ impl ServiceActor {
             let port = self.state.config.local_port;
             let engine = &self.state.xray_engine;
             let provider = candidate.binding.provider;
+            let binding_id = candidate.binding.binding_id.as_str().to_string();
             let check_egress = async {
                 let listening = timeout_at(listen_deadline, probe::wait_for_listener(engine, port))
                     .await
@@ -198,7 +261,17 @@ impl ServiceActor {
                 if !listening {
                     return Err(relay_error(SidecarError::Deadline));
                 }
-                if probe::verify(port, provider, deadline).await && engine.is_running() {
+                let (passed, maybe_result) = probe::verify(port, provider, deadline).await;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let Some(ref probe_result) = maybe_result {
+                    crate::telemetry::paths::record_probe_result(
+                        &binding_id,
+                        probe_result,
+                        prepare_ms,
+                        now_ms,
+                    );
+                }
+                if passed && engine.is_running() {
                     return Ok(());
                 }
                 Err(ProxyError::new(
@@ -216,20 +289,33 @@ impl ServiceActor {
                     }
                 }
             };
-            match self
-                .until_aborted(proof)
-                .await
-                .ok_or_else(cancelled_error)?
-            {
-                Ok(()) => {
+            match self.until_aborted(proof).await {
+                Some(Ok(())) => {
                     self.relay = Some(RelaySession {
                         relay,
+                        resource,
                         tag: candidate.tag,
+                        binding_id: candidate.binding.binding_id.as_str().to_string(),
+                        provider: candidate.binding.provider,
                         revision: candidate.revision,
                     });
                     return Ok(true);
                 }
-                Err(error) => last_error = Some(error),
+                Some(Err(error)) => {
+                    let _ = relay.stop().await;
+                    crate::relay_auth::release_session_resource(resource).await;
+                    last_error = Some(error);
+                }
+                None => {
+                    let _ = relay.stop().await;
+                    crate::relay_auth::release_session_resource(resource).await;
+                    let _ = self
+                        .supervisor
+                        .stop_child(&mut self.state.xray_engine)
+                        .await;
+                    self.sync_exit_watch();
+                    return Err(cancelled_error());
+                }
             }
             self.supervisor
                 .stop_child(&mut self.state.xray_engine)
@@ -245,6 +331,7 @@ impl ServiceActor {
             if let Err(error) = session.relay.stop().await {
                 tracing::debug!(%error, "relay stopping");
             }
+            crate::relay_auth::release_session_resource(session.resource).await;
         }
     }
 

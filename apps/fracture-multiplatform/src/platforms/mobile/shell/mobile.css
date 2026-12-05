@@ -1,0 +1,30 @@
+.fracture-mobile-ui :is(button, summary, input:not([type="radio"]):not([type="checkbox"])) {
+  min-height: 44px;
+}
+
+.fracture-mobile-ui[data-mobile-variant="tv"] :is(button, summary, input:not([type="radio"]):not([type="checkbox"])),
+:root[data-nav-mode="tv"] [role="dialog"] button {
+  min-height: 56px;
+  min-width: 56px;
+}
+
+.fracture-mobile-ui :is(button, summary, input):focus-visible,
+:root[data-nav-mode="tv"] [role="dialog"] button:focus-visible {
+  outline: var(--neo-focus-ring-width) solid var(--neo-focus-ring-color);
+  outline-offset: var(--neo-focus-ring-offset);
+}
+
+.fracture-mobile-ui :is([data-nav="bottom"], [data-variant="tablet"]) button > span:last-child {
+  font-family: var(--font-neo-body), sans-serif;
+  font-size: 0.6875rem;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.fracture-mobile-ui [data-mobile-terminal] {
+  min-height: 290px;
+}
+
+.fracture-mobile-ui[data-mobile-variant="tablet"] [data-mobile-terminal] {
+  height: min(66dvh, 570px);
+}

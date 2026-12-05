@@ -7,7 +7,7 @@
 An open-source Xray client for macOS, Windows, Linux, and Android.
 
 Use a system proxy or a VPN tunnel with the Xray or 3x-ui subscription you already have.
-If the server advertises a Telemost relay, you can opt in when Direct is unavailable.
+If the subscription advertises an eligible signaling channel, you can opt in to use it when Direct is unavailable.
 
 [![CI](https://github.com/izevg/fracture/actions/workflows/ci.yml/badge.svg)](https://github.com/izevg/fracture/actions/workflows/ci.yml)
 [![Documentation](https://github.com/izevg/fracture/actions/workflows/pages.yml/badge.svg)](https://izevg.github.io/fracture/)
@@ -49,9 +49,16 @@ When prompted, select **Install service** and confirm the macOS administrator re
 | **Proxy** | Your desktop applications honor system proxy settings or use the local HTTP/SOCKS listener. |
 | **Tunnel** | You want desktop traffic routed through a virtual interface. |
 | **Android VPN** | You want Android to route traffic through Fracture using its VPN API. |
-| **Telemost relay** | Direct fails and your operator's HTTPS subscription offers a matching relay. Available in desktop Proxy and Android VPN. |
 
-The optional Telemost relay keeps the existing Xray endpoint and normal subscription working for ordinary clients. The Fracture client discovers the relay through the operator's HTTPS subscription and uses it with your consent. [Architecture](docs/architecture/overview.md) · [Telemost setup](https://izevg.github.io/fracture/server/telemost/)
+## Connection paths
+
+| Path | Requirements |
+| --- | --- |
+| **Direct** | The selected Xray server is reachable. |
+| **ICE Signaling Channel** | An eligible profile and valid signaling credentials. |
+| **WebRTC Signaling Channel** | An eligible profile with an active media signaling binding from the operator's subscription. |
+
+Signaling channels require consent and are available in supported desktop Proxy and Android VPN builds. Ordinary Xray clients continue to use the existing subscription and Direct endpoint. [Architecture](docs/architecture/overview.md) · [Signaling relays](https://izevg.github.io/fracture/server/signaling-relays/)
 
 ## Contribute
 

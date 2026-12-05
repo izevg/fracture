@@ -3,7 +3,7 @@
 Go transport and packaging layer for Fracture's relay bindings (`vk_turn` and `telemost_sfu`), targeting:
 1. **Desktop sidecar** (`cmd/fracture-relay`) — Darwin / Linux / Windows stdin/stdout JSON-line control v1 binary.
 2. **Android mobile bridge** (`mobile`) — `gobind` package combined with `libXray` into a single `libXray.aar` (`build/xray/android/build-aar.sh`).
-3. **VPS Telemost creator** (`cmd/telemost-creator`) — fixed-loopback-backend mTLS/ACL creator service.
+3. **VPS session creator** (`cmd/session-creator`) — fixed-loopback-backend mTLS/ACL creator service.
 
 ## Control v1 JSON Pipe (`fracture-relay`)
 

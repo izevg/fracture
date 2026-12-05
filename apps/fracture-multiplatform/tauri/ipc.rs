@@ -127,18 +127,27 @@ pub async fn ipc_call(command: IpcCommand) -> Result<Vec<IpcResponse>, TrayError
     .map_err(TrayError::from)
 }
 
-/// Commands that can start the engine (and so the connect carousel) answer only
-/// after core start + probe + engine start; they get the long read timeout
-/// (canon.connect-carousel-amend1 R5). Everything else keeps the default.
+/// Commands that run probes, relays, or engine restarts answer only after
+/// multi-step network/process budgets; they get an extended read timeout
+/// (canon.connect-carousel-amend1 R5). Everything else keeps the 15s default.
 fn connect_read_timeout(command: &IpcCommand) -> Option<Duration> {
     let direct = u64::from(CONNECT_IPC_TIMEOUT_MS);
     let wait_ms = match command {
         IpcCommand::Connect {
             allow_relay_fallback: Some(true),
             ..
+        }
+        | IpcCommand::Connect {
+            preferred_binding_id: Some(_),
+            ..
+        }
+        | IpcCommand::CompareTransportPaths {
+            allow_relay_fallback: Some(true),
         } => direct + RELAY_CONNECT_BUDGET_MS,
         IpcCommand::EnableProxy
         | IpcCommand::Connect { .. }
+        | IpcCommand::CompareTransportPaths { .. }
+        | IpcCommand::TestVkTurnCredentials
         | IpcCommand::RestartEngine
         | IpcCommand::SaveConfig { .. }
         | IpcCommand::SelectProfile { .. } => direct,
@@ -210,9 +219,10 @@ where
     client.send_command(command).await?;
 
     let mut phases = Vec::new();
+    let frame_timeout = Duration::from_millis(u64::from(CONNECT_IPC_TIMEOUT_MS));
 
     loop {
-        let response = client.receive_response().await?;
+        let response = client.receive_response_with_timeout(frame_timeout).await?;
         match response {
             IpcResponse::Progress { progress } => {
                 on_progress(progress.clone());
@@ -247,7 +257,8 @@ mod connect_timeout_tests {
         assert_eq!(
             connect_read_timeout(&IpcCommand::Connect {
                 mode: None,
-                allow_relay_fallback: None
+                allow_relay_fallback: None,
+                preferred_binding_id: None,
             }),
             long
         );
@@ -261,10 +272,12 @@ mod connect_timeout_tests {
         let opted_in = IpcCommand::Connect {
             mode: None,
             allow_relay_fallback: Some(true),
+            preferred_binding_id: None,
         };
         let opted_out = IpcCommand::Connect {
             mode: None,
             allow_relay_fallback: Some(false),
+            preferred_binding_id: None,
         };
 
         let relay_timeout = connect_read_timeout(&opted_in);
@@ -272,5 +285,27 @@ mod connect_timeout_tests {
 
         assert_eq!(relay_timeout, Some(std::time::Duration::from_secs(120)));
         assert_eq!(direct_timeout, Some(std::time::Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn compare_transport_paths_gets_relay_budget_when_relays_enabled() {
+        let with_relays = IpcCommand::CompareTransportPaths {
+            allow_relay_fallback: Some(true),
+        };
+        let direct_only = IpcCommand::CompareTransportPaths {
+            allow_relay_fallback: Some(false),
+        };
+        assert_eq!(
+            connect_read_timeout(&with_relays),
+            Some(std::time::Duration::from_secs(120))
+        );
+        assert_eq!(
+            connect_read_timeout(&direct_only),
+            Some(std::time::Duration::from_secs(45))
+        );
+        assert_eq!(
+            connect_read_timeout(&IpcCommand::TestVkTurnCredentials),
+            Some(std::time::Duration::from_secs(45))
+        );
     }
 }

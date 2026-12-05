@@ -53,18 +53,17 @@ describe("MobileRoutingScreen", () => {
     container.remove();
   });
 
-  it("renders editable rules, tuning and a collapsible permissions section", () => {
+  it("opens editable domain and network rules from the mode tab", async () => {
+    expect(container.textContent).toContain("Режим маршрутизации");
+    await act(async () => buttonByText(container, "Правила")?.click());
     expect(container.textContent).toContain("Whitelist");
     expect(container.textContent).toContain("Обход (bypass)");
     expect(container.querySelectorAll("input").length).toBeGreaterThan(0);
-    expect(container.querySelector("details summary")?.textContent).toContain(
-      "Разрешения",
-    );
-    // simple mode: no enabled/comment columns
     expect(container.textContent).not.toContain("Комментарий");
   });
 
   it("shows the unsaved indicator after adding a rule and clears it on discard", async () => {
+    await act(async () => buttonByText(container, "Правила")?.click());
     expect(container.querySelector('[data-testid="routing-dirty"]')).toBeNull();
     const input = container.querySelector("input") as HTMLInputElement;
     await act(async () => {
