@@ -402,7 +402,7 @@ pub async fn delete_subscription(state: &mut InnerState) -> Vec<IpcResponse> {
     state.config.clear_subscription();
     state.last_error = None;
     cache::clear(state);
-    state.relay_announcement = None;
+    discovery::clear(state);
 
     if let Err(error) = store::save(&state.config_path, &state.config).map_err(store_error) {
         state.last_error = Some(error.clone());

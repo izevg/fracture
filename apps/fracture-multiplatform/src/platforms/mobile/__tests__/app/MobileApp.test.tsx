@@ -102,8 +102,8 @@ describe("MobileApp navigation IA", () => {
     const nav = container.querySelector('[data-nav="bottom"]');
     expect(nav).not.toBeNull();
     expect(container.querySelector('[data-nav="rail"]')).toBeNull();
-    expect(nav?.textContent).toContain("Подключение");
-    expect(nav?.textContent).toContain("Подписки");
+    expect(nav?.textContent).toContain("Главная");
+    expect(nav?.textContent).toContain("Серверы");
     expect(nav?.textContent).toContain("Маршруты");
     expect(nav?.textContent).toContain("Настройки");
 

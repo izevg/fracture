@@ -1,14 +1,27 @@
 //! Inline Tauri mobile plugin bridge for Android system settings intents.
 
-use serde::{Deserialize, Serialize};
+#[cfg(target_os = "android")]
+use serde::Deserialize;
+use serde::Serialize;
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Runtime};
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct PermissionStatusResponse {
-    pub sdk_version: i32,
-    pub notifications_enabled: Option<bool>,
-    pub battery_optimization_ignored: Option<bool>,
+use crate::mobile::AndroidPermissionStatus;
+
+#[cfg(target_os = "android")]
+pub(crate) fn get_lan_ipv4<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<Option<std::net::Ipv4Addr>, String> {
+    #[derive(Deserialize)]
+    struct LanAddress {
+        ip: Option<std::net::Ipv4Addr>,
+    }
+    app.try_state::<AndroidSettingsPlugin<R>>()
+        .ok_or_else(|| "Android settings plugin is not initialized".to_owned())?
+        .0
+        .run_mobile_plugin::<LanAddress>("getLanIpv4", ())
+        .map(|address| address.ip)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Serialize)]
@@ -36,7 +49,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
 pub fn get_permission_status<R: Runtime>(
     app: &AppHandle<R>,
-) -> Result<PermissionStatusResponse, String> {
+) -> Result<AndroidPermissionStatus, String> {
     #[cfg(target_os = "android")]
     {
         let plugin = app

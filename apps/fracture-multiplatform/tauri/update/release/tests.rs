@@ -51,6 +51,7 @@ fn staged_package_verification_hashes_each_chunk() {
     let asset = Asset {
         name: "archive".to_owned(),
         size: bytes.len() as u64,
+        xray_version: None,
         digest: Sha256::digest(&bytes).into(),
     };
     std::fs::write(&path, &bytes).unwrap();

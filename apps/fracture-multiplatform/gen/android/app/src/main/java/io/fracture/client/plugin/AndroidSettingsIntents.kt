@@ -1,6 +1,7 @@
 package io.fracture.client.plugin
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 
@@ -33,11 +34,14 @@ object AndroidSettingsIntents {
   const val ACTION_BATTERY_OPTIMIZATION_REQUEST = "battery_optimization_request"
   const val ACTION_BATTERY_OPTIMIZATION_SETTINGS = "battery_optimization_settings"
   const val ACTION_VPN_SETTINGS = "vpn_settings"
+  const val ACTION_INSTALL_UNKNOWN_APPS = "install_unknown_apps"
   const val ACTION_REQUEST_NOTIFICATIONS_PERMISSION = "request_notifications_permission"
 
   const val OPENED_APP_NOTIFICATIONS = "app_notifications"
   const val OPENED_APP_DETAILS = "app_details"
   const val OPENED_BATTERY_REQUEST = "battery_request"
+  const val OPENED_BATTERY_SETTINGS = "battery_settings"
+  const val OPENED_INSTALL_UNKNOWN_APPS = "install_unknown_apps"
   const val OPENED_VPN_SETTINGS = "vpn_settings"
   const val OPENED_SYSTEM_SETTINGS = "system_settings"
 
@@ -48,6 +52,9 @@ object AndroidSettingsIntents {
   const val SYSTEM_APP_NOTIFICATION_SETTINGS = "android.settings.APP_NOTIFICATION_SETTINGS"
   const val SYSTEM_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS =
     "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+  const val SYSTEM_IGNORE_BATTERY_OPTIMIZATION_SETTINGS =
+    Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+  const val SYSTEM_MANAGE_UNKNOWN_APP_SOURCES = Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES
   /** [Settings.ACTION_VPN_SETTINGS] (API 24+). */
   const val SYSTEM_VPN_SETTINGS = "android.settings.VPN_SETTINGS"
 
@@ -55,27 +62,62 @@ object AndroidSettingsIntents {
   const val SYSTEM_VPN_SETTINGS_LEGACY = "android.net.vpn.SETTINGS"
   const val SYSTEM_SETTINGS = "android.settings.SETTINGS"
 
-  /** API 26 — first release of [Settings.ACTION_APP_NOTIFICATION_SETTINGS]. */
-  const val APP_NOTIFICATION_SETTINGS_MIN_SDK = 26
-
   fun resolveSettingsIntentChain(
     action: String,
     state: SettingsIntentState,
-    sdk: Int,
   ): List<SettingsIntentStep> {
-    val primary = primaryStep(action, state, sdk) ?: return emptyList()
-    val chain = ArrayList<SettingsIntentStep>(4)
-    chain.add(primary)
-    if (action == ACTION_VPN_SETTINGS) {
-      chain.add(vpnLegacyStep())
+    val appDetails = appDetailsStep()
+    val systemSettings = systemSettingsStep()
+    val batterySettings = SettingsIntentStep(
+      OPENED_BATTERY_SETTINGS,
+      AndroidSettingsLaunch(SYSTEM_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+    )
+    return when (action) {
+      ACTION_APP_DETAILS -> listOf(appDetails, systemSettings)
+      ACTION_APP_NOTIFICATIONS -> listOf(
+        SettingsIntentStep(
+          OPENED_APP_NOTIFICATIONS,
+          AndroidSettingsLaunch(SYSTEM_APP_NOTIFICATION_SETTINGS, extraAppPackage = true),
+        ),
+        appDetails, systemSettings,
+      )
+      ACTION_BATTERY_OPTIMIZATION_SETTINGS -> listOf(batterySettings, appDetails)
+      ACTION_BATTERY_OPTIMIZATION_REQUEST ->
+        if (state.batteryExempt) {
+          listOf(batterySettings, appDetails)
+        } else {
+          listOf(
+            SettingsIntentStep(
+              OPENED_BATTERY_REQUEST,
+              AndroidSettingsLaunch(SYSTEM_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageData = true),
+            ),
+            batterySettings, appDetails,
+          )
+        }
+      ACTION_INSTALL_UNKNOWN_APPS -> listOf(
+        SettingsIntentStep(
+          OPENED_INSTALL_UNKNOWN_APPS,
+          AndroidSettingsLaunch(SYSTEM_MANAGE_UNKNOWN_APP_SOURCES, packageData = true),
+        ),
+        appDetails,
+      )
+      ACTION_VPN_SETTINGS -> listOf(
+        SettingsIntentStep(OPENED_VPN_SETTINGS, AndroidSettingsLaunch(SYSTEM_VPN_SETTINGS)),
+        SettingsIntentStep(OPENED_VPN_SETTINGS, AndroidSettingsLaunch(SYSTEM_VPN_SETTINGS_LEGACY)),
+        appDetails, systemSettings,
+      )
+      else -> emptyList()
     }
-    if (primary.opened != OPENED_APP_DETAILS) {
-      chain.add(appDetailsStep())
-    }
-    if (primary.opened != OPENED_SYSTEM_SETTINGS) {
-      chain.add(systemSettingsStep())
-    }
-    return chain
+  }
+
+  fun classifyInstallerSource(installerPackage: () -> String?): String = try {
+    if (installerPackage() == "com.android.vending") "play_store" else "sideload"
+  } catch (_: PackageManager.NameNotFoundException) {
+    "unknown"
+  } catch (_: SecurityException) {
+    "unknown"
+  } catch (_: IllegalArgumentException) {
+    "unknown"
   }
 
   fun selectResolvable(
@@ -99,57 +141,6 @@ object AndroidSettingsIntents {
         putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
       }
     }
-  }
-
-  private fun primaryStep(
-    action: String,
-    state: SettingsIntentState,
-    sdk: Int,
-  ): SettingsIntentStep? {
-    return when (action) {
-      ACTION_APP_DETAILS -> appDetailsStep()
-      ACTION_APP_NOTIFICATIONS ->
-        if (sdk >= APP_NOTIFICATION_SETTINGS_MIN_SDK) {
-          SettingsIntentStep(
-            opened = OPENED_APP_NOTIFICATIONS,
-            launch =
-              AndroidSettingsLaunch(
-                action = SYSTEM_APP_NOTIFICATION_SETTINGS,
-                extraAppPackage = true,
-              ),
-          )
-        } else {
-          appDetailsStep()
-        }
-      ACTION_BATTERY_OPTIMIZATION_REQUEST,
-      ACTION_BATTERY_OPTIMIZATION_SETTINGS,
-      ->
-        if (state.batteryExempt) {
-          appDetailsStep()
-        } else {
-          SettingsIntentStep(
-            opened = OPENED_BATTERY_REQUEST,
-            launch =
-              AndroidSettingsLaunch(
-                action = SYSTEM_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                packageData = true,
-              ),
-          )
-        }
-      ACTION_VPN_SETTINGS ->
-        SettingsIntentStep(
-          opened = OPENED_VPN_SETTINGS,
-          launch = AndroidSettingsLaunch(action = SYSTEM_VPN_SETTINGS),
-        )
-      else -> null
-    }
-  }
-
-  private fun vpnLegacyStep(): SettingsIntentStep {
-    return SettingsIntentStep(
-      opened = OPENED_VPN_SETTINGS,
-      launch = AndroidSettingsLaunch(action = SYSTEM_VPN_SETTINGS_LEGACY),
-    )
   }
 
   private fun appDetailsStep(): SettingsIntentStep {

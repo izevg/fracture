@@ -278,3 +278,21 @@ async fn discovery_header_on_cross_origin_legacy_response_is_ignored() {
     assert_eq!(result.body, body);
     assert!(result.announcement.is_none());
 }
+
+#[tokio::test]
+async fn persisted_announcement_roundtrips_and_clears() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = "authorized body";
+    let announcement = accepted(body, 9).await;
+    let profiles = proxy_core::protocol::subscription_body::relay_profile_fingerprints(body);
+
+    store::save(dir.path(), &announcement, &profiles).expect("save announcement");
+    let (loaded, _committed) = store::load(dir.path()).expect("load announcement");
+    assert_eq!(loaded.revision, 9);
+    assert_eq!(loaded.digest, announcement.digest);
+    assert_eq!(loaded.manifest, announcement.manifest);
+    assert!(loaded.available);
+
+    store::clear(dir.path());
+    assert!(store::load(dir.path()).is_none());
+}

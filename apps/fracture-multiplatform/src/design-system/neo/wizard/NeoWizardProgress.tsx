@@ -24,7 +24,7 @@ function StepNode({ step }: { step: NeoWizardProgressStep }) {
   const isActive = step.state === "active";
 
   return (
-    <div className="relative z-10 flex flex-col items-center gap-2">
+    <div className="relative z-10 flex min-w-0 flex-col items-center gap-2">
       <div
         className={cn(
           "relative flex size-8 items-center justify-center rounded-full font-code-sm text-code-sm",
@@ -46,7 +46,7 @@ function StepNode({ step }: { step: NeoWizardProgressStep }) {
       </div>
       <span
         className={cn(
-          "font-label-caps text-label-caps",
+          "max-w-full text-center font-label-caps text-label-caps wrap-break-word",
           isComplete || isActive ? "text-primary-fixed" : "text-on-surface-variant",
         )}
       >
@@ -66,7 +66,7 @@ function Connector({
   return (
     <div
       className={cn(
-        "relative mx-4 h-px flex-1",
+        "relative mx-1.5 h-px flex-1 md:mx-4",
         filled ? "bg-primary-fixed/30" : "bg-outline-variant/50",
       )}
     >
@@ -89,7 +89,7 @@ export function NeoWizardProgress({
   return (
     <div
       className={cn(
-        "flex items-center justify-between border-b border-outline-variant/30 bg-surface-container/50 px-6 py-4 md:px-8",
+        "flex w-full min-w-0 items-center justify-between border-b border-outline-variant/30 bg-surface-container/50 px-3 py-4 md:px-8",
         className,
       )}
       {...props}

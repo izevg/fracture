@@ -40,29 +40,17 @@ Artifact file names must use the `fracture-*` prefix (e.g. `fracture-<version>-m
 
 ---
 
-## 2. Runtime architecture (desktop)
+## 2. Desktop hexagonal architecture
+
+The desktop UI sends typed commands through local IPC, which authenticates the peer before forwarding requests. A single command actor owns connection state and coordinates Xray, network changes, and transport selection. The OS adapter snapshots the settings before applying changes and restores them on disconnect or recovery.
 
 ```mermaid
 flowchart TD
-  subgraph tray [Unprivileged tray — io.fracture.client]
-    FractureUI[Fracture Settings UI]
-    TrayIPC[IPC client]
-    WinInet[Current-user WinINET on Windows]
-  end
-
-  subgraph service [Privileged service — fracture-service]
-    IPCServer[IPC server]
-    ConfigStore[Config / state / logs]
-    XrayEngine[Xray child process]
-    OsProxy[OS proxy adapter — networksetup / WinHTTP]
-  end
-
-  FractureUI --> TrayIPC
-  TrayIPC -->|typed IPC| IPCServer
-  IPCServer --> ConfigStore
-  IPCServer --> XrayEngine
-  IPCServer --> OsProxy
-  TrayIPC --> WinInet
+    UI["Desktop UI shell"] --> IPC["Authenticated IPC boundary"]
+    IPC --> Actor["Single-owner command actor"]
+    Actor --> OS["OS network adapter: snapshot, apply, restore"]
+    Actor --> Xray["Xray core"]
+    Actor --> Registry["Pluggable transport registry"]
 ```
 
 ### Layering rules
@@ -108,6 +96,18 @@ See [macOS production install](../packaging/macos.md).
 
 ---
 
+## 4. Mobile and Android TV architecture
+
+The Android UI adapts to phones, tablets, and TVs. Android's VpnService owns the VPN lifecycle and runs Xray locally. On Android TV, a phone can scan a QR code and send a subscription through a temporary HTTP listener on the TV. The transfer requires the same local Wi-Fi network and works without internet access.
+
+```mermaid
+flowchart TD
+    UI["Adaptive UI: phone, tablet, TV"] --> VPN["VpnService and local runtime"]
+    UI --> TV["Android TV pairing screen"]
+    TV <-->|"Temporary pairing session"| LAN["Local Wi-Fi HTTP listener"]
+    LAN <-->|"Scan QR, send subscription"| Phone["Phone browser"]
+```
+
 Two **product runtimes** share `proxy-core` config generation but use different OS integration.
 
 | Aspect | Desktop (macOS / Windows) | Android (foundation 10.7) |
@@ -120,6 +120,18 @@ Two **product runtimes** share `proxy-core` config generation but use different 
 | Shared code | `proxy-core` (config, VLESS, rules, tuning overlays) | Same `proxy-core`; platform lifecycle in Android layer |
 
 Android is a **parallel runtime branch**: it shares product release gates, but not desktop service/process architecture. Do not port macOS LaunchDaemon or Windows SCM models to Android.
+
+### Pluggable signaling transports
+
+The core requests a connection through a transport port. The registry resolves the route to Direct, a credential-backed ICE Signaling Channel, or a subscription-provisioned WebRTC Signaling Channel. The alternate paths require user consent. The selected Xray profile still identifies the destination. [Signaling transport contracts](wl-bypass/README.md)
+
+```mermaid
+flowchart TD
+    Port["Core transport port"] --> Registry["Transport registry"]
+    Registry --> Direct["Direct adapter"]
+    Registry --> ICE["ICE Signaling Channel adapter"]
+    Registry --> RTC["WebRTC Signaling Channel adapter"]
+```
 
 ---
 
@@ -275,7 +287,21 @@ Unsigned CI artifacts are acceptable for **internal** matrix builds until signin
 
 Migration and uninstall details: [install-paths.md](install-paths.md), [troubleshooting.md](../development/troubleshooting.md).
 
-Auto-update (Tauri updater / custom) is **out of scope** for now; document manual reinstall/upgrade via MSI/pkg until an updater is designed.
+### Signed in-app updates and distribution
+
+Fracture checks for a newer release. Android store installations open the store, which manages package verification and installation. For direct Android and desktop updates, Fracture verifies the signed release manifest and the matching package before installation.
+
+```mermaid
+flowchart TD
+    Release["New release available"] --> Channel{"Platform and installation source"}
+    Channel -->|"Android store"| Store["App store verifies and installs update"]
+    Channel -->|"Android direct or desktop"| Verify{"Signed manifest and package valid?"}
+    Verify -->|No| Stop["Reject update"]
+    Verify -->|"Yes, Android"| APK["PackageInstaller"]
+    Verify -->|"Yes, desktop"| Desktop["Desktop updater"]
+```
+
+See [release signing and distribution](../release/RELEASING.md).
 
 ---
 

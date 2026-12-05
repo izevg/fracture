@@ -24,7 +24,15 @@ export function getTabbable(container: HTMLElement): HTMLElement[] {
     if (seen.has(node)) {
       continue;
     }
-    if (node.closest('[aria-hidden="true"]')) {
+    if (
+      node.closest('[aria-hidden="true"]') ||
+      node.hasAttribute("hidden") ||
+      node.closest("[hidden]")
+    ) {
+      continue;
+    }
+    const style = typeof window !== "undefined" ? window.getComputedStyle(node) : null;
+    if (style && (style.display === "none" || style.visibility === "hidden")) {
       continue;
     }
     seen.add(node);

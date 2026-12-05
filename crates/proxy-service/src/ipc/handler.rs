@@ -5,6 +5,7 @@ use crate::actor::ServiceHandle;
 use crate::subscription::fetch::local_file_forbidden;
 use crate::telemetry::log_buffer;
 use crate::telemetry::metrics;
+use crate::telemetry::paths;
 
 /// Thin IPC dispatch: status/metrics from the watch cache; mutations go to the actor.
 #[doc(hidden)]
@@ -43,7 +44,18 @@ pub async fn handle_command_streaming(
         IpcCommand::GetStatus => vec![IpcResponse::Status {
             snapshot: handle.status(),
         }],
+        IpcCommand::GetVkAuthStatus => vec![IpcResponse::VkAuthStatus {
+            status: handle.vk_auth_status(),
+        }],
+        IpcCommand::TestVkTurnCredentials => crate::relay_auth::handle_test_vk_turn(&handle).await,
         IpcCommand::GetMetrics => metrics::handle_get_metrics(&handle).await,
+        IpcCommand::GetMetricsHistory => metrics::handle_get_metrics_history(&handle).await,
+        IpcCommand::GetTransportPaths {
+            allow_relay_fallback,
+        } => paths::handle_get_transport_paths(&handle, allow_relay_fallback).await,
+        IpcCommand::CompareTransportPaths {
+            allow_relay_fallback,
+        } => paths::handle_compare_transport_paths(&handle, allow_relay_fallback).await,
         IpcCommand::TailLogs {
             after_id,
             limit,
@@ -796,12 +808,16 @@ mod tests {
             IpcResponse::Error { .. } => "error",
             IpcResponse::Status { .. } => "status",
             IpcResponse::Metrics { .. } => "metrics",
+            IpcResponse::MetricsHistory { .. } => "metrics_history",
+            IpcResponse::TransportPaths { .. } => "transport_paths",
             IpcResponse::Config { .. } => "config",
             IpcResponse::Rules { .. } => "rules",
             IpcResponse::Subscription { .. } => "subscription",
             IpcResponse::Progress { .. } => "progress",
             IpcResponse::XrayConfigPreview { .. } => "xray_config_preview",
             IpcResponse::LogTail { .. } => "log_tail",
+            IpcResponse::VkAuthStatus { .. } => "vk_auth_status",
+            IpcResponse::VkTurnTest { .. } => "vk_turn_test",
         }
     }
 
@@ -818,6 +834,7 @@ mod tests {
             IpcCommand::Connect {
                 mode: Some(ConnectionMode::Proxy),
                 allow_relay_fallback: None,
+                preferred_binding_id: None,
             },
         )
         .await;
@@ -826,6 +843,7 @@ mod tests {
             IpcCommand::Connect {
                 mode: None,
                 allow_relay_fallback: None,
+                preferred_binding_id: None,
             },
         )
         .await;
@@ -841,6 +859,7 @@ mod tests {
             IpcCommand::Connect {
                 mode: Some(ConnectionMode::Tunnel),
                 allow_relay_fallback: None,
+                preferred_binding_id: None,
             },
         )
         .await;
@@ -976,6 +995,68 @@ mod tests {
                 assert_eq!(error.code, "subscription.local_file_forbidden");
             }
             other => panic!("expected local-file rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn vk_auth_ipc_roundtrip_and_peer_authorization() {
+        let (_dir, handle) = test_handle().await;
+
+        let initial = ipc_exchange(handle.clone(), IpcCommand::GetVkAuthStatus).await;
+        match &initial[0] {
+            IpcResponse::VkAuthStatus { status } => {
+                assert!(!status.connected);
+                assert!(status.user_id.is_none());
+            }
+            other => panic!("expected VkAuthStatus, got {other:?}"),
+        }
+
+        let unprivileged = PeerIdentity::unprivileged_test();
+        for command in [
+            IpcCommand::GetVkAuthStatus,
+            IpcCommand::SaveVkAuthToken {
+                access_token: "vk1.a.test_token".to_string(),
+                user_id: Some("999".to_string()),
+                expires_in_secs: Some(86_400),
+            },
+            IpcCommand::ClearVkAuthToken,
+            IpcCommand::TestVkTurnCredentials,
+        ] {
+            let denied = ipc_exchange_as(handle.clone(), command, unprivileged.clone()).await;
+            assert!(matches!(
+                denied[0],
+                IpcResponse::Error {
+                    kind: IpcErrorKind::Unauthorized,
+                    ..
+                }
+            ));
+        }
+
+        let saved = ipc_exchange(
+            handle.clone(),
+            IpcCommand::SaveVkAuthToken {
+                access_token: "vk1.a.valid_test_token".to_string(),
+                user_id: Some("123456".to_string()),
+                expires_in_secs: Some(86_400),
+            },
+        )
+        .await;
+        match &saved[0] {
+            IpcResponse::VkAuthStatus { status } => {
+                assert!(status.connected);
+                assert_eq!(status.user_id.as_deref(), Some("123456"));
+                assert!(status.expires_at.is_some());
+            }
+            other => panic!("expected VkAuthStatus after save, got {other:?}"),
+        }
+
+        let cleared = ipc_exchange(handle.clone(), IpcCommand::ClearVkAuthToken).await;
+        match &cleared[0] {
+            IpcResponse::VkAuthStatus { status } => {
+                assert!(!status.connected);
+                assert!(status.user_id.is_none());
+            }
+            other => panic!("expected disconnected VkAuthStatus after clear, got {other:?}"),
         }
     }
 }

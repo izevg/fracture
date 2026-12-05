@@ -3,21 +3,28 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use proxy_core::consts::net::PROBE_URL_GSTATIC_204;
+use proxy_core::consts::net::{
+    PROBE_BULK_BENCHMARK_BYTES, PROBE_BULK_MIN_BYTES, PROBE_URL_BULK_256K, PROBE_URL_BULK_4M,
+    PROBE_URL_GSTATIC_204,
+};
 use proxy_core::consts::service::TELEMOST_PROBE_TARGET_BUDGET_MS;
 use proxy_core::xray::connect::{
-    session_egress_proven, CandidateResult, ProbeTarget, TargetResult, PROBE_TARGETS,
+    session_egress_proven, CandidateResult, ProbeTarget, ProbeTargetKind, TargetResult,
+    PROBE_TARGETS,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::target::{build_client, client_failure, probe_target, timed_out};
+use crate::target::{build_client, client_failure, probe_bulk_sustained, probe_target, timed_out};
 use crate::{ProbeEndpoint, ProbeLimits};
 
 const SERIAL_TARGET_BUDGET: Duration =
     Duration::from_millis(TELEMOST_PROBE_TARGET_BUDGET_MS as u64);
 const CLEANUP_MARGIN: Duration = Duration::from_millis(250);
+const DIRECT_FAST_BULK_THRESHOLD_MS: u32 = 2_500;
+const DIRECT_SUSTAINED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DIRECT_SUSTAINED_STREAM_BUDGET: Duration = Duration::from_millis(3_500);
 
 fn serial_probe_budget(deadline: Instant, now: Instant) -> Duration {
     deadline
@@ -56,6 +63,121 @@ pub async fn run_serial_session_probe(
         }
     }
     result
+}
+
+/// Benchmarks one session serially for latency AND bulk throughput without early
+/// stop before the 256 KiB bulk target (used for Telemost vs VK comparison).
+pub async fn run_serial_benchmark_probe(
+    endpoint: &ProbeEndpoint,
+    deadline: Instant,
+) -> CandidateResult {
+    let mut small_targets: Vec<&ProbeTarget> = Vec::new();
+    let mut bulk_target: Option<&ProbeTarget> = None;
+    for target in PROBE_TARGETS {
+        if target.url == PROBE_URL_GSTATIC_204 {
+            small_targets.insert(0, target);
+        } else if target.kind == ProbeTargetKind::Bulk || target.url == PROBE_URL_BULK_256K {
+            bulk_target = Some(target);
+        } else {
+            small_targets.push(target);
+        }
+    }
+
+    let mut result = CandidateResult {
+        index: endpoint.index,
+        targets: Vec::new(),
+    };
+
+    let mut small_ok = 0usize;
+    for target in small_targets {
+        let budget = serial_probe_budget(deadline, Instant::now());
+        if budget.is_zero() {
+            break;
+        }
+        let outcome = match build_client(endpoint, budget) {
+            Ok(client) => probe_target(&client, target).await,
+            Err(_) => client_failure(target),
+        };
+        if outcome.ok {
+            small_ok += 1;
+        }
+        result.targets.push(outcome);
+        // Once we have two small latency samples, move straight to the bulk throughput test.
+        if small_ok >= 2 {
+            break;
+        }
+    }
+
+    if let Some(target) = bulk_target {
+        let budget = serial_probe_budget(deadline, Instant::now());
+        if !budget.is_zero() {
+            let outcome = match build_client(endpoint, budget) {
+                Ok(client) => probe_target(&client, target).await,
+                Err(_) => client_failure(target),
+            };
+            result.targets.push(outcome);
+        }
+    }
+
+    result
+}
+
+/// Benchmarks a Direct path for latency and sustained throughput.
+///
+/// Starts with the standard fast-path probe (`PROBE_TARGETS`) and, when the
+/// 256 KiB bulk check finishes quickly, follows up with a time-boxed 4 MiB
+/// download so fast links report real bandwidth rather than cold-TLS RTT.
+pub async fn run_direct_benchmark_probe(endpoint: &ProbeEndpoint) -> CandidateResult {
+    let mut result = run_probe(
+        std::slice::from_ref(endpoint),
+        PROBE_TARGETS,
+        ProbeLimits::fast_path(),
+    )
+    .await
+    .into_iter()
+    .next()
+    .unwrap_or(CandidateResult {
+        index: endpoint.index,
+        targets: Vec::new(),
+    });
+
+    let bulk_pos = result.targets.iter().position(|t| {
+        t.url == PROBE_URL_BULK_256K && t.ok && t.elapsed_ms < DIRECT_FAST_BULK_THRESHOLD_MS
+    });
+
+    if let Some(pos) = bulk_pos {
+        if let Ok(client) = build_client(endpoint, DIRECT_SUSTAINED_CONNECT_TIMEOUT) {
+            if let Some(sustained) = probe_bulk_sustained(
+                &client,
+                PROBE_URL_BULK_4M,
+                PROBE_BULK_BENCHMARK_BYTES,
+                PROBE_BULK_MIN_BYTES,
+                DIRECT_SUSTAINED_STREAM_BUDGET,
+            )
+            .await
+            {
+                result.targets[pos] = sustained;
+            }
+        }
+    }
+
+    result
+}
+
+/// Measures a single lightweight HTTPS latency sample through a SOCKS5 inbound.
+/// Returns `Some(elapsed_ms)` when the canonical 204 check succeeds, else `None`.
+pub async fn probe_latency_ms(endpoint: &ProbeEndpoint, timeout: Duration) -> Option<u32> {
+    let target = PROBE_TARGETS
+        .iter()
+        .find(|candidate| candidate.url == PROBE_URL_GSTATIC_204)
+        .or_else(|| PROBE_TARGETS.first())?;
+    let client = build_client(endpoint, timeout).ok()?;
+    let outcome = probe_target(&client, target).await;
+    if outcome.ok {
+        Some(outcome.elapsed_ms.max(1))
+    } else {
+        None
+    }
 }
 
 /// Probes every endpoint against every target.

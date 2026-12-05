@@ -1,6 +1,8 @@
 import { storybookTest } from "@storybook/addon-vitest/vitest-plugin";
 import { playwright } from "@vitest/browser-playwright";
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { searchForWorkspaceRoot } from "vite";
 import { defineConfig } from "vitest/config";
 
 import appConfig from "../vite.config";
@@ -17,6 +19,14 @@ export default defineConfig((env) => {
       }),
     ],
     resolve,
+    server: {
+      fs: {
+        allow: [
+          searchForWorkspaceRoot(process.cwd()),
+          realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url))),
+        ],
+      },
+    },
     test: {
       name: "storybook",
       browser: {

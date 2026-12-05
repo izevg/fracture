@@ -1,21 +1,14 @@
-import { Copy, Lock, LockOpen, Terminal } from "lucide-react";
+import { ArrowDown } from "lucide-react";
 import * as React from "react";
 
 import { formatLogEventLine, formatLogLevelPrefix } from "@/shared/format/log";
 import { cn } from "@/shared/ui/utils";
 import type { LogEvent, LogLevel, LogSource } from "@/types";
 
-import { NeoButton } from "@/design-system/neo/controls/NeoButton";
+import { redactLogText } from "../logs/redactLogText";
+import { TerminalToolbar, type TerminalLevel } from "./TerminalToolbar";
 
-const ALL_LEVELS: LogLevel[] = ["debug", "info", "warn", "error"];
 const ALL_SOURCES: LogSource[] = ["service", "xray", "vpn", "system"];
-
-const LEVEL_LABELS: Record<LogLevel, string> = {
-  debug: "DEBUG",
-  info: "INFO",
-  warn: "WARN",
-  error: "ERROR",
-};
 
 const SOURCE_LABELS: Record<LogSource, string> = {
   service: "Служба",
@@ -24,31 +17,23 @@ const SOURCE_LABELS: Record<LogSource, string> = {
   system: "Система",
 };
 
-function getLegacyLineClassName(line: string): string {
-  if (line.includes("[ERROR]") || line.includes("[ERR]")) {
-    return "text-error";
-  }
-  if (line.includes("[WARN]")) {
-    return "text-tertiary-fixed";
-  }
-  if (line.includes("[OK]")) {
-    return "text-primary-fixed";
-  }
-  return "text-primary-fixed/80";
+function legacyLevel(line: string): LogLevel {
+  if (/\[(ERROR|ERR)\]/.test(line)) return "error";
+  if (line.includes("[WARN]")) return "warn";
+  if (line.includes("[DEBUG]")) return "debug";
+  return "info";
 }
 
-function getEventLevelClassName(level: LogLevel): string {
-  switch (level) {
-    case "error":
-      return "text-error";
-    case "warn":
-      return "text-tertiary-fixed";
-    case "debug":
-      return "text-on-surface-variant";
-    default:
-      return "text-primary-fixed/80";
-  }
-}
+const levelClass: Record<LogLevel, string> = {
+  error: "text-error",
+  warn: "text-tertiary-fixed",
+  debug: "text-on-surface-variant",
+  info: "text-primary-fixed/80",
+};
+
+const reconnectTime = new Intl.DateTimeFormat("ru-RU", {
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
 
 export type NeoTerminalToolbarMode = "full" | "compact" | "none";
 
@@ -65,43 +50,36 @@ export interface NeoTerminalProps extends React.HTMLAttributes<HTMLDivElement> {
   autoScrollLocked?: boolean;
   onAutoScrollLockedChange?: (locked: boolean) => void;
   onCopySanitized?: () => void | Promise<void>;
+  onClear?: () => void;
   toolbar?: NeoTerminalToolbarMode;
   showCursor?: boolean;
-  /** When true with `showCursor`, uses pulse animation instead of blink (e.g. live stream). */
+  /** When true with `showCursor`, uses pulse animation instead of blink. */
   cursorPulse?: boolean;
-  /** When true, appended lines play enter animation. */
   animateLines?: boolean;
   header?: React.ReactNode;
   showLevelPrefix?: boolean;
   maxRenderedLines?: number;
   emptyMessage?: string;
+  /** Connection session identity, supplied by the runtime when available. */
+  sessionId?: string | null;
+  sessionStartedAtMs?: number | null;
 }
 
-function filterEvents(
-  events: LogEvent[],
-  levelFilters: LogLevel[] | undefined,
-  sourceFilters: LogSource[] | undefined,
-): LogEvent[] {
-  return events.filter((event) => {
-    if (levelFilters && levelFilters.length > 0 && !levelFilters.includes(event.level)) {
-      return false;
-    }
-    if (
-      sourceFilters &&
-      sourceFilters.length > 0 &&
-      !sourceFilters.includes(event.source)
-    ) {
-      return false;
-    }
-    return true;
-  });
+interface LogPosition {
+  lastEvent?: LogEvent;
+  lineCount: number;
 }
 
-function formatVisibleLines(
-  events: LogEvent[],
-  showLevelPrefix: boolean,
-): string[] {
-  return events.map((event) => formatLogEventLine(event, showLevelPrefix));
+interface ReconnectMarker {
+  timestamp: number;
+  lineIndex: number;
+}
+
+function isAfter(event: LogEvent, position: LogPosition): boolean {
+  const previous = position.lastEvent;
+  if (!previous) return true;
+  return event.timestamp_ms > previous.timestamp_ms
+    || (event.timestamp_ms === previous.timestamp_ms && event.id > previous.id);
 }
 
 export const NeoTerminal = React.forwardRef<HTMLDivElement, NeoTerminalProps>(
@@ -118,6 +96,7 @@ export const NeoTerminal = React.forwardRef<HTMLDivElement, NeoTerminalProps>(
       autoScrollLocked = false,
       onAutoScrollLockedChange,
       onCopySanitized,
+      onClear,
       toolbar = "none",
       showCursor = false,
       cursorPulse = false,
@@ -126,334 +105,252 @@ export const NeoTerminal = React.forwardRef<HTMLDivElement, NeoTerminalProps>(
       showLevelPrefix = true,
       maxRenderedLines = 300,
       emptyMessage = "Ожидание событий…",
+      sessionId,
+      sessionStartedAtMs,
       children,
       ...props
     },
     ref,
   ) => {
     const scrollRef = React.useRef<HTMLDivElement>(null);
-    const [internalLevelFilters, setInternalLevelFilters] = React.useState<
-      LogLevel[] | undefined
-    >(undefined);
-    const [internalSourceFilters, setInternalSourceFilters] = React.useState<
-      LogSource[] | undefined
-    >(undefined);
+    const [internalLevel, setInternalLevel] = React.useState<LogLevel[]>();
+    const [internalSource, setInternalSource] = React.useState<LogSource[]>();
+    const [search, setSearch] = React.useState("");
+    const [clearedAt, setClearedAt] = React.useState<LogPosition | null>(null);
+    const [markers, setMarkers] = React.useState<ReconnectMarker[]>([]);
+    const [internalPaused, setInternalPaused] = React.useState(false);
+    const programmaticScrollRef = React.useRef(false);
+    const lastSession = React.useRef<string | number | null>(null);
+    const previousPosition = React.useRef<LogPosition | null>(null);
+    const [pausePosition, setPausePosition] = React.useState<LogPosition | null>(null);
 
-    const levelFilters = levelFiltersProp ?? internalLevelFilters;
-    const sourceFilters = sourceFiltersProp ?? internalSourceFilters;
+    const sourceFilters = sourceFiltersProp ?? internalSource;
+    const levelFilters = levelFiltersProp ?? internalLevel;
+    const level = !levelFilters?.length ? "all" : levelFilters.length === 1
+      && (levelFilters[0] === "warn" || levelFilters[0] === "error") ? levelFilters[0] : null;
+    const position = React.useMemo<LogPosition>(() => ({
+      lastEvent: events?.[events.length - 1],
+      lineCount: lines?.length ?? 0,
+    }), [events, lines]);
 
-    const setLevelFilters = React.useCallback(
-      (next: LogLevel[] | undefined) => {
-        if (onLevelFiltersChange) {
-          onLevelFiltersChange(next);
-        } else {
-          setInternalLevelFilters(next);
-        }
-      },
-      [onLevelFiltersChange],
-    );
-
-    const setSourceFilters = React.useCallback(
-      (next: LogSource[] | undefined) => {
-        if (onSourceFiltersChange) {
-          onSourceFiltersChange(next);
-        } else {
-          setInternalSourceFilters(next);
-        }
-      },
-      [onSourceFiltersChange],
-    );
-
-    const filteredEvents = React.useMemo(() => {
-      if (!events || events.length === 0) {
-        return [];
+    const filtered = React.useMemo(() => {
+      const query = search.trim().toLowerCase();
+      const matches = (value: string) => !query || value.toLowerCase().includes(query);
+      const matchesLevel = (value: LogLevel) => !levelFilters?.length || levelFilters.includes(value);
+      if (events) {
+        return events.flatMap((event) => {
+          if ((clearedAt && !isAfter(event, clearedAt))
+            || !matchesLevel(event.level)
+            || (sourceFilters?.length && !sourceFilters.includes(event.source))
+            || !matches(formatLogEventLine(event))) return [];
+          return [{ key: event.id, text: event.message, level: event.level, event, lineIndex: 0 }];
+        });
       }
-      const filtered = filterEvents(events, levelFilters, sourceFilters);
-      if (filtered.length <= maxRenderedLines) {
-        return filtered;
-      }
-      return filtered.slice(filtered.length - maxRenderedLines);
-    }, [events, levelFilters, sourceFilters, maxRenderedLines]);
+      return (lines ?? []).flatMap((text, index) => {
+        const logLevel = legacyLevel(text);
+        if (index < (clearedAt?.lineCount ?? 0) || !matchesLevel(logLevel) || !matches(text)) return [];
+        return [{ key: index, text, level: logLevel, event: undefined, lineIndex: index }];
+      });
+    }, [events, lines, search, levelFilters, sourceFilters, clearedAt]);
 
-    const shouldAutoScroll = autoScroll && !autoScrollLocked;
+    const visible = events ? filtered.slice(Math.max(0, filtered.length - maxRenderedLines)) : filtered;
+    const isPaused = onAutoScrollLockedChange ? autoScrollLocked : internalPaused;
+    const shouldAutoScroll = autoScroll && !isPaused;
+    const unread = isPaused && pausePosition
+      ? filtered.filter((entry) => entry.event ? isAfter(entry.event, pausePosition)
+        : entry.lineIndex >= pausePosition.lineCount).length
+      : 0;
 
-    const setScrollRef = React.useCallback(
-      (node: HTMLDivElement | null) => {
-        scrollRef.current = node;
-        if (typeof ref === "function") {
-          ref(node);
-        } else if (ref) {
-          ref.current = node;
-        }
-      },
-      [ref],
-    );
+    const setAutoScrollPaused = React.useCallback((paused: boolean) => {
+      if (paused) setPausePosition(position);
+      if (onAutoScrollLockedChange) onAutoScrollLockedChange(paused);
+      else setInternalPaused(paused);
+    }, [onAutoScrollLockedChange, position]);
 
     React.useLayoutEffect(() => {
-      if (!shouldAutoScroll || !scrollRef.current) {
-        return;
-      }
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }, [
-      shouldAutoScroll,
-      lines,
-      filteredEvents,
-      children,
-      showCursor,
-      cursorPulse,
-    ]);
+      const prior = previousPosition.current;
+      if (isPaused && !pausePosition) setPausePosition(prior ?? position);
+      if (!isPaused && pausePosition) setPausePosition(null);
 
-    const handleCopy = React.useCallback(() => {
-      if (onCopySanitized) {
-        void onCopySanitized();
-        return;
+      const session = sessionId ?? sessionStartedAtMs;
+      if (session != null && lastSession.current !== null && session !== lastSession.current) {
+        const timestamp = sessionStartedAtMs != null && Number.isFinite(sessionStartedAtMs) ? sessionStartedAtMs : Date.now();
+        setMarkers((old) => [...old.slice(-19), { timestamp, lineIndex: prior?.lineCount ?? 0 }]);
       }
-      const text = formatVisibleLines(filteredEvents, showLevelPrefix).join("\n");
-      void navigator.clipboard.writeText(text);
-    }, [onCopySanitized, filteredEvents, showLevelPrefix]);
+      if (session != null) lastSession.current = session;
+      previousPosition.current = position;
+    }, [isPaused, pausePosition, position, sessionId, sessionStartedAtMs]);
 
-    const toggleLevel = (level: LogLevel) => {
-      const active =
-        levelFilters && levelFilters.length > 0 ? levelFilters : ALL_LEVELS;
-      const isActive = active.includes(level);
-      const next = isActive
-        ? active.filter((item) => item !== level)
-        : [...active, level];
-      setLevelFilters(next.length === ALL_LEVELS.length ? undefined : next);
+    const setScrollRef = React.useCallback((node: HTMLDivElement | null) => {
+      scrollRef.current = node;
+      if (typeof ref === "function") ref(node);
+      else if (ref) ref.current = node;
+    }, [ref]);
+
+    const scrollToBottom = React.useCallback(() => {
+      const element = scrollRef.current;
+      if (!element) return;
+      programmaticScrollRef.current = true;
+      element.scrollTop = element.scrollHeight;
+      queueMicrotask(() => { programmaticScrollRef.current = false; });
+    }, []);
+
+    const handleScroll = (event: React.UIEvent<HTMLDivElement>) => {
+      if (!autoScroll || programmaticScrollRef.current) return;
+      const element = event.currentTarget;
+      const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight <= 24;
+      if (atBottom === isPaused) setAutoScrollPaused(!atBottom);
     };
 
-    const toggleSource = (source: LogSource) => {
-      const active =
-        sourceFilters && sourceFilters.length > 0
-          ? sourceFilters
-          : ALL_SOURCES;
-      const isActive = active.includes(source);
-      const next = isActive
-        ? active.filter((item) => item !== source)
-        : [...active, source];
-      setSourceFilters(next.length === ALL_SOURCES.length ? undefined : next);
-    };
+    React.useLayoutEffect(() => {
+      if (shouldAutoScroll) scrollToBottom();
+    }, [shouldAutoScroll, scrollToBottom, filtered, markers, children, showCursor, cursorPulse]);
 
-    const isLevelActive = (level: LogLevel) => {
-      if (!levelFilters || levelFilters.length === 0) {
-        return true;
+    const copyLines = async () => {
+      try {
+        if (onCopySanitized && !clearedAt && !search && !levelFilters?.length && !sourceFilters?.length) {
+          await onCopySanitized();
+          return;
+        }
+        const text = visible.map(({ event, text }) => event ? formatLogEventLine(event, showLevelPrefix) : text).join("\n");
+        await navigator.clipboard.writeText(redactLogText(text));
+      } catch (error) {
+        console.warn("[fracture] copying sanitized logs failed", error);
       }
-      return levelFilters.includes(level);
     };
 
-    const isSourceActive = (source: LogSource) => {
-      if (!sourceFilters || sourceFilters.length === 0) {
-        return true;
-      }
-      return sourceFilters.includes(source);
-    };
+    function clearLines() {
+      setClearedAt(position);
+      setMarkers([]);
+      setPausePosition(position);
+      onClear?.();
+    }
 
-    const showToolbar = toolbar !== "none" && Boolean(header);
-    const showFilterControls = toolbar === "full" && events !== undefined;
-    const useEventMode = events !== undefined;
+    function selectLevel(selected: TerminalLevel) {
+      const next = selected === "all" ? undefined : [selected];
+      if (onLevelFiltersChange) onLevelFiltersChange(next);
+      else setInternalLevel(next);
+    }
 
-    const content =
-      children ??
-      (useEventMode ? (
-        <>
-          {filteredEvents.length === 0 ? (
-            <div className="mb-1 text-on-surface-variant/70">{emptyMessage}</div>
-          ) : (
-            filteredEvents.map((event) => (
-              <div
-                key={event.id}
-                className={cn(
-                  "mb-1",
-                  animateLines && "neo-log-line-enter",
-                  getEventLevelClassName(event.level),
-                )}
-              >
-                {showLevelPrefix ? (
-                  <>
-                    <span className="opacity-80">
-                      {formatLogLevelPrefix(event.level)}
-                    </span>{" "}
-                    {event.message}
-                  </>
-                ) : (
-                  event.message
-                )}
-              </div>
-            ))
-          )}
-          {showCursor ? (
-            <span
-              aria-hidden
-              className={cn(
-                "inline-block text-primary-fixed",
-                cursorPulse ? "neo-terminal-cursor-pulse" : "neo-terminal-cursor",
-              )}
-            >
-              _
-            </span>
-          ) : null}
-        </>
-      ) : (
-        <>
-          {lines?.map((line, index) => (
-            <div
-              key={`${index}-${line}`}
-              className={cn(
-                "mb-1",
-                animateLines && "neo-log-line-enter",
-                getLegacyLineClassName(line),
-              )}
-            >
-              {line}
-            </div>
-          ))}
-          {showCursor ? (
-            <span
-              aria-hidden
-              className={cn(
-                "inline-block text-primary-fixed",
-                cursorPulse ? "neo-terminal-cursor-pulse" : "neo-terminal-cursor",
-              )}
-            >
-              _
-            </span>
-          ) : null}
-        </>
-      ));
+    function toggleSource(source: LogSource) {
+      const active = sourceFilters?.length ? sourceFilters : ALL_SOURCES;
+      const next = active.includes(source) ? active.filter((item) => item !== source) : [...active, source];
+      const filters = next.length === ALL_SOURCES.length ? undefined : next;
+      if (onSourceFiltersChange) onSourceFiltersChange(filters);
+      else setInternalSource(filters);
+    }
+
+    const dividers = new Map<number, ReconnectMarker[]>();
+    for (const marker of markers) {
+      const index = visible.findIndex((entry) => entry.event
+        ? entry.event.timestamp_ms >= marker.timestamp
+        : entry.lineIndex >= marker.lineIndex);
+      const position = index === -1 ? visible.length : index;
+      dividers.set(position, [...(dividers.get(position) ?? []), marker]);
+    }
+    const renderDividers = (index: number) => dividers.get(index)?.map(({ timestamp }, ordinal) => (
+      <div key={`${timestamp}-${ordinal}`} className="my-1 border-y border-tertiary-fixed/25 py-1.5 text-center tabular-nums text-tertiary-fixed">
+        ─── Переподключение · {reconnectTime.format(timestamp)} ───
+      </div>
+    ));
 
     return (
-      <div
-        className={cn(
-          "neo-glass-panel flex flex-col overflow-hidden rounded-xl",
-          "border-l-4 border-l-primary-fixed border-t-0",
-          className,
-        )}
-        {...props}
-      >
-        {header ? (
-          <div className="flex shrink-0 flex-col gap-2 border-b border-outline-variant/20 bg-surface-container-lowest px-4 py-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0 flex-1">
-                {typeof header === "string" ? (
-                  <span className="font-label-caps text-label-caps uppercase text-primary-fixed">
-                    {header}
-                  </span>
-                ) : (
-                  header
-                )}
-              </div>
-              {showToolbar ? (
-                <div className="flex shrink-0 items-center gap-1">
-                  {onAutoScrollLockedChange ? (
-                    <NeoButton
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="size-7"
-                      aria-label={
-                        autoScrollLocked
-                          ? "Автопрокрутка выключена"
-                          : "Автопрокрутка включена"
-                      }
-                      title="Автопрокрутка"
-                      onClick={() =>
-                        onAutoScrollLockedChange(!autoScrollLocked)
-                      }
-                    >
-                      {autoScrollLocked ? (
-                        <Lock className="size-3.5" />
-                      ) : (
-                        <LockOpen className="size-3.5" />
-                      )}
-                    </NeoButton>
-                  ) : null}
-                  <NeoButton
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="size-7"
-                    aria-label="Копировать"
-                    title="Копировать"
-                    onClick={() => void handleCopy()}
-                  >
-                    <Copy className="size-3.5" />
-                  </NeoButton>
-                  <Terminal
-                    className="size-4 text-on-surface-variant"
-                    aria-hidden
-                  />
-                </div>
-              ) : null}
-            </div>
-
-            {showFilterControls ? (
-              <div className="flex flex-col gap-1.5">
-                <div className="flex flex-wrap gap-1">
-                  {ALL_LEVELS.map((level) => (
-                    <button
-                      key={level}
-                      type="button"
-                      onClick={() => toggleLevel(level)}
-                      className={cn(
-                        "neo-focus-ring rounded border px-1.5 py-0.5 font-label-caps text-label-caps uppercase tracking-wider transition-colors",
-                        isLevelActive(level)
-                          ? "border-primary-fixed/40 bg-primary-fixed/10 text-primary-fixed"
-                          : "border-outline-variant/30 text-on-surface-variant/60 hover:text-on-surface-variant",
-                      )}
-                    >
-                      {LEVEL_LABELS[level]}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {ALL_SOURCES.map((source) => (
+      <div className={cn("neo-glass-panel flex flex-col overflow-hidden rounded-xl border-l-4 border-l-primary-fixed border-t-0", className)} {...props}>
+        {toolbar !== "none" ? (
+          <TerminalToolbar
+            header={header}
+            full={toolbar === "full"}
+            level={level}
+            search={search}
+            locked={isPaused}
+            onLock={onAutoScrollLockedChange ? setAutoScrollPaused : undefined}
+            onSelectLevel={selectLevel}
+            onSearch={setSearch}
+            onCopy={() => void copyLines()}
+            onClear={clearLines}
+          >
+            {events && (
+              <div className="flex flex-wrap gap-1">
+                {ALL_SOURCES.map((source) => {
+                  const active = !sourceFilters?.length || sourceFilters.includes(source);
+                  return (
                     <button
                       key={source}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => toggleSource(source)}
                       className={cn(
-                        "neo-focus-ring rounded border px-1.5 py-0.5 font-label-caps text-label-caps uppercase tracking-wider transition-colors",
-                        isSourceActive(source)
-                          ? "border-secondary-fixed/40 bg-secondary-container/20 text-secondary-fixed"
-                          : "border-outline-variant/30 text-on-surface-variant/60 hover:text-on-surface-variant",
+                        "neo-focus-ring min-h-11 rounded border px-2 font-label-caps text-label-caps uppercase",
+                        active ? "border-secondary-fixed/40 bg-secondary-container/20 text-secondary-fixed"
+                          : "border-outline-variant/30 text-on-surface-variant",
                       )}
                     >
                       {SOURCE_LABELS[source]}
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
-            ) : null}
-          </div>
+            )}
+          </TerminalToolbar>
+        ) : header ? (
+          <div className="shrink-0 border-b border-outline-variant/20 bg-surface-container-lowest px-4 py-2 font-mono text-xs text-tertiary-fixed">{header}</div>
         ) : null}
-        <div
-          ref={setScrollRef}
-          tabIndex={0}
-          role="log"
-          aria-label="Журнал событий"
-          aria-live="polite"
-          onKeyDown={(event) => {
-            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
-              return;
-            }
-            const el = event.currentTarget;
-            const down = event.key === "ArrowDown";
-            const canScroll = down
-              ? el.scrollTop + el.clientHeight < el.scrollHeight - 1
-              : el.scrollTop > 0;
-            if (!canScroll) {
-              // At the limit: let the key propagate so focus can leave the log.
-              return;
-            }
-            event.preventDefault();
-            el.scrollBy({ top: down ? 48 : -48 });
-          }}
-          className={cn(
-            "neo-focus-ring min-h-0 flex-1 overflow-y-auto p-4",
-            "bg-surface-container-lowest/80 font-neo-mono font-code-sm text-code-sm leading-tight",
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <div
+            ref={setScrollRef}
+            tabIndex={0}
+            role="log"
+            aria-label="Журнал событий"
+            aria-live="polite"
+            onScroll={handleScroll}
+            onKeyDown={(event) => {
+              if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+              const element = event.currentTarget;
+              const down = event.key === "ArrowDown";
+              const canScroll = down
+                ? element.scrollTop + element.clientHeight < element.scrollHeight - 1
+                : element.scrollTop > 0;
+              if (!canScroll) return;
+              event.preventDefault();
+              element.scrollBy({ top: down ? 48 : -48 });
+            }}
+            className="neo-focus-ring min-h-0 flex-1 overflow-y-auto bg-surface-container-lowest/80 p-4 font-neo-mono font-code-sm text-code-sm leading-tight"
+          >
+            {children ?? (
+              <>
+                {visible.length === 0 && (events || search || clearedAt) && (
+                  <div className="mb-1 text-on-surface-variant/70">{search ? "Совпадений нет." : emptyMessage}</div>
+                )}
+                {visible.map(({ key, text, level, event }, index) => (
+                  <React.Fragment key={key}>
+                    {renderDividers(index)}
+                    <div className={cn(
+                      "mb-1",
+                      animateLines && "neo-log-line-enter",
+                      !event && text.includes("[OK]") ? "text-primary-fixed" : levelClass[level],
+                    )}>
+                      {event && showLevelPrefix && <span className="opacity-80">{formatLogLevelPrefix(level)} </span>}
+                      {text}
+                    </div>
+                  </React.Fragment>
+                ))}
+                {renderDividers(visible.length)}
+                {showCursor && (
+                  <span aria-hidden className={cn("inline-block text-primary-fixed", cursorPulse ? "neo-terminal-cursor-pulse" : "neo-terminal-cursor")}>_</span>
+                )}
+              </>
+            )}
+          </div>
+          {autoScroll && isPaused && (
+            <button
+              type="button"
+              onClick={() => { scrollToBottom(); setAutoScrollPaused(false); }}
+              className="neo-focus-ring absolute bottom-3 right-3 inline-flex min-h-11 max-w-[calc(100%-1.5rem)] items-center gap-2 rounded-full border border-tertiary-fixed/50 bg-surface-container-high px-3 py-1.5 font-mono text-xs tabular-nums text-tertiary-fixed shadow-md hover:bg-surface-container-highest"
+            >
+              <ArrowDown className="size-4 shrink-0" aria-hidden />
+              <span>Автопрокрутка на паузе · К новым ↓ ({unread})</span>
+            </button>
           )}
-        >
-          {content}
         </div>
       </div>
     );

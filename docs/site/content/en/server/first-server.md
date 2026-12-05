@@ -79,7 +79,7 @@ Replace each placeholder in this example client URI. `YOUR_VPS_HOST` is the serv
 vless://REPLACE_CLIENT_UUID@YOUR_VPS_HOST:443?type=tcp&security=reality&flow=xtls-rprx-vision&fp=chrome&sni=REPLACE_TLS_TARGET&pbk=REPLACE_PUBLIC_KEY&sid=REPLACE_SHORT_ID#Direct
 ```
 
-## Verify Direct before adding Telemost
+## Verify Direct before adding a signaling channel
 
 Import the share link or subscription into Fracture, select the profile, and connect in **Proxy** mode with the relay switch off. Verify a browser-independent HTTPS request through the configured local listener. The default port is `12334`.
 
@@ -90,4 +90,4 @@ curl --proxy http://127.0.0.1:12334 --fail \
 
 If the profile fails, first verify the listener port, UUID, server time, public key, short ID and server name. The server and client have to agree on the transport. An ordinary Xray client should also be able to use this endpoint.
 
-The sample above is a Direct RAW/TCP profile. The Telemost rollout needs a separate eligible **XHTTP stream-up** VLESS/REALITY profile and a loopback backend. Start with [Telemost relay setup]({{< relref "telemost" >}}). For resets, stalls and authentication errors, see [DPI and TSPU research]({{< relref "/research/dpi-tspu" >}}).
+The sample above is a Direct RAW/TCP profile. An alternate path uses a separate eligible VLESS/REALITY profile with **XHTTP stream-up** and a private Xray inbound. See [signaling relays]({{< relref "signaling-relays" >}}). For resets, stalls, and authentication errors, see [DPI and TSPU research]({{< relref "/research/dpi-tspu" >}}).

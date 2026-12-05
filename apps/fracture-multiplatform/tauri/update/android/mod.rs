@@ -16,15 +16,24 @@ use tauri::{AppHandle, Manager, State};
 use tokio::{fs, sync::Semaphore};
 
 use crate::android::update as plugin;
+use crate::mobile::unknown_installer_source;
 
 use self::release::{Asset, Package, Release, GITHUB_REPOSITORY};
 
 const PUBLIC_KEY: Option<&str> = option_env!("FRACTURE_UPDATER_PUBLIC_KEY");
+const PLAY_STORE: &str = "play_store";
+const PLAY_STORE_URL: &str = "https://play.google.com/store/apps/details?id=io.fracture.client";
 
 #[derive(Clone)]
 struct Offer {
     release: Release,
-    asset: Asset,
+    delivery: Delivery,
+}
+
+#[derive(Clone)]
+enum Delivery {
+    PlayStore,
+    Sideload(Asset),
 }
 
 pub struct UpdateState {
@@ -73,26 +82,49 @@ async fn fetch_offer(
         }
         return Ok((DesktopUpdate::UpToDate, None));
     };
+    let installer_source = installer_source(app).await;
+    if installer_source == PLAY_STORE {
+        let view = release.view(true, false, None, Some(PLAY_STORE));
+        return Ok((
+            view,
+            Some(Offer {
+                release,
+                delivery: Delivery::PlayStore,
+            }),
+        ));
+    }
     let (Some(public_key), Some(package)) = (
         PUBLIC_KEY.filter(|key| !key.is_empty()),
         Package::for_target("android", std::env::consts::ARCH, "apk"),
     ) else {
-        return Ok((release.view(false, false), None));
+        return Ok((
+            release.view(false, false, None, Some(&installer_source)),
+            None,
+        ));
     };
     let Some(manifest) = network::manifest(&client, &release).await? else {
-        return Ok((release.view(false, false), None));
+        return Ok((
+            release.view(false, false, None, Some(&installer_source)),
+            None,
+        ));
     };
     let asset = manifest.asset(public_key, release.version(), package)?;
-    let offer = Offer { release, asset };
     let path = apk_path(app)?;
-    let mut staged = verified(&offer.asset, &path).await?;
+    let mut staged = verified(&asset, &path).await?;
     if stage && !staged {
-        match download(&client, &offer, &path).await {
+        match download(app, &client, &release, &asset, &path).await {
             Ok(()) => staged = true,
             Err(error) => log::warn!("[fracture] Android update staging failed: {error:?}"),
         }
     }
-    Ok((offer.release.view(true, staged), Some(offer)))
+    let view = release.view(true, staged, Some(&asset), Some(&installer_source));
+    Ok((
+        view,
+        Some(Offer {
+            release,
+            delivery: Delivery::Sideload(asset),
+        }),
+    ))
 }
 
 #[tauri::command]
@@ -101,7 +133,7 @@ pub async fn install_desktop_update(
     state: State<'_, UpdateState>,
     version: String,
 ) -> Result<(), Error> {
-    let _lease = state.lease.try_acquire().map_err(|_| Error::Busy)?;
+    let _lease = state.lease.acquire().await.map_err(|_| Error::Busy)?;
     let offer = state
         .offer
         .lock()
@@ -110,16 +142,41 @@ pub async fn install_desktop_update(
         .filter(|offer| offer.release.version().to_string() == version)
         .cloned()
         .ok_or(Error::ReleaseChanged)?;
+    if matches!(&offer.delivery, Delivery::PlayStore) || installer_source(&app).await == PLAY_STORE
+    {
+        return plugin::open_releases(&app, PLAY_STORE_URL).await;
+    }
+    let Delivery::Sideload(asset) = offer.delivery else {
+        return Err(Error::ReleaseChanged);
+    };
     let path = apk_path(&app)?;
-    if !verified(&offer.asset, &path).await? {
-        download(&network::client(None)?, &offer, &path).await?;
-        if !verified(&offer.asset, &path).await? {
+    if !verified(&asset, &path).await? {
+        download(&app, &network::client(None)?, &offer.release, &asset, &path).await?;
+        if !verified(&asset, &path).await? {
             return Err(Error::InvalidAsset);
         }
+    } else {
+        network::emit_progress(&app, network::progress("verifying", asset.size, asset.size));
     }
     // The WebView provides a version only. The verified file remains in the app's private cache.
     let path = path.to_str().ok_or(Error::InstallFailed)?;
+    network::emit_progress(
+        &app,
+        network::progress("installing", asset.size, asset.size),
+    );
     plugin::install(&app, path, &version).await
+}
+
+async fn installer_source(app: &AppHandle) -> String {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::android::settings_plugin::get_permission_status(&app)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|status| status.installer_source)
+    .unwrap_or_else(unknown_installer_source)
 }
 
 fn apk_path(app: &AppHandle) -> Result<PathBuf, Error> {
@@ -137,7 +194,13 @@ async fn verified(asset: &Asset, path: &Path) -> Result<bool, Error> {
         .map_err(|_| Error::InstallFailed)
 }
 
-async fn download(client: &Client, offer: &Offer, path: &Path) -> Result<(), Error> {
+async fn download(
+    app: &AppHandle,
+    client: &Client,
+    release: &Release,
+    asset: &Asset,
+    path: &Path,
+) -> Result<(), Error> {
     let dir = path.parent().ok_or(Error::InstallFailed)?;
     fs::create_dir_all(dir)
         .await
@@ -149,7 +212,10 @@ async fn download(client: &Client, offer: &Offer, path: &Path) -> Result<(), Err
         }
     }
     let result = async {
-        network::download(client, &offer.release, &offer.asset, &pending).await?;
+        network::download(client, release, asset, &pending, |event| {
+            network::emit_progress(app, event)
+        })
+        .await?;
         fs::rename(&pending, path)
             .await
             .map_err(|_| Error::InstallFailed)

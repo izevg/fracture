@@ -1,54 +1,71 @@
-//! Xray `/debug/vars` metrics sampling with bounded ring history.
+//! Xray `/debug/vars` metrics sampling with per-session bounded ring history.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use proxy_core::telemetry::metrics::{
-    BACKGROUND_SAMPLE_INTERVAL_MS, FOREGROUND_SAMPLE_INTERVAL_MS, METRICS_RING_CAPACITY,
+    is_ping_stale, BACKGROUND_SAMPLE_INTERVAL_MS, FOREGROUND_SAMPLE_INTERVAL_MS,
+    METRICS_RING_CAPACITY, PING_STALE_AFTER_MS,
 };
 use proxy_core::{
     compute_bps, is_stale, metrics_listen_port, parse_xray_debug_vars, MetricsSource,
     RuntimeMetricsSnapshot,
 };
-use serde::{Deserialize, Serialize};
-
-use crate::connect::QualitySample;
 use serde_json::Value;
 
+use crate::connect::QualitySample;
+
 const HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const ACTIVE_PING_INTERVAL: Duration = Duration::from_secs(15);
 
 static GLOBAL_STORE: OnceLock<MetricsStore> = OnceLock::new();
-static PERSIST_PATH: OnceLock<PathBuf> = OnceLock::new();
+static DEBUG_VARS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-const AGGREGATES_FILENAME: &str = "metrics_aggregates.json";
-
-/// Thread-safe store for the latest metrics sample and ring history.
+/// Thread-safe store for the active session's metrics snapshot and ring history.
 pub struct MetricsStore {
     inner: Mutex<MetricsStoreInner>,
 }
 
+struct CachedPing {
+    ping_ms: u32,
+    measured_at_monotonic: Instant,
+    measured_at_epoch_ms: i64,
+}
+
 struct MetricsStoreInner {
+    session_id: Option<String>,
+    connected_since: Option<i64>,
+    seq: u64,
     ring: VecDeque<RuntimeMetricsSnapshot>,
     latest: RuntimeMetricsSnapshot,
     last_sample_ms: Option<i64>,
+    last_sample_monotonic: Option<Instant>,
+    cached_ping: Option<CachedPing>,
+    last_active_ping_attempt: Option<Instant>,
 }
 
 impl MetricsStore {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(MetricsStoreInner {
+                session_id: None,
+                connected_since: None,
+                seq: 0,
                 ring: VecDeque::with_capacity(METRICS_RING_CAPACITY),
                 latest: empty_snapshot(),
                 last_sample_ms: None,
+                last_sample_monotonic: None,
+                cached_ping: None,
+                last_active_ping_attempt: None,
             }),
         }
     }
 
     fn with_inner<R>(&self, f: impl FnOnce(&mut MetricsStoreInner) -> R) -> R {
-        let mut guard = self.inner.lock().expect("metrics store mutex");
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         f(&mut guard)
     }
 }
@@ -59,9 +76,10 @@ impl Default for MetricsStore {
     }
 }
 
-fn empty_snapshot() -> RuntimeMetricsSnapshot {
+pub(crate) fn empty_snapshot() -> RuntimeMetricsSnapshot {
     RuntimeMetricsSnapshot {
         ping_ms: None,
+        ping_sampled_at: None,
         rx_bytes_total: 0,
         tx_bytes_total: 0,
         rx_bps: None,
@@ -69,6 +87,9 @@ fn empty_snapshot() -> RuntimeMetricsSnapshot {
         sampled_at: 0,
         source: MetricsSource::Unavailable,
         stale: true,
+        connected_since: None,
+        session_id: None,
+        seq: None,
     }
 }
 
@@ -77,11 +98,59 @@ pub fn global() -> &'static MetricsStore {
     GLOBAL_STORE.get_or_init(MetricsStore::new)
 }
 
-/// Configures aggregate persistence and hydrates any saved ring history.
+/// Cleans up legacy persisted metrics aggregates so old sessions never leak across restarts.
 pub fn configure_persistence(state_dir: &Path) {
-    let path = state_dir.join(AGGREGATES_FILENAME);
-    let _ = PERSIST_PATH.set(path.clone());
-    hydrate_aggregates(&path);
+    let legacy = state_dir.join("metrics_aggregates.json");
+    if legacy.exists() {
+        let _ = std::fs::remove_file(legacy);
+    }
+}
+
+/// Starts a fresh telemetry session (called on connect, mode/profile switch, or relay switch).
+pub fn begin_session(session_id: String, connected_since: i64) {
+    global().with_inner(|inner| {
+        inner.session_id = Some(session_id);
+        inner.connected_since = Some(connected_since);
+        inner.seq = 0;
+        inner.ring.clear();
+        inner.latest = empty_snapshot();
+        inner.last_sample_ms = None;
+        inner.last_sample_monotonic = None;
+        inner.cached_ping = None;
+        inner.last_active_ping_attempt = None;
+    });
+}
+
+/// Clears all session telemetry on disconnect, abort, or engine stop so stale numbers never stick.
+pub fn reset_session() {
+    global().with_inner(|inner| {
+        inner.session_id = None;
+        inner.connected_since = None;
+        inner.seq = 0;
+        inner.ring.clear();
+        inner.latest = empty_snapshot();
+        inner.last_sample_ms = None;
+        inner.last_sample_monotonic = None;
+        inner.cached_ping = None;
+        inner.last_active_ping_attempt = None;
+    });
+}
+
+/// Ensures an active session exists when the engine is listening.
+pub fn ensure_session(now_ms: i64) {
+    global().with_inner(|inner| {
+        if inner.session_id.is_none() {
+            inner.session_id = Some(uuid::Uuid::new_v4().to_string());
+            inner.connected_since = Some(now_ms);
+            inner.seq = 0;
+            inner.ring.clear();
+            inner.latest = empty_snapshot();
+            inner.last_sample_ms = None;
+            inner.last_sample_monotonic = None;
+            inner.cached_ping = None;
+            inner.last_active_ping_attempt = None;
+        }
+    });
 }
 
 /// Milliseconds of the most recently recorded sample, if any.
@@ -89,7 +158,20 @@ pub fn last_sample_ms() -> Option<i64> {
     global().with_inner(|inner| inner.last_sample_ms)
 }
 
-/// Returns whether enough time has passed since the last sample for the given mode.
+/// Returns whether enough monotonic time has elapsed since the last sample.
+pub fn should_sample_now(foreground: bool) -> bool {
+    let interval = Duration::from_millis(if foreground {
+        FOREGROUND_SAMPLE_INTERVAL_MS
+    } else {
+        BACKGROUND_SAMPLE_INTERVAL_MS
+    });
+    global().with_inner(|inner| match inner.last_sample_monotonic {
+        None => true,
+        Some(prev) => prev.elapsed() >= interval,
+    })
+}
+
+/// Pure interval check retained for contract tests.
 pub fn should_sample(last_ms: Option<i64>, now_ms: i64, foreground: bool) -> bool {
     let interval = if foreground {
         FOREGROUND_SAMPLE_INTERVAL_MS
@@ -100,44 +182,142 @@ pub fn should_sample(last_ms: Option<i64>, now_ms: i64, foreground: bool) -> boo
     now_ms.saturating_sub(last) >= i64::try_from(interval).unwrap_or(i64::MAX)
 }
 
+/// Returns whether the desktop active-ping fallback should run now (paced to avoid link contention).
+pub fn should_attempt_active_ping() -> bool {
+    global().with_inner(|inner| match inner.last_active_ping_attempt {
+        None => true,
+        Some(last) => last.elapsed() >= ACTIVE_PING_INTERVAL,
+    })
+}
+
+/// Records the outcome of an active SOCKS5 latency probe (clearing stale ping on failure).
+pub fn record_active_ping(ping_ms: Option<u32>, now_ms: i64) {
+    let now_mono = Instant::now();
+    global().with_inner(|inner| {
+        inner.last_active_ping_attempt = Some(now_mono);
+        inner.cached_ping = ping_ms.map(|ms| CachedPing {
+            ping_ms: ms,
+            measured_at_monotonic: now_mono,
+            measured_at_epoch_ms: now_ms,
+        });
+    });
+}
+
+fn fresh_cached_ping(inner: &MetricsStoreInner) -> Option<(u32, i64)> {
+    let cached = inner.cached_ping.as_ref()?;
+    if cached.measured_at_monotonic.elapsed() <= Duration::from_millis(PING_STALE_AFTER_MS) {
+        Some((cached.ping_ms, cached.measured_at_epoch_ms))
+    } else {
+        None
+    }
+}
+
+fn apply_freshness(snapshot: &mut RuntimeMetricsSnapshot, now_ms: i64) {
+    snapshot.stale = snapshot.sampled_at <= 0 || is_stale(snapshot.sampled_at, now_ms);
+    if let Some(ping_at) = snapshot.ping_sampled_at {
+        if is_ping_stale(ping_at, now_ms) {
+            snapshot.ping_ms = None;
+            snapshot.ping_sampled_at = None;
+        }
+    }
+}
+
 /// Latest snapshot with [`is_stale`] applied for display.
 pub fn current_snapshot(now_ms: i64) -> RuntimeMetricsSnapshot {
     global().with_inner(|inner| {
+        if inner.latest.source == MetricsSource::Unavailable && inner.latest.sampled_at <= 0 {
+            return empty_snapshot();
+        }
         let mut snapshot = inner.latest.clone();
-        snapshot.stale = is_stale(snapshot.sampled_at, now_ms);
+        apply_freshness(&mut snapshot, now_ms);
         snapshot
     })
 }
 
-/// Records a sample, computing bps from the previous entry and maintaining the ring buffer.
-pub fn record_sample(snapshot: RuntimeMetricsSnapshot) {
+/// Latest snapshot plus bounded ring history (oldest first) for Desktop chart seeding.
+pub fn history_snapshot(now_ms: i64) -> (RuntimeMetricsSnapshot, Vec<RuntimeMetricsSnapshot>) {
     global().with_inner(|inner| {
-        let enriched = enrich_against_previous(snapshot, &inner.latest);
+        let mut latest = inner.latest.clone();
+        apply_freshness(&mut latest, now_ms);
+        let samples = inner
+            .ring
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                apply_freshness(&mut item, now_ms);
+                item
+            })
+            .collect();
+        (latest, samples)
+    })
+}
+
+/// Records a sample, computing monotonic bytes/sec from the previous entry and maintaining the ring.
+pub fn record_sample(snapshot: RuntimeMetricsSnapshot) {
+    record_sample_at(snapshot, Instant::now());
+}
+
+fn record_sample_at(snapshot: RuntimeMetricsSnapshot, now_mono: Instant) {
+    global().with_inner(|inner| {
+        let mut enriched = enrich_against_previous(snapshot, &inner.latest);
+        if enriched.ping_ms.is_none() {
+            if let Some((ping_ms, ping_at)) = fresh_cached_ping(inner) {
+                enriched.ping_ms = Some(ping_ms);
+                enriched.ping_sampled_at = Some(ping_at);
+                if enriched.source == MetricsSource::Unavailable {
+                    enriched.source = MetricsSource::XrayObservatory;
+                }
+            }
+        } else if enriched.ping_sampled_at.is_none() {
+            enriched.ping_sampled_at = Some(enriched.sampled_at);
+        }
+
         if !should_record_sample(&enriched) {
             return;
         }
 
         let mut with_rates = enriched.clone();
 
-        if inner.latest.source != MetricsSource::Unavailable
-            && inner.latest.sampled_at > 0
-            && enriched.sampled_at > inner.latest.sampled_at
-        {
-            let delta_ms =
-                u64::try_from(enriched.sampled_at - inner.latest.sampled_at).unwrap_or(u64::MAX);
-            with_rates.rx_bps = compute_bps(
-                enriched
-                    .rx_bytes_total
-                    .saturating_sub(inner.latest.rx_bytes_total),
-                delta_ms,
-            );
-            with_rates.tx_bps = compute_bps(
-                enriched
-                    .tx_bytes_total
-                    .saturating_sub(inner.latest.tx_bytes_total),
-                delta_ms,
-            );
+        let prev_valid =
+            inner.latest.source != MetricsSource::Unavailable && inner.latest.sampled_at > 0;
+        let same_counter_epoch = enriched.rx_bytes_total >= inner.latest.rx_bytes_total
+            && enriched.tx_bytes_total >= inner.latest.tx_bytes_total;
+
+        if prev_valid && same_counter_epoch {
+            // Prefer monotonic elapsed time to resist NTP/wall-clock jumps; fall back to
+            // timestamp difference for synthetic unit-test samples recorded back-to-back.
+            let wall_dt = (enriched.sampled_at > inner.latest.sampled_at)
+                .then(|| u64::try_from(enriched.sampled_at - inner.latest.sampled_at).ok())
+                .flatten();
+            let mono_dt = inner
+                .last_sample_monotonic
+                .map(|prev| {
+                    u64::try_from(now_mono.saturating_duration_since(prev).as_millis())
+                        .unwrap_or(u64::MAX)
+                })
+                .filter(|&ms| ms >= 50);
+
+            if let Some(delta_ms) = mono_dt.or(wall_dt) {
+                with_rates.rx_bps = compute_bps(
+                    enriched
+                        .rx_bytes_total
+                        .saturating_sub(inner.latest.rx_bytes_total),
+                    delta_ms,
+                );
+                with_rates.tx_bps = compute_bps(
+                    enriched
+                        .tx_bytes_total
+                        .saturating_sub(inner.latest.tx_bytes_total),
+                    delta_ms,
+                );
+            }
         }
+
+        inner.seq = inner.seq.saturating_add(1);
+        with_rates.connected_since = inner.connected_since;
+        with_rates.session_id = inner.session_id.clone();
+        with_rates.seq = Some(inner.seq);
+        with_rates.stale = false;
 
         if inner.ring.len() >= METRICS_RING_CAPACITY {
             inner.ring.pop_front();
@@ -145,10 +325,7 @@ pub fn record_sample(snapshot: RuntimeMetricsSnapshot) {
         inner.ring.push_back(with_rates.clone());
         inner.latest = with_rates;
         inner.last_sample_ms = Some(enriched.sampled_at);
-
-        if let Some(path) = PERSIST_PATH.get() {
-            let _ = persist_aggregates(path, inner);
-        }
+        inner.last_sample_monotonic = Some(now_mono);
     });
 }
 
@@ -181,45 +358,16 @@ fn enrich_against_previous(
     enriched
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedAggregates {
-    samples: Vec<RuntimeMetricsSnapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_sample_ms: Option<i64>,
-}
-
-fn persist_aggregates(path: &Path, inner: &MetricsStoreInner) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn debug_vars_client() -> Result<&'static reqwest::Client, SampleError> {
+    if let Some(client) = DEBUG_VARS_CLIENT.get() {
+        return Ok(client);
     }
-
-    let payload = PersistedAggregates {
-        samples: inner.ring.iter().cloned().collect(),
-        last_sample_ms: inner.last_sample_ms,
-    };
-    let json = serde_json::to_string(&payload).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
-}
-
-fn hydrate_aggregates(path: &Path) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(payload) = serde_json::from_str::<PersistedAggregates>(&raw) else {
-        return;
-    };
-
-    global().with_inner(|inner| {
-        inner.ring.clear();
-        let start = payload.samples.len().saturating_sub(METRICS_RING_CAPACITY);
-        for sample in payload.samples.into_iter().skip(start) {
-            inner.ring.push_back(sample);
-        }
-        if let Some(latest) = inner.ring.back().cloned() {
-            inner.latest = latest;
-        }
-        inner.last_sample_ms = payload.last_sample_ms;
-    });
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .no_proxy()
+        .build()
+        .map_err(SampleError::Http)?;
+    Ok(DEBUG_VARS_CLIENT.get_or_init(|| client))
 }
 
 async fn fetch_debug_vars(metrics_port: u16) -> Result<Value, SampleError> {
@@ -227,11 +375,7 @@ async fn fetch_debug_vars(metrics_port: u16) -> Result<Value, SampleError> {
         "http://{}:{metrics_port}/debug/vars",
         proxy_core::consts::net::LOOPBACK_HOST
     );
-    let client = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .map_err(SampleError::Http)?;
-    client
+    debug_vars_client()?
         .get(&url)
         .send()
         .await
@@ -440,8 +584,8 @@ mod tests {
     #[test]
     fn record_sample_computes_bps_from_previous() {
         with_fresh_metrics_store(|| {
+            begin_session("sess-1".to_string(), 500);
             record_sample(stats_sample(1_000, 1_000, 500));
-
             record_sample(stats_sample(4_000, 4_000, 2_000));
 
             let latest = current_snapshot(4_000);
@@ -449,24 +593,65 @@ mod tests {
             assert_eq!(latest.tx_bytes_total, 2_000);
             assert_eq!(latest.rx_bps, Some(1_000));
             assert_eq!(latest.tx_bps, Some(500));
+            assert_eq!(latest.connected_since, Some(500));
+            assert_eq!(latest.session_id.as_deref(), Some("sess-1"));
+            assert_eq!(latest.seq, Some(2));
             assert_eq!(last_sample_ms(), Some(4_000));
+        });
+    }
+
+    #[test]
+    fn reset_session_clears_previous_numbers_and_history() {
+        with_fresh_metrics_store(|| {
+            begin_session("sess-1".to_string(), 1_000);
+            record_sample(stats_sample(2_000, 10_000, 5_000));
+            record_active_ping(Some(42), 2_000);
+
+            reset_session();
+
+            let (latest, samples) = history_snapshot(2_500);
+            assert_eq!(latest.source, MetricsSource::Unavailable);
+            assert_eq!(latest.rx_bytes_total, 0);
+            assert_eq!(latest.tx_bytes_total, 0);
+            assert_eq!(latest.ping_ms, None);
+            assert!(latest.stale);
+            assert!(samples.is_empty());
+        });
+    }
+
+    #[test]
+    fn active_ping_fallback_fills_missing_observatory_ping_and_clears_on_failure() {
+        with_fresh_metrics_store(|| {
+            begin_session("sess-relay".to_string(), 1_000);
+            record_active_ping(Some(78), 2_000);
+            record_sample(stats_sample(2_000, 500, 200));
+
+            let latest = current_snapshot(2_500);
+            assert_eq!(latest.ping_ms, Some(78));
+            assert_eq!(latest.ping_sampled_at, Some(2_000));
+
+            // Expired ping is stripped on read.
+            let expired = current_snapshot(2_000 + PING_STALE_AFTER_MS as i64 + 1);
+            assert_eq!(expired.ping_ms, None);
+
+            // Failed probe clears cached ping immediately.
+            record_active_ping(None, 5_000);
+            record_sample(stats_sample(5_000, 900, 300));
+            let after_fail = current_snapshot(5_000);
+            assert_eq!(after_fail.ping_ms, None);
         });
     }
 
     #[test]
     fn record_sample_retains_the_newest_sixty_samples() {
         with_fresh_metrics_store(|| {
+            begin_session("sess-ring".to_string(), 1);
             for index in 1..=65 {
                 record_sample(stats_sample(index * 1_000, index as u64, 0));
             }
 
-            let retained = global().with_inner(|inner| {
-                inner
-                    .ring
-                    .iter()
-                    .map(|sample| sample.rx_bytes_total)
-                    .collect::<Vec<_>>()
-            });
+            let (_, samples) = history_snapshot(65_000);
+            let retained: Vec<u64> = samples.into_iter().map(|s| s.rx_bytes_total).collect();
             assert_eq!(retained, (6..=65).collect::<Vec<_>>());
         });
     }
@@ -562,30 +747,5 @@ mod tests {
         assert_eq!(enriched.rx_bytes_total, 8_192);
         assert_eq!(enriched.tx_bytes_total, 4_096);
         assert_eq!(enriched.ping_ms, Some(42));
-    }
-
-    #[test]
-    fn persisted_aggregates_serde_roundtrip() {
-        let payload = PersistedAggregates {
-            samples: vec![
-                RuntimeMetricsSnapshot {
-                    rx_bytes_total: 1,
-                    sampled_at: 1,
-                    source: MetricsSource::XrayStats,
-                    ..empty_snapshot()
-                },
-                RuntimeMetricsSnapshot {
-                    rx_bytes_total: 2,
-                    sampled_at: 2,
-                    source: MetricsSource::XrayStats,
-                    ..empty_snapshot()
-                },
-            ],
-            last_sample_ms: Some(2),
-        };
-        let json = serde_json::to_string(&payload).unwrap();
-        let decoded: PersistedAggregates = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.samples.len(), 2);
-        assert_eq!(decoded.last_sample_ms, Some(2));
     }
 }

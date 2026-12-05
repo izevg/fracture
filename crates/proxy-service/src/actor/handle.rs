@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use proxy_core::{IpcCommand, IpcErrorKind, IpcResponse, ProxyError, StatusSnapshot};
+use proxy_core::{IpcCommand, IpcErrorKind, IpcResponse, ProxyError, StatusSnapshot, VkAuthStatus};
 use proxy_ipc::{PeerIdentity, ProgressSink};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use super::{ActorControl, ActorMsg};
 use crate::state::InnerState;
@@ -20,6 +21,8 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 pub struct ServiceHandle {
     pub(super) tx: mpsc::Sender<ActorControl>,
     pub(super) status: watch::Receiver<StatusSnapshot>,
+    pub(super) vk_auth_status: watch::Receiver<VkAuthStatus>,
+    pub(super) vk_auth_token: watch::Receiver<Option<Zeroizing<String>>>,
     pub(super) xray_error_log_path: Arc<PathBuf>,
     pub(super) cancel: watch::Sender<bool>,
     /// Disconnect generation: bumped on every Disconnect; each queued Enable
@@ -33,6 +36,14 @@ pub struct ServiceHandle {
 impl ServiceHandle {
     pub fn status(&self) -> StatusSnapshot {
         self.status.borrow().clone()
+    }
+
+    pub fn vk_auth_status(&self) -> VkAuthStatus {
+        self.vk_auth_status.borrow().clone()
+    }
+
+    pub(crate) fn vk_auth_token(&self) -> Option<Zeroizing<String>> {
+        self.vk_auth_token.borrow().clone()
     }
 
     /// Actor loop iterations so far; an idle actor must not advance this.

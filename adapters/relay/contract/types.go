@@ -1,7 +1,6 @@
 package contract
 
 import (
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 )
@@ -9,15 +8,8 @@ import (
 const (
 	// ContractVersion is the frozen control & mobile wire contract version.
 	ContractVersion = 1
-	// WireVersion is the frozen provider binding wire version.
-	WireVersion = 1
-	// VKCredentialsWireVersion carries operator-supplied TURN authorization.
-	VKCredentialsWireVersion = 2
 	// MaxPipeFrameBytes caps stdin/stdout JSON-line frames at 1 MiB.
 	MaxPipeFrameBytes = 1 << 20
-
-	ProviderVKTurn      = "vk_turn"
-	ProviderTelemostSFU = "telemost_sfu"
 
 	PhasePreparing = "preparing"
 	PhaseReady     = "ready"
@@ -36,6 +28,7 @@ const (
 
 	ErrKindInvalidRequest       = "invalid_request"
 	ErrKindUnsupportedProvider  = "unsupported_provider"
+	ErrKindProviderDisabled     = "provider_disabled"
 	ErrKindUnsupportedWire      = "unsupported_wire_version"
 	ErrKindDNSFailed            = "dns_failed"
 	ErrKindBootstrapUnavailable = "bootstrap_unavailable"
@@ -48,6 +41,7 @@ const (
 )
 
 // Request matches the frozen Rust -> Go Prepare envelope.
+// Provider-specific parameter decoding is delegated to the registered Provider adapter.
 type Request struct {
 	Version                 int             `json:"version"`
 	Generation              int64           `json:"generation"`
@@ -96,65 +90,6 @@ type PipeCommand struct {
 	Lease      int64           `json:"lease,omitempty"`
 	EndpointID string          `json:"endpoint_id,omitempty"`
 	Reason     string          `json:"reason,omitempty"`
-}
-
-// TurnableRouteV087 describes one route inside TurnableRelayClientV087.
-type TurnableRouteV087 struct {
-	RouteID   string `json:"route_id"`
-	Socket    string `json:"socket"`
-	Transport string `json:"transport,omitempty"`
-}
-
-// TurnableRelayClientV087 restricts Turnable client configs to the relay schema.
-type TurnableRelayClientV087 struct {
-	Type       string              `json:"type"`
-	PlatformID string              `json:"platform_id"`
-	UserUUID   string              `json:"user_uuid"`
-	CallID     string              `json:"call_id"`
-	Routes     []TurnableRouteV087 `json:"routes"`
-	Name       string              `json:"name,omitempty"`
-	Ports      string              `json:"ports,omitempty"`
-	Gateway    string              `json:"gateway"`
-	Proto      string              `json:"proto"`
-	Cloak      string              `json:"cloak,omitempty"`
-	Peers      int                 `json:"peers"`
-	Encryption string              `json:"encryption,omitempty"`
-	PubKey     string              `json:"pub_key"`
-	Mask       string              `json:"mask,omitempty"`
-}
-
-// VKTurnParameters is the validated parameter block for provider "vk_turn".
-type VKTurnParameters struct {
-	TurnableClient  TurnableRelayClientV087 `json:"turnable_client"`
-	TurnCredentials *VKTurnCredentials      `json:"turn_credentials,omitempty"`
-}
-
-type VKTurnCredentials struct {
-	Address   string `json:"address"`
-	Username  string `json:"username"`
-	Password  string `json:"password"`
-	ExpiresAt int64  `json:"expires_at"`
-}
-
-// TelemostSFUParameters is the validated parameter block for provider "telemost_sfu".
-type TelemostSFUParameters struct {
-	RoomURI           string `json:"room_uri"`
-	CreatorSPKISHA256 string `json:"creator_spki_sha256"`
-	ClientCertPEM     string `json:"client_cert_pem"`
-	ClientKeyPEM      string `json:"client_key_pem"`
-}
-
-// ValidatedRequest holds parsed, verified, secret-isolated inputs for one lease.
-type ValidatedRequest struct {
-	Request
-	VK       *VKTurnParameters
-	Telemost *TelemostParsed
-}
-
-// TelemostParsed holds parsed Telemost parameters and pre-validated TLS key pair.
-type TelemostParsed struct {
-	Params    TelemostSFUParameters
-	ClientKey tls.Certificate
 }
 
 // TypedError carries a bounded error_kind and a redacted message free of secrets.

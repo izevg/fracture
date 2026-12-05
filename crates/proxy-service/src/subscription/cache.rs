@@ -158,13 +158,18 @@ pub(crate) async fn cached_links(state: &mut InnerState) -> Option<Vec<String>> 
         }
     }
     let path = cache_path(&state.state_dir);
-    let loaded = tokio::task::spawn_blocking(move || load(&path))
-        .await
-        .ok()
-        .flatten();
+    let state_dir = state.state_dir.clone();
+    let (loaded, persisted_announcement) = tokio::task::spawn_blocking(move || {
+        let cache = load(&path);
+        let announcement = super::discovery::load_persisted(&state_dir);
+        (cache, announcement)
+    })
+    .await
+    .ok()?;
     let disk = loaded.filter(|cache| cache.matches(&source))?;
     let links = disk.links.clone();
     state.subscription_cache = Some(disk);
+    super::discovery::apply_persisted(state, persisted_announcement);
     Some(links)
 }
 

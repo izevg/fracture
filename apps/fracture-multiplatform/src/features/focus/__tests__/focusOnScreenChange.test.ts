@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  findSpatialCandidate,
   isLeftmostInContent,
   captureScreenFocus,
   rememberScreenFocus,
@@ -195,5 +196,69 @@ describe("isLeftmostInContent", () => {
     document.body.append(content);
     expect(isLeftmostInContent(content, input)).toBe(false);
     content.remove();
+  });
+});
+
+describe("TV focus target & 2D spatial navigation", () => {
+  it("skips disabled connection toggle and sr-only headings when preferInteractive is true", () => {
+    const container = document.createElement("div");
+    const heading = document.createElement("h1");
+    heading.setAttribute("data-screen-heading", "");
+    heading.className = "sr-only";
+    heading.tabIndex = -1;
+    const toggle = document.createElement("button");
+    toggle.setAttribute("data-connection-toggle", "");
+    toggle.disabled = true;
+    const action = document.createElement("button");
+    action.textContent = "Настроить";
+    container.append(heading, toggle, action);
+    document.body.append(container);
+
+    expect(
+      resolveScreenFocusTarget({
+        container,
+        screen: "connection",
+        remembered: undefined,
+        preferInteractive: true,
+      }),
+    ).toBe(action);
+
+    container.remove();
+  });
+
+  it("finds nearest spatial neighbor in 2D grid for D-pad arrows", () => {
+    const container = document.createElement("div");
+    const makeBtn = (left: number, top: number) => {
+      const btn = document.createElement("button");
+      const rect = {
+        left,
+        top,
+        right: left + 100,
+        bottom: top + 40,
+        width: 100,
+        height: 40,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+      btn.getBoundingClientRect = () => rect;
+      btn.getClientRects = () => [rect] as unknown as DOMRectList;
+      container.append(btn);
+      return btn;
+    };
+
+    const topLeft = makeBtn(0, 0);
+    const topRight = makeBtn(120, 0);
+    const bottomLeft = makeBtn(0, 60);
+    const bottomRight = makeBtn(120, 60);
+    document.body.append(container);
+
+    expect(findSpatialCandidate(container, topLeft, "ArrowRight")).toBe(topRight);
+    expect(findSpatialCandidate(container, topLeft, "ArrowDown")).toBe(bottomLeft);
+    expect(findSpatialCandidate(container, bottomRight, "ArrowLeft")).toBe(bottomLeft);
+    expect(findSpatialCandidate(container, bottomRight, "ArrowUp")).toBe(topRight);
+    expect(findSpatialCandidate(container, topLeft, "ArrowUp")).toBeNull();
+
+    container.remove();
   });
 });

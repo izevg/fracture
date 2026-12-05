@@ -1,2 +1,20 @@
 export { formatLogEventLine, formatLogLevelPrefix } from "./log";
-export { deriveMetricFreshness, formatBitrateValue, formatPingValue, formatTotalTraffic, logsEmptyHint, metricFreshnessTitle, metricsEmptyHint } from "./metric";
+export {
+  bytesPerSecToBitsPerSec,
+  bytesPerSecToMbps,
+  computePingStats,
+  deriveMetricFreshness,
+  formatBitrateParts,
+  formatBitrateValue,
+  formatBytesRate,
+  formatPingValue,
+  formatPingWithUnit,
+  formatRelativeAge,
+  formatSessionUptime,
+  formatTotalTraffic,
+  isMeasurementStale,
+  logsEmptyHint,
+  metricFreshnessTitle,
+  metricsEmptyHint,
+  PATH_METRICS_STALE_AFTER_MS,
+} from "./metric";

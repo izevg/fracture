@@ -3,4 +3,4 @@
 /**
  * The available stable release for the current installation.
  */
-export type DesktopUpdate =  { "status": "unavailable" } | { "status": "up_to_date" } | { "status": "available", version: string, notes: string, can_install: boolean, staged: boolean, };
+export type DesktopUpdate =  { "status": "unavailable" } | { "status": "up_to_date" } | { "status": "available", version: string, notes: string, can_install: boolean, staged: boolean, download_size_bytes?: number | null, build_number?: string | null, xray_version?: string | null, installer_source?: string | null, };

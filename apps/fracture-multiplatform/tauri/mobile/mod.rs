@@ -17,6 +17,8 @@ use proxy_core::{
 #[cfg(any(mobile, test))]
 mod connect;
 pub mod discovery;
+#[cfg(any(mobile, test))]
+pub mod paths;
 pub mod persistence;
 pub mod subscription;
 
@@ -43,6 +45,7 @@ pub enum AndroidSettingsAction {
     AppNotifications,
     BatteryOptimizationRequest,
     BatteryOptimizationSettings,
+    InstallUnknownApps,
     VpnSettings,
     RequestNotificationsPermission,
     Manual,
@@ -55,6 +58,7 @@ impl AndroidSettingsAction {
             Self::AppNotifications => "app_notifications",
             Self::BatteryOptimizationRequest => "battery_optimization_request",
             Self::BatteryOptimizationSettings => "battery_optimization_settings",
+            Self::InstallUnknownApps => "install_unknown_apps",
             Self::VpnSettings => "vpn_settings",
             Self::RequestNotificationsPermission => "request_notifications_permission",
             Self::Manual => "manual",
@@ -68,6 +72,8 @@ pub enum OpenSettingsTarget {
     AppNotifications,
     AppDetails,
     BatteryRequest,
+    BatterySettings,
+    InstallUnknownApps,
     VpnSettings,
     SystemSettings,
     /// Nothing opened (permission dialog unavailable / permanently denied).
@@ -112,6 +118,16 @@ pub struct AndroidPermissionStatus {
     pub sdk_version: i32,
     pub notifications_enabled: Option<bool>,
     pub battery_optimization_ignored: Option<bool>,
+    #[serde(default)]
+    pub notifications_permanently_denied: bool,
+    #[serde(default)]
+    pub can_install_packages: bool,
+    #[serde(default = "unknown_installer_source")]
+    pub installer_source: String,
+}
+
+pub(crate) fn unknown_installer_source() -> String {
+    "unknown".to_owned()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -625,6 +641,15 @@ pub fn build_setup_steps(
     let battery_status =
         status_from_optional_bool(permission_status.and_then(|s| s.battery_optimization_ignored));
     let vpn_permission_status = vpn_permission_step_status(vpn_prepare);
+    let notifications_action = if permission_status.is_some_and(|status| {
+        status.sdk_version >= 33
+            && status.notifications_enabled != Some(true)
+            && !status.notifications_permanently_denied
+    }) {
+        AndroidSettingsAction::RequestNotificationsPermission
+    } else {
+        AndroidSettingsAction::AppNotifications
+    };
 
     vec![
         MobileSetupStep {
@@ -633,7 +658,7 @@ pub fn build_setup_steps(
             description: "Подтвердите разрешение через VpnService.prepare(), чтобы запустить VPN-подключение Fracture.".to_string(),
             status: vpn_permission_status,
             recommended: true,
-            action: Some(AndroidSettingsAction::Manual),
+            action: Some(AndroidSettingsAction::VpnSettings),
         },
         MobileSetupStep {
             id: "notifications".to_string(),
@@ -641,7 +666,7 @@ pub fn build_setup_steps(
             description: "Включите уведомления (Android 13+), чтобы foreground VPN-сервис запускался корректно.".to_string(),
             status: notifications_status,
             recommended: true,
-            action: Some(AndroidSettingsAction::AppNotifications),
+            action: Some(notifications_action),
         },
         MobileSetupStep {
             id: "battery_optimization".to_string(),
@@ -671,7 +696,7 @@ pub fn build_setup_steps(
 }
 
 fn mobile_runtime_view(app: AppHandle) -> MobileRuntimeView {
-    let permission_status = get_android_permission_status(app.clone()).ok();
+    let permission_status = read_android_permission_status(&app).ok();
     let (xray_version, _) = resolve_android_capability_gates(&app);
 
     #[cfg(target_os = "android")]
@@ -724,15 +749,16 @@ pub async fn get_mobile_runtime_status(app: AppHandle) -> MobileRuntimeView {
 }
 
 #[tauri::command]
-pub fn get_android_permission_status(app: AppHandle) -> Result<AndroidPermissionStatus, String> {
+pub async fn get_android_permission_status(
+    app: AppHandle,
+) -> Result<AndroidPermissionStatus, String> {
+    plugin_blocking(move || read_android_permission_status(&app)).await
+}
+
+fn read_android_permission_status(app: &AppHandle) -> Result<AndroidPermissionStatus, String> {
     #[cfg(mobile)]
     {
-        let response = crate::android::settings_plugin::get_permission_status(&app)?;
-        return Ok(AndroidPermissionStatus {
-            sdk_version: response.sdk_version,
-            notifications_enabled: response.notifications_enabled,
-            battery_optimization_ignored: response.battery_optimization_ignored,
-        });
+        crate::android::settings_plugin::get_permission_status(app)
     }
 
     #[cfg(not(mobile))]
@@ -1106,21 +1132,84 @@ pub async fn install_android_subscription(
     .await
 }
 
-/// Returns the stored Android subscription for UI restore (memory first, then sealed disk store).
+/// Returns the stored Android subscription for UI restore (memory first, then sealed disk store),
+/// refreshing capability gates against live runtime xray version and VPN permission.
 #[tauri::command]
 pub fn get_stored_android_subscription(
     app: AppHandle,
     state: State<'_, MobileFoundationState>,
 ) -> Result<Option<AndroidStoredSubscriptionView>, String> {
-    if let Ok(guard) = state.subscription.lock() {
-        if let Some(stored) = guard.as_ref() {
-            return Ok(Some(stored_to_view(stored)));
-        }
+    let mut stored = if let Ok(guard) = state.subscription.lock() {
+        guard.clone()
+    } else {
+        None
+    };
+    if stored.is_none() {
+        stored = discovery::load_subscription(&app)?;
     }
+    let Some(mut stored) = stored else {
+        return Ok(None);
+    };
+    let (xray_version, vpn_granted) = resolve_android_capability_gates(&app);
+    apply_android_capability_gates(
+        &mut stored.preview.capabilities,
+        xray_version.as_deref(),
+        vpn_granted,
+    );
+    Ok(Some(stored_to_view(&stored)))
+}
 
-    Ok(discovery::load_subscription(&app)?
-        .as_ref()
-        .map(stored_to_view))
+#[derive(Debug, Clone, Serialize)]
+pub struct MobileXrayConfigPreviewView {
+    pub config: serde_json::Value,
+    pub capabilities: SubscriptionCapabilities,
+    pub selected_profile_tag: Option<String>,
+}
+
+/// Redacted Xray config preview for Android `TransportTuningPanel` (parity with desktop).
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn preview_xray_config(
+    app: AppHandle,
+    state: State<'_, MobileFoundationState>,
+    transport_tuning: Option<proxy_core::TransportTuningConfig>,
+) -> Result<MobileXrayConfigPreviewView, String> {
+    let stored = hydrate_stored_subscription(&app, &state)?
+        .ok_or_else(|| "Подписка не установлена".to_string())?;
+    let (xray_version, vpn_granted) = resolve_android_capability_gates(&app);
+    let mut routing = persistence::load_routing(&app)?;
+    if let Some(draft_tuning) = transport_tuning {
+        routing.transport_tuning = draft_tuning;
+    }
+    let mut caps = stored.preview.capabilities.clone();
+    apply_android_capability_gates(&mut caps, xray_version.as_deref(), vpn_granted);
+    routing.validate(xray_version.as_deref(), Some(&caps))?;
+
+    let (links, server_auto) = parse_subscription(&stored.content);
+    let (whitelist, bypass) = routing.to_entries()?;
+    let input = XrayBuildInput {
+        port: stored.port,
+        links,
+        whitelist: &whitelist,
+        bypass: &bypass,
+        inbound_profile: XrayInboundProfile::AndroidTun,
+        transport_tuning: routing.transport_tuning,
+        selected_profile_tag: stored.selected_profile_tag.as_deref(),
+        bind_interface: None,
+        connect_overlay: None,
+    };
+    let built = build_xray_config_with_server_auto(&input, server_auto.as_ref())
+        .map_err(|error| error.user_message)?;
+    let mut capabilities = built.capabilities;
+    apply_android_capability_gates(&mut capabilities, xray_version.as_deref(), vpn_granted);
+    let resolution =
+        resolve_selected_profile_tag(&capabilities, stored.selected_profile_tag.as_deref());
+
+    Ok(MobileXrayConfigPreviewView {
+        config: proxy_core::xray::tuning::redact_xray_config(&built.config),
+        capabilities,
+        selected_profile_tag: (!resolution.tag.is_empty()).then_some(resolution.tag),
+    })
 }
 
 fn hydrate_stored_subscription(
@@ -1323,6 +1412,24 @@ pub async fn get_android_vpn_metrics_history(
 }
 
 #[tauri::command]
+pub async fn get_android_transport_paths(
+    app: AppHandle,
+    state: State<'_, MobileFoundationState>,
+    allow_relay_fallback: Option<bool>,
+) -> Result<proxy_core::telemetry::paths::TransportPathsSnapshot, String> {
+    paths::get_transport_paths(&app, &state, allow_relay_fallback).await
+}
+
+#[tauri::command]
+pub async fn compare_android_transport_paths(
+    app: AppHandle,
+    state: State<'_, MobileFoundationState>,
+    allow_relay_fallback: Option<bool>,
+) -> Result<proxy_core::telemetry::paths::TransportPathsSnapshot, String> {
+    paths::compare_transport_paths(&app, &state, allow_relay_fallback).await
+}
+
+#[tauri::command]
 pub async fn get_android_vpn_logs(
     app: AppHandle,
     after_id: Option<u64>,
@@ -1379,6 +1486,10 @@ pub fn delete_android_subscription(
         now_unix_secs(),
     )?;
     let _ = persistence::remove_subscription(&app);
+    if let Ok(mut routing) = persistence::load_routing(&app) {
+        routing.transport_tuning = proxy_core::TransportTuningConfig::default();
+        let _ = persistence::save_routing(&app, &routing);
+    }
 
     *state
         .subscription
@@ -1410,9 +1521,12 @@ pub async fn save_android_routing(
     app: AppHandle,
     routing: AndroidRouting,
 ) -> Result<SaveAndroidRoutingResult, String> {
-    let (xray_version, _) = resolve_android_capability_gates(&app);
-    let capabilities =
+    let (xray_version, vpn_granted) = resolve_android_capability_gates(&app);
+    let mut capabilities =
         discovery::load_subscription(&app)?.map(|stored| stored.preview.capabilities);
+    if let Some(ref mut caps) = capabilities {
+        apply_android_capability_gates(caps, xray_version.as_deref(), vpn_granted);
+    }
     routing.validate(xray_version.as_deref(), capabilities.as_ref())?;
     persistence::save_routing(&app, &routing)?;
 
@@ -1740,6 +1854,38 @@ mod tests {
                 "app_settings",
                 "vpn_settings",
             ]
+        );
+    }
+
+    #[test]
+    fn setup_actions_follow_the_android_notification_permission_state() {
+        let mut permissions: AndroidPermissionStatus = serde_json::from_value(serde_json::json!({
+            "sdk_version": 33,
+            "notifications_enabled": false,
+        }))
+        .unwrap();
+        let steps = build_setup_steps(Some(&permissions), None);
+        assert_eq!(steps[0].action, Some(AndroidSettingsAction::VpnSettings));
+        assert_eq!(
+            steps[1].action,
+            Some(AndroidSettingsAction::RequestNotificationsPermission)
+        );
+        assert!(!permissions.can_install_packages);
+        assert_eq!(permissions.installer_source, "unknown");
+
+        permissions.notifications_permanently_denied = true;
+        let steps = build_setup_steps(Some(&permissions), None);
+        assert_eq!(
+            steps[1].action,
+            Some(AndroidSettingsAction::AppNotifications)
+        );
+
+        permissions.notifications_permanently_denied = false;
+        permissions.sdk_version = 32;
+        let steps = build_setup_steps(Some(&permissions), None);
+        assert_eq!(
+            steps[1].action,
+            Some(AndroidSettingsAction::AppNotifications)
         );
     }
 

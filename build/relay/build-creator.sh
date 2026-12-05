@@ -19,7 +19,7 @@ echo "building fracture-telemost-creator (${GOOS_TARGET}/${GOARCH_TARGET}) -> ${
 (
   cd "${RELAY_DIR}"
   CGO_ENABLED=0 GOOS="${GOOS_TARGET}" GOARCH="${GOARCH_TARGET}" \
-    go build -trimpath -ldflags "-s -w" -o "${OUT_BIN}" ./cmd/telemost-creator
+    go build -trimpath -ldflags "-s -w" -o "${OUT_BIN}" ./cmd/session-creator
 )
 
 chmod 0755 "${OUT_BIN}" 2>/dev/null || true

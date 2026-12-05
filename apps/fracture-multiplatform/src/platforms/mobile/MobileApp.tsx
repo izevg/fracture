@@ -1,305 +1,217 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Home,
-  Route,
-  Rss,
-  Settings2,
-  Wrench,
-} from "lucide-react";
+import { ArrowLeft, Download, Home, Route, Rss, Settings2, Wrench } from "lucide-react";
 
 import {
-  NeoBadge,
-  NeoBottomNav,
-  NeoBrandMark,
-  NeoButton,
-  NeoNavRail,
-  NeoScreenFrame,
-  type NeoNavItem,
+  DpadHintBar, NeoBottomNav, NeoBrandMark, NeoButton, NeoNavRail, NeoScreenFrame, type NeoNavItem,
 } from "@/design-system/neo";
+import { useFocusOnScreenChange, useInputModality, useReturnFocusToNav } from "@/features/focus";
 import {
-  MobileAdvancedScreen,
-  MobileConnectionScreen,
-  MobileRoutingScreen,
-  MobileSetupWizardScreen,
-  MobileSubscriptionsScreen,
-} from "@/platforms/mobile/screens";
-import {
-  useMobileApp,
-  vpnPhaseBadgeLabel,
-  type MobileScreenId,
-} from "@/platforms/mobile/useMobileApp";
-import { useInputModality } from "@/features/focus";
-import { useNavMode, type NavDeviceProfile } from "@/features/navigation";
-import {
-  useFocusOnScreenChange,
-  useReturnFocusToNav,
-} from "@/features/focus";
-import { getTabbable } from "@/shared/ui/focus/rovingFocus";
-import { getDeviceProfile } from "@/shared/ipc/tauri";
-import {
-  closeOpenSheets,
-  hasOpenSheet,
-  resolveBack,
-  runWizardBack,
+  closeOpenSheets, hasOpenSheet, resolveBack, runWizardBack, useNavMode, type NavDeviceProfile, type NavMode,
 } from "@/features/navigation";
-import { cn } from "@/shared/ui/utils";
+import {
+  MobileAdvancedScreen, MobileConnectionScreen, MobileRoutingScreen, MobileSetupWizardScreen, MobileSubscriptionsScreen,
+} from "./screens";
+import type { AppRoutingEntry } from "./screens/main/MobileRoutingScreen";
+import { MobileOverlayView } from "./screens/overlays/MobileOverlayView";
+import { useMobileApp, type UseMobileAppReturn } from "./useMobileApp";
+import type { MobileScreenId, MobileVariant } from "./state/navigation";
+import { getDeviceProfile } from "@/shared/ipc/tauri";
+import { getTabbable } from "@/shared/ui/focus/rovingFocus";
+import "./shell/mobile.css";
 
-const MAIN_NAV_IDS: MobileScreenId[] = [
-  "connection",
-  "subscriptions",
-  "routing",
-  "advanced",
-];
+const tabs = [
+  { id: "connection", title: "Главная", Icon: Home },
+  { id: "subscriptions", title: "Серверы", Icon: Rss },
+  { id: "routing", title: "Маршруты", Icon: Route },
+  { id: "advanced", title: "Настройки", Icon: Settings2 },
+] as const;
 
-const NAVIGABLE_IDS: readonly MobileScreenId[] = [
-  ...MAIN_NAV_IDS,
-  "setup-wizard",
-];
-
-function isMobileScreenId(id: string): id is MobileScreenId {
-  return NAVIGABLE_IDS.some((item) => item === id);
-}
-
-function buildNavItems(active: MobileScreenId): NeoNavItem[] {
-  const mainActive = MAIN_NAV_IDS.includes(active) ? active : "connection";
-
-  return [
-    {
-      id: "connection",
-      label: "Подключение",
-      icon: <Home className={mainActive === "connection" ? "fill-current" : undefined} />,
-      active: mainActive === "connection",
-    },
-    {
-      id: "subscriptions",
-      label: "Подписки",
-      icon: <Rss className={mainActive === "subscriptions" ? "fill-current" : undefined} />,
-      active: mainActive === "subscriptions",
-    },
-    {
-      id: "routing",
-      label: "Маршруты",
-      icon: <Route className={mainActive === "routing" ? "fill-current" : undefined} />,
-      active: mainActive === "routing",
-    },
-    {
-      id: "advanced",
-      label: "Настройки",
-      icon: (
-        <Settings2
-          className={mainActive === "advanced" ? "fill-current" : undefined}
-        />
-      ),
-      active: mainActive === "advanced",
-    },
-  ];
-}
-
-function buildWizardFooter(active: boolean): NeoNavItem[] {
-  return [
-    {
-      id: "setup-wizard",
-      label: "Мастер",
-      icon: <Wrench className={active ? "text-primary-fixed" : undefined} />,
-      active,
-    },
-  ];
-}
+const variants: Record<NavMode, MobileVariant> = { bottom: "mobile", rail: "tablet", tv: "tv" };
 
 export function MobileApp() {
   const app = useMobileApp();
-  const {
-    screen,
-    navigateTo,
-    runtime,
-    shouldShowOnboardingWizard,
-  } = app;
   const [deviceProfile, setDeviceProfile] = useState<NavDeviceProfile | null>(null);
   const navMode = useNavMode(deviceProfile);
 
+  useEffect(() => {
+    let disposed = false;
+    void getDeviceProfile().then((profile) => {
+      if (!disposed) setDeviceProfile(profile);
+    }).catch((error: unknown) => {
+      console.warn("[fracture] getDeviceProfile failed", error);
+    });
+    return () => { disposed = true; };
+  }, []);
+
+  return <MobileAppFrame app={app} navMode={navMode} />;
+}
+
+export function MobileAppFrame({ app, navMode, routingApplications }: {
+  app: UseMobileAppReturn;
+  navMode: NavMode;
+  routingApplications?: { entries: readonly AppRoutingEntry[]; onToggle: (id: string) => void };
+}) {
+  const { screen, overlay, navigateTo } = app;
+  const variant = variants[navMode];
   const isWizard = screen === "setup-wizard";
-  const showNav = !isWizard;
-  const useRail = showNav && navMode !== "bottom";
-  const navPlacement = !showNav ? "none" : useRail ? "rail" : "bottom";
-
-  const screenRef = useRef(screen);
-  screenRef.current = screen;
-  const navigateRef = useRef(navigateTo);
-  navigateRef.current = navigateTo;
-  const mainRef = useRef<HTMLElement | null>(null);
-  const [mainEl, setMainEl] = useState<HTMLElement | null>(null);
-  const setMain = useCallback((node: HTMLElement | null) => {
-    mainRef.current = node;
-    setMainEl(node);
-  }, []);
-  const modalityRef = useInputModality();
+  const standalone = isWizard || Boolean(overlay);
+  const showRail = !standalone && variant !== "mobile";
+  const [main, setMain] = useState<HTMLElement | null>(null);
+  const [dialog, setDialog] = useState<HTMLElement | null>(null);
+  const dialogNav = useRef<HTMLElement>(null);
+  const modality = useInputModality();
   const navRef = useRef<HTMLElement>(null);
+  const backAction = useRef<() => "handled" | "unhandled">(() => "unhandled");
+
+  backAction.current = () => {
+    if (hasOpenSheet()) {
+      closeOpenSheets();
+      return "handled";
+    }
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.closest('[role="dialog"]')) {
+      focused.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      return "handled";
+    }
+    if (overlay) {
+      app.closeOverlay();
+      return "handled";
+    }
+    const action = resolveBack({ screen, wizardOpen: isWizard, sheetOpen: false });
+    if (action === "wizard-back" && runWizardBack() === "handled") return "handled";
+    if (action === "wizard-back" || action === "go-connection") {
+      navigateTo("connection");
+      return "handled";
+    }
+    return "unhandled";
+  };
 
   useEffect(() => {
-    let cancelled = false;
-    void getDeviceProfile()
-      .then((profile) => {
-        if (!cancelled) {
-          setDeviceProfile(profile);
-        }
-      })
-      .catch((error: unknown) => {
-        console.warn("[fracture] getDeviceProfile failed", error);
-      });
+    const back = () => backAction.current();
+    function onEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.activeElement?.closest('[role="dialog"]')) return;
+      if (back() === "handled") event.preventDefault();
+    }
+    window.__fractureBack = back;
+    window.addEventListener("keydown", onEscape);
     return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    const handler = () => {
-      const current = screenRef.current;
-      const action = resolveBack({
-        screen: current,
-        wizardOpen: current === "setup-wizard",
-        sheetOpen: hasOpenSheet(),
-      });
-
-      switch (action) {
-        case "close-sheet":
-          closeOpenSheets();
-          return "handled";
-        case "wizard-back":
-          if (runWizardBack() === "handled") {
-            return "handled";
-          }
-          navigateRef.current("connection");
-          return "handled";
-        case "go-connection":
-          navigateRef.current("connection");
-          return "handled";
-        default:
-          return "unhandled";
-      }
-    };
-
-    window.__fractureBack = handler;
-    return () => {
-      if (window.__fractureBack === handler) {
-        delete window.__fractureBack;
-      }
+      if (window.__fractureBack === back) delete window.__fractureBack;
+      window.removeEventListener("keydown", onEscape);
     };
   }, []);
 
   const keyboardDriven = useCallback(
-    () => navMode === "tv" || modalityRef.current === "keyboard",
-    [navMode, modalityRef],
+    () => navMode === "tv" || modality.current === "keyboard",
+    [navMode, modality],
   );
 
   useFocusOnScreenChange({
-    screen,
-    container: mainEl,
+    screen: overlay?.kind ?? screen,
+    container: main,
     navMode,
     navRef,
     shouldMoveFocus: keyboardDriven,
   });
 
-  const onMainKeyDown = useReturnFocusToNav({
-    content: mainEl,
-    navRef,
-    enabled: useRail,
+  const spatialNavigation = useReturnFocusToNav({
+    content: dialog ?? main,
+    navRef: dialog ? dialogNav : navRef,
+    enabled: showRail || variant === "tv",
   });
 
-  const focusFirstContent = useCallback(() => {
-    const first = mainRef.current ? getTabbable(mainRef.current)[0] : undefined;
-    first?.focus();
-  }, []);
+  const items: NeoNavItem[] = tabs.map(({ id, title, Icon }) => ({
+    id,
+    label: id === "connection" && variant === "tv" ? "Подключение" : title,
+    icon: <Icon aria-hidden />,
+    active: screen === id,
+  }));
 
-  const headerTitle = isWizard ? undefined : (
-    <NeoBrandMark
-      className="gap-2"
-      showWordmark
-      wordmarkClassName="truncate font-display text-headline-lg-mobile tracking-tighter text-primary-fixed md:text-headline-lg neo-text-glow-primary"
-    />
+  function selectTab(id: string) {
+    const target: MobileScreenId | undefined = id === "setup-wizard"
+      ? id
+      : tabs.find((tab) => tab.id === id)?.id;
+    if (target) navigateTo(target);
+  }
+
+  const offer = app.update?.banner;
+  const notice = !standalone && offer && (
+    <NeoButton
+      variant="secondary"
+      className="min-h-11 w-full justify-start rounded-none border-x-0 font-semibold"
+      onClick={() => app.openOverlay({ kind: "update", offer })}
+    >
+      <Download aria-hidden className="size-4" /> Доступно обновление {offer.version}
+    </NeoButton>
   );
-
-  const headerActions = (
-    <div className="flex items-center gap-2">
-      {runtime && !isWizard && (
-        <NeoBadge variant="meta" className="hidden sm:inline-flex">
-          {vpnPhaseBadgeLabel(runtime.vpn_phase)}
-        </NeoBadge>
-      )}
-      {!isWizard && (
-        <NeoButton
-          variant="ghost"
-          size="icon"
-          aria-label="Мастер настройки"
-          onClick={() => navigateTo("setup-wizard")}
-        >
-          <Wrench
-            className={cn(
-              "size-5",
-              shouldShowOnboardingWizard &&
-                "text-primary-fixed neo-text-glow-primary",
-            )}
-          />
-        </NeoButton>
-      )}
-      {isWizard && (
-        <NeoButton
-          variant="ghost"
-          size="sm"
-          onClick={() => {
-            if (runWizardBack() === "handled") {
-              return;
-            }
-            navigateTo("connection");
-          }}
-        >
-          Назад
-        </NeoButton>
-      )}
-    </div>
+  const header = variant === "tv" && !standalone ? undefined : (
+    <header className="sticky top-0 z-20 border-b border-outline-variant/35 bg-surface/90 backdrop-blur-md">
+      <div className="flex min-h-14 items-center justify-between gap-3 px-4">
+        {variant === "mobile" && screen === "connection" && !standalone ? (
+          <div className="flex items-center gap-2">
+            <NeoBrandMark />
+            <span className="font-display text-lg font-semibold">Подключение</span>
+          </div>
+        ) : <NeoBrandMark showWordmark wordmarkClassName="font-display text-lg tracking-tight text-primary-fixed" />}
+        {!standalone && (
+          <NeoButton variant="ghost" size="icon" aria-label="Мастер настройки" onClick={() => navigateTo("setup-wizard")}>
+            <Wrench className="size-5" aria-hidden />
+          </NeoButton>
+        )}
+      </div>
+      {variant === "mobile" && notice}
+    </header>
   );
-
-  const navItems = buildNavItems(screen);
-  const onNavSelect = (id: string) => {
-    if (isMobileScreenId(id)) {
-      navigateTo(id);
-    }
-  };
 
   return (
     <NeoScreenFrame
-      title={headerTitle}
-      actions={headerActions}
-      layout={screen === "connection" ? "split" : "stack"}
-      navPlacement={navPlacement}
+      className="fracture-mobile-ui"
+      data-mobile-variant={variant}
+      header={header}
+      navPlacement={!isWizard && variant !== "mobile" ? "rail" : standalone ? "none" : "bottom"}
+      onFocusCapture={variant === "tv" ? (event) => {
+        if (event.target instanceof HTMLElement) setDialog(event.target.closest('[role="dialog"]'));
+      } : undefined}
+      mainClassName={variant === "tv" ? "px-7 pt-4" : undefined}
       mainRef={setMain}
-      onMainKeyDown={onMainKeyDown}
-      rail={
-        useRail ? (
-          <NeoNavRail
-            ref={navRef}
-            items={navItems}
-            footerItems={buildWizardFooter(false)}
-            onItemSelect={onNavSelect}
-            onArrowIntoContent={focusFirstContent}
-          />
-        ) : undefined
-      }
-      bottom={
-        showNav && !useRail ? (
-          <NeoBottomNav ref={navRef} items={navItems} onItemSelect={onNavSelect} />
-        ) : undefined
-      }
+      onMainKeyDown={spatialNavigation}
+      rail={showRail ? (
+        <NeoNavRail
+          ref={navRef}
+          variant={variant === "tv" ? "tv" : "tablet"}
+          items={items}
+          footerItems={variant === "tablet" ? [{ id: "setup-wizard", label: "Мастер", icon: <Wrench aria-hidden />, active: false }] : []}
+          onItemSelect={selectTab}
+          onArrowIntoContent={() => { if (main) getTabbable(main)[0]?.focus(); }}
+        />
+      ) : undefined}
+      bottom={!standalone && variant === "mobile" ? (
+        <NeoBottomNav ref={navRef} items={items} onItemSelect={selectTab} />
+      ) : undefined}
+      footer={variant === "tv" ? <DpadHintBar className="px-4" hints="▲▼ Выбор · ◀▶ Колонка · OK Подтвердить · ↩ Назад" /> : undefined}
     >
-      {screen === "connection" && (
-        <MobileConnectionScreen app={app} navMode={navMode} />
-      )}
-      {screen === "subscriptions" && <MobileSubscriptionsScreen app={app} />}
-      {screen === "routing" && <MobileRoutingScreen app={app} />}
-      {screen === "advanced" && <MobileAdvancedScreen app={app} />}
-      {screen === "setup-wizard" && <MobileSetupWizardScreen app={app} />}
-      {!MAIN_NAV_IDS.includes(screen) && screen !== "setup-wizard" && (
-        <MobileConnectionScreen app={app} navMode={navMode} />
-      )}
+      {variant !== "mobile" && notice}
+      {overlay ? (
+        <>
+          <NeoButton variant="ghost" className="min-h-11 self-start" onClick={app.closeOverlay}>
+            <ArrowLeft aria-hidden className="size-4" /> Назад
+          </NeoButton>
+          <MobileOverlayView app={app} overlay={overlay} variant={variant} />
+        </>
+      ) : null}
+      <div hidden={Boolean(overlay)}>
+        {screen === "setup-wizard" ? (
+          <MobileSetupWizardScreen app={app} variant={variant} />
+        ) : screen === "subscriptions" ? (
+          <MobileSubscriptionsScreen app={app} variant={variant} />
+        ) : screen === "routing" ? (
+          <MobileRoutingScreen app={app} variant={variant} applications={routingApplications} />
+        ) : screen === "advanced" ? (
+          <MobileAdvancedScreen app={app} variant={variant} />
+        ) : (
+          <MobileConnectionScreen app={app} variant={variant} navMode={navMode} />
+        )}
+      </div>
     </NeoScreenFrame>
   );
 }

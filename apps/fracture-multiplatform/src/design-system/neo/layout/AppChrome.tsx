@@ -11,28 +11,19 @@ export type AppChromeProps = {
   className?: string;
 };
 
-/**
- * Full-viewport app shell: ambient primary/cyan glow layers, safe-area on mobile,
- * min-height dvh. Grid dot background is inherited from `body` in index.css.
- */
+/** Full-viewport shell with mobile safe areas and TV overscan. */
 export function AppChrome({ children, surface = "desktop", className }: AppChromeProps) {
   const isMobile = surface === "mobile";
 
   return (
     <div
       className={cn(
-        "relative isolate h-full min-h-dvh w-full overflow-hidden bg-transparent text-on-surface",
+        "neo-app-chrome relative isolate h-full min-h-dvh w-full overflow-hidden bg-transparent text-on-surface",
         isMobile && "mobile-safe-area",
         className,
       )}
     >
-      <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
-        <div className="absolute -left-1/4 top-0 size-112 rounded-full bg-primary-fixed/10 blur-3xl" />
-        <div className="absolute -right-1/4 bottom-0 size-96 rounded-full bg-tertiary-fixed/10 blur-3xl" />
-        <div className="absolute left-1/2 top-1/3 size-64 -translate-x-1/2 rounded-full bg-primary-container/5 blur-[100px]" />
-      </div>
-
-      <div className="relative z-10 flex h-full min-h-0 w-full flex-col overflow-hidden">
+      <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
         {children}
       </div>
     </div>

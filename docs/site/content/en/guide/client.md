@@ -18,12 +18,12 @@ weight = 20
 
 Test one mode at a time. If Proxy works and Tunnel does not, disconnect Tunnel and check whether another VPN owns the uplink, whether DNS still resolves and whether the installed background service matches the app version. Use **Open logs** in the setup wizard for service errors.
 
-## Enable a Telemost relay
+## Enable signaling relays
 
-On desktop, switch to **Proxy** for relay fallback in v1.1.0. Android uses the relay in VPN mode.
+On desktop, select **Proxy** to use relay fallback in v1.1.0. Android uses relays in VPN mode.
 
-Use the operator's HTTPS subscription URL to let Fracture discover supported relay bindings. Enable **Bypass blocking** in the connection settings, or accept **Try bypassing blocking** when Direct fails and Fracture offers a relay. The main Connect switch still controls the session. If the operator has no matching active binding or the subscription origin is unreachable on a fresh device, use a working network to refresh the subscription or ask the operator for access.
+Import your operator's HTTPS subscription. The **ICE Signaling Channel** requires valid signaling credentials. The **WebRTC Signaling Channel** uses a binding provisioned through the subscription.
 
-The room link and client credentials come from the operator's authorized subscription service. A raw VLESS URI is enough for Direct. See [Telemost server setup]({{< relref "/server/telemost" >}}).
+Enable **Bypass blocking** in the connection settings, or accept **Try bypassing blocking** when Direct fails and Fracture offers a relay. The Connect switch controls the session. Use **Compare paths** to measure latency and download speed on eligible paths without changing the system proxy.
 
-Server operators can follow the [subscription discovery setup]({{< relref "/server/relay-discovery" >}}) to publish a binding.
+If a fresh device cannot reach the subscription origin, refresh the subscription from a working network. Ask the operator for access if the profile has no matching active binding. [Signaling relays]({{< relref "/server/signaling-relays" >}}) · [Subscription discovery]({{< relref "/server/relay-discovery" >}})

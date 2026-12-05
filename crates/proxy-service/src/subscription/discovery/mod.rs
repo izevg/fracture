@@ -1,6 +1,7 @@
 //! Accepts a discovery advertisement only for the exact subscription bytes and origin.
 
 use std::future::Future;
+use std::sync::OnceLock;
 
 use proxy_core::protocol::subscription_body::relay_profile_fingerprints;
 use proxy_core::relay::{
@@ -12,22 +13,27 @@ use proxy_core::{IpcErrorKind, ProxyError, SubscriptionSource};
 use reqwest::{header::HeaderMap, redirect::Policy, StatusCode, Url};
 
 use super::fetch::{
-    fetch_subscription_content, request_error, subscription_client, subscription_request,
+    fetch_subscription_content, request_error, shared_subscription_client, subscription_client,
+    subscription_request, MAX_SUBSCRIPTION_BYTES,
 };
 use crate::state::InnerState;
+
+mod store;
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const REVOKED: &str = "relay.discovery_revoked";
 
+static SHARED_MANIFEST_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
 // URLs and manifest bytes may contain credentials. This type deliberately has no Debug.
 #[derive(Clone)]
 pub(crate) struct Announcement {
-    source: Url,
-    digest: Digest256,
-    revision: u64,
-    expires_at: i64,
-    manifest: Vec<u8>,
-    available: bool,
+    pub(super) source: Url,
+    pub(super) digest: Digest256,
+    pub(super) revision: u64,
+    pub(super) expires_at: i64,
+    pub(super) manifest: Vec<u8>,
+    pub(super) available: bool,
 }
 
 impl Announcement {
@@ -69,16 +75,71 @@ pub(crate) struct CommittedBody {
 }
 
 pub(super) fn commit(state: &mut InnerState, announcement: Option<Announcement>, raw_body: &str) {
+    let profiles = announcement
+        .as_ref()
+        .filter(|entry| entry.available)
+        .map(|_| relay_profile_fingerprints(raw_body))
+        .unwrap_or_default();
     if let Some(cache) = state.subscription_cache.as_mut() {
         cache.relay_body = announcement
             .as_ref()
             .filter(|entry| entry.available)
             .map(|entry| CommittedBody {
                 digest: entry.digest.clone(),
-                profiles: relay_profile_fingerprints(raw_body),
+                profiles: profiles.clone(),
             });
     }
+    match announcement.as_ref() {
+        Some(entry) => {
+            if let Err(error) = store::save(&state.state_dir, entry, &profiles) {
+                tracing::warn!(%error, "failed to persist relay announcement");
+            }
+        }
+        None => store::clear(&state.state_dir),
+    }
     state.relay_announcement = announcement;
+}
+
+/// Drops any persisted and in-memory relay announcement (subscription deleted).
+pub(crate) fn clear(state: &mut InnerState) {
+    state.relay_announcement = None;
+    if let Some(cache) = state.subscription_cache.as_mut() {
+        cache.relay_body = None;
+    }
+    store::clear(&state.state_dir);
+}
+
+/// Loads a persisted relay announcement from disk (blocking I/O; call on blocking pool).
+pub(crate) fn load_persisted(
+    state_dir: &std::path::Path,
+) -> Option<(Announcement, Option<CommittedBody>)> {
+    store::load(state_dir)
+}
+
+/// Applies a loaded persisted relay announcement if it matches the configured
+/// subscription URL and has not expired.
+pub(crate) fn apply_persisted(
+    state: &mut InnerState,
+    loaded: Option<(Announcement, Option<CommittedBody>)>,
+) {
+    if state.relay_announcement.is_some() {
+        return;
+    }
+    let Some(source) = state.config.subscription_source.as_ref() else {
+        return;
+    };
+    let Some((announcement, committed)) = loaded else {
+        return;
+    };
+    let now = chrono::Utc::now().timestamp();
+    let digest = committed.as_ref().map(|body| &body.digest);
+    if !announcement.is_bound_to(source, digest, now) {
+        return;
+    }
+    if let Some(cache) = state.subscription_cache.as_mut() {
+        cache.relay_body = committed;
+    }
+    state.relay_announcement = Some(announcement);
 }
 
 /// Reads only capabilities verified for the current in-memory subscription transaction.
@@ -321,21 +382,41 @@ fn companion_url(base: &Url, response: &Response) -> Option<Url> {
     validate_capabilities_url(base.as_str(), header).ok()
 }
 
+fn shared_manifest_client() -> Result<&'static reqwest::Client, ProxyError> {
+    if let Some(client) = SHARED_MANIFEST_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = subscription_client()
+        .redirect(Policy::none())
+        .build()
+        .map_err(|error| request_error(&error))?;
+    Ok(SHARED_MANIFEST_CLIENT.get_or_init(|| built))
+}
+
 async fn request(
     url: Url,
     kind: RequestKind,
     root: Option<&reqwest::Certificate>,
 ) -> Result<Response, ProxyError> {
-    let builder = match kind {
-        RequestKind::Subscription => subscription_client(),
-        RequestKind::Manifest => subscription_client().redirect(Policy::none()),
+    let custom_client;
+    let client = match root {
+        Some(root) => {
+            let builder = match kind {
+                RequestKind::Subscription => subscription_client(),
+                RequestKind::Manifest => subscription_client().redirect(Policy::none()),
+            };
+            custom_client = builder
+                .add_root_certificate(root.clone())
+                .build()
+                .map_err(|error| request_error(&error))?;
+            &custom_client
+        }
+        None => match kind {
+            RequestKind::Subscription => shared_subscription_client()?,
+            RequestKind::Manifest => shared_manifest_client()?,
+        },
     };
-    let builder = match root {
-        Some(root) => builder.add_root_certificate(root.clone()),
-        None => builder,
-    };
-    let client = builder.build().map_err(|error| request_error(&error))?;
-    let req = subscription_request(&client, url.as_str())
+    let req = subscription_request(client, url.as_str())
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
     let req = match kind {
         RequestKind::Subscription => {
@@ -347,20 +428,24 @@ async fn request(
     let url = response.url().clone();
     let status = response.status();
     let headers = response.headers().clone();
+    let (limit, limit_code) = match kind {
+        RequestKind::Subscription => (MAX_SUBSCRIPTION_BYTES, "subscription.too_large"),
+        RequestKind::Manifest => (MAX_MANIFEST_BYTES, "relay.manifest_too_large"),
+    };
     let mut body = Vec::new();
     if status.is_success() {
+        if let Some(len) = response.content_length() {
+            if len > u64::try_from(limit).unwrap_or(u64::MAX) {
+                return Err(fetch_error(limit_code, "response limit".into()));
+            }
+        }
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|error| request_error(&error))?
         {
-            if kind == RequestKind::Manifest
-                && body.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES
-            {
-                return Err(fetch_error(
-                    "relay.manifest_too_large",
-                    "response limit".into(),
-                ));
+            if body.len().saturating_add(chunk.len()) > limit {
+                return Err(fetch_error(limit_code, "response limit".into()));
             }
             body.extend_from_slice(&chunk);
         }

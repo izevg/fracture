@@ -7,6 +7,7 @@ members = [
   "crates/proxy-probe",
   "crates/proxy-service",
   "crates/relay-publisher",
+  "crates/relay-auth",
   "apps/fracture-multiplatform",
 ]
 
@@ -31,6 +32,7 @@ proxy-core = { path = "crates/proxy-core" }
 proxy-ipc = { path = "crates/proxy-ipc" }
 proxy-os = { path = "crates/proxy-os" }
 proxy-probe = { path = "crates/proxy-probe" }
+relay-auth = { path = "crates/relay-auth" }
 
 [patch.crates-io]
 # alloc-stdlib 0.2.3 on crates.io resolves alloc-no-stdlib 3.0.0, conflicting with brotli-decompressor (<3).

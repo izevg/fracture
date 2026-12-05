@@ -37,6 +37,15 @@ pub const TABLE: &[(&str, ConstValue)] = &[
         ConstValue::U16(net::METRICS_PORT_OFFSET),
     ),
     ("MIXED_INBOUND_TAG", ConstValue::Str(net::MIXED_INBOUND_TAG)),
+    ("DIRECT_PATH_LABEL", ConstValue::Str(net::DIRECT_PATH_LABEL)),
+    (
+        "ICE_SIGNALING_LABEL",
+        ConstValue::Str(net::ICE_SIGNALING_LABEL),
+    ),
+    (
+        "WEBRTC_SIGNALING_LABEL",
+        ConstValue::Str(net::WEBRTC_SIGNALING_LABEL),
+    ),
     (
         "TUNNEL_INBOUND_TAG",
         ConstValue::Str(net::TUNNEL_INBOUND_TAG),
@@ -133,6 +142,18 @@ mod tests {
             ConstValue::Str(net::MIXED_INBOUND_TAG)
         );
         assert_eq!(
+            get("DIRECT_PATH_LABEL"),
+            ConstValue::Str(net::DIRECT_PATH_LABEL)
+        );
+        assert_eq!(
+            get("ICE_SIGNALING_LABEL"),
+            ConstValue::Str(net::ICE_SIGNALING_LABEL)
+        );
+        assert_eq!(
+            get("WEBRTC_SIGNALING_LABEL"),
+            ConstValue::Str(net::WEBRTC_SIGNALING_LABEL)
+        );
+        assert_eq!(
             get("TUNNEL_INBOUND_TAG"),
             ConstValue::Str(net::TUNNEL_INBOUND_TAG)
         );
@@ -192,7 +213,7 @@ mod tests {
         }
         assert_eq!(
             TABLE.len(),
-            18,
+            21,
             "new const must be added to table_matches_pub_consts"
         );
     }

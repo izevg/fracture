@@ -454,7 +454,8 @@ pub fn build_android_session_spec_with_server_auto(
         .and_then(Value::as_str)
         .unwrap_or("info")
         .to_string();
-    let active_outbound = first_proxy_outbound_tag(&result.config);
+    let active_outbound =
+        resolve_android_active_outbound(&result.config, input.selected_profile_tag);
     let preflight_config_json =
         serde_json::to_string(&validation_view(&result.config)).map_err(|error| {
             ProxyError::with_debug(
@@ -495,7 +496,38 @@ pub fn build_android_session_spec_with_server_auto(
 fn strip_metrics_app(config: &mut Value) {
     if let Some(object) = config.as_object_mut() {
         object.remove("metrics");
+        // Without the metrics endpoint, burstObservatory results cannot be read on
+        // Android. Keep it only when a routing balancer needs observatory decisions.
+        let has_balancers = object
+            .get("routing")
+            .and_then(|routing| routing.get("balancers"))
+            .and_then(Value::as_array)
+            .is_some_and(|balancers| !balancers.is_empty());
+        if !has_balancers {
+            object.remove("burstObservatory");
+        }
     }
+}
+
+fn resolve_android_active_outbound(config: &Value, selected_tag: Option<&str>) -> Option<String> {
+    if let Some(tag) = selected_tag {
+        let matches_proxy = config
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .is_some_and(|outbounds| {
+                outbounds.iter().any(|outbound| {
+                    outbound.get("tag").and_then(Value::as_str) == Some(tag)
+                        && !matches!(
+                            outbound.get("protocol").and_then(Value::as_str),
+                            Some("freedom" | "blackhole" | "dns")
+                        )
+                })
+            });
+        if matches_proxy {
+            return Some(tag.to_string());
+        }
+    }
+    first_proxy_outbound_tag(config)
 }
 
 /// Config safe to hand to `xray run -test`: tun inbounds removed.

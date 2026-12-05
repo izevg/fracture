@@ -3,5 +3,33 @@ import type { MetricsSource } from "./MetricsSource";
 
 /**
  * Point-in-time runtime metrics exposed to the UI via IPC.
+ *
+ * Throughput rates `rx_bps` and `tx_bps` are in **bytes/second** (kept under their
+ * original wire field names for backward compatibility; UI converts `bytes/s * 8` for
+ * bitrates).
  */
-export type RuntimeMetricsSnapshot =  { ping_ms?: number | null, rx_bytes_total: number, tx_bytes_total: number, rx_bps?: number | null, tx_bps?: number | null, sampled_at: number, source: MetricsSource, stale: boolean, };
+export type RuntimeMetricsSnapshot =  { ping_ms?: number | null,
+/**
+ * Unix epoch milliseconds when `ping_ms` was last freshly measured.
+ */
+ping_sampled_at?: number | null, rx_bytes_total: number, tx_bytes_total: number,
+/**
+ * Download rate in bytes/second.
+ */
+rx_bps?: number | null,
+/**
+ * Upload rate in bytes/second.
+ */
+tx_bps?: number | null, sampled_at: number, source: MetricsSource, stale: boolean,
+/**
+ * Unix epoch milliseconds when the current active session connected.
+ */
+connected_since?: number | null,
+/**
+ * Unique identifier for the current connection/telemetry session.
+ */
+session_id?: string | null,
+/**
+ * Monotonic sample counter within `session_id`.
+ */
+seq?: number | null, };

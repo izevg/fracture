@@ -114,7 +114,7 @@ export const NeoConnectionToggle = React.forwardRef<
             aria-hidden
             className={cn(
               ringCenter,
-              "border border-dashed border-outline-variant/50 opacity-30 neo-spin-ring",
+              "border border-dashed border-outline-variant/50 opacity-30",
               dims.innerRing,
               isActive && "border-primary-fixed/40 opacity-50",
               isConnecting &&
@@ -156,8 +156,8 @@ export const NeoConnectionToggle = React.forwardRef<
             aria-busy={isConnecting}
             aria-label={label}
             className={cn(
-              "neo-glass-panel neo-active-press neo-focus-ring relative z-10 flex cursor-pointer items-center justify-center rounded-full border transition-all duration-300 ease-out",
-              "hover:scale-105",
+              "neo-glass-panel neo-active-press neo-focus-ring relative z-10 flex cursor-pointer items-center justify-center rounded-full border transition-[transform,opacity,border-color,background-color,color] duration-200 ease-out",
+              "hover:scale-[1.03]",
               dims.button,
               isActive &&
                 "border-primary-fixed bg-primary-container/10 text-primary-fixed neo-connected-glow neo-animate-pulse-glow neo-hover-glow",
@@ -170,7 +170,7 @@ export const NeoConnectionToggle = React.forwardRef<
                 "border-outline-variant/30 text-on-surface-variant hover:border-outline-variant/50 hover:text-on-surface",
               size === "lg" &&
                 isActive &&
-                "neo-scanline neo-hover-glow-emphasis bg-surface-container",
+                "neo-hover-glow-emphasis bg-surface-container",
               disabled && "pointer-events-none opacity-50",
             )}
           >

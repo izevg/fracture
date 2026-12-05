@@ -27,6 +27,7 @@ pub mod export;
 pub mod profile;
 pub mod protocol;
 pub mod relay;
+pub mod relay_auth;
 pub mod state;
 pub mod telemetry;
 pub mod update;
@@ -46,6 +47,7 @@ pub use profile::features::{
 pub use profile::progress::{SubscriptionProgress, SubscriptionProgressPhase};
 pub use protocol::subscription::{SubscriptionMetadata, SubscriptionSource};
 pub use protocol::subscription_body::parse_subscription_links;
+pub use relay_auth::{VkAuthStatus, VkTurnTestResult};
 pub use state::commands::{IpcCommand, IpcResponse};
 pub use state::service_state::ServiceState;
 pub use state::status::{BuildInfo, EngineStatus, ProxyStatus, ServiceStatus, StatusSnapshot};

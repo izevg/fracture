@@ -101,7 +101,8 @@ export const NeoMetricTile = React.forwardRef<HTMLDivElement, NeoMetricTileProps
   ) => {
     const freshnessLabel = metricFreshnessTitle(freshness);
     const resolvedTitle = title ?? freshnessLabel;
-    const ariaLabel = `${label}: ${value}${unit ? ` ${unit}` : ""}. ${freshnessLabel}`;
+    const showUnit = Boolean(unit) && value !== "—";
+    const ariaLabel = `${label}: ${value}${showUnit ? ` ${unit}` : ""}. ${freshnessLabel}`;
 
     return (
       <div
@@ -120,7 +121,7 @@ export const NeoMetricTile = React.forwardRef<HTMLDivElement, NeoMetricTileProps
         <span className={cn(labelVariants({ variant, freshness }))}>{label}</span>
         <div className="flex items-baseline gap-1">
           <span className={cn(valueVariants({ variant, freshness }))}>{value}</span>
-          {unit ? (
+          {showUnit ? (
             <span className="font-label-caps text-[8px] uppercase tracking-widest text-outline">
               {unit}
             </span>

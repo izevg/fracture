@@ -1,203 +1,115 @@
-import { TunnelSettingsPanel } from "@/features/connection";
-import { TransportTuningPanel, UpdatePanel, VersionRow } from "@/features/settings";
-import { NeoButton, NeoMetricTile, NeoPanel, NeoScreenFrame } from "@/design-system/neo";
-import { NeoTelemetryCharts, NeoTerminal } from "@/features/telemetry";
+import { ExternalLink, Shield, Terminal } from "lucide-react";
+import { toast } from "sonner";
+
+import { NeoBadge, NeoButton, NeoPanel, NeoScreenFrame } from "@/design-system/neo";
+import { isModeSupported, TunnelSettingsPanel } from "@/features/connection";
+import { BypassAdaptersSection } from "@/features/settings";
+import { NeoTerminal, useLogStream, useMetricsStream, useTransportPaths } from "@/features/telemetry";
+import { DesktopUpdateControls } from "@/platforms/desktop/screens/maintenance/DesktopUpdateControls";
 import type { DesktopAppState } from "@/platforms/desktop/useDesktopApp";
-import { useLogStream } from "@/features/telemetry";
-import { useMetricsStream } from "@/features/telemetry";
 import { isTelemetryActive } from "@/shared/connection/phase";
-import { formatBitrateValue, formatPingValue, logsEmptyHint } from "@/shared/format/metric";
+import { logsEmptyHint } from "@/shared/format/metric";
 import { hasTunnelSettingsErrors } from "@/shared/validation/validation";
-import { getTuningPresetStates } from "@/features/profile";
 import type { DesktopUpdate } from "@/types";
 
-type Props = Pick<
-  DesktopAppState,
-  | "tuningDraft"
-  | "setTuningDraft"
-  | "tunnelDraft"
-  | "setTunnelDraft"
-  | "tunnelErrors"
-  | "handleSaveTunnel"
-  | "busy"
-  | "baselineConfig"
-  | "snapshot"
-  | "handleSaveTuning"
-  | "openLogs"
-  | "isConnected"
-  | "connectionPhase"
-  | "appBuild"
-  | "macosServiceFreshness"
-> & { automaticUpdate?: Extract<DesktopUpdate, { status: "available" }> | null };
+type Props = Pick<DesktopAppState,
+  | "appBuild" | "busy" | "connectionBusy" | "connectionPhase" | "connectionMode" | "modeSwitching"
+  | "pendingConnectionMode" | "requestConnectionMode" | "supportedModes" | "snapshot" | "selectedProfileTag"
+  | "setActiveScreen" | "isMac" | "isWin" | "openMacosLoginItems" | "openWindowsServices"
+  | "openLogs" | "tunnelDraft" | "setTunnelDraft" | "tunnelErrors" | "handleSaveTunnel"
+> & {
+  automaticUpdate?: Extract<DesktopUpdate, { status: "available" }> | null;
+  onOpenUpdate?: (offer: Extract<DesktopUpdate, { status: "available" }>) => void;
+};
 
-export function DesktopAdvancedScreen({
-  tuningDraft,
-  setTuningDraft,
-  tunnelDraft,
-  setTunnelDraft,
-  tunnelErrors,
-  handleSaveTunnel,
-  busy,
-  baselineConfig,
-  snapshot,
-  handleSaveTuning,
-  openLogs,
-  isConnected,
-  connectionPhase,
-  appBuild,
-  macosServiceFreshness,
-  automaticUpdate = null,
-}: Props) {
-  const logStream = useLogStream({ platform: "desktop", enabled: true });
-  const metrics = useMetricsStream({ platform: "desktop", connected: isTelemetryActive(connectionPhase) });
-  const logEmptyMessage = logsEmptyHint({
-    connected: isConnected,
-    hasLogError: Boolean(logStream.error),
-    hasEvents: logStream.events.length > 0,
+export function DesktopAdvancedScreen({ automaticUpdate, onOpenUpdate, ...app }: Props) {
+  const logs = useLogStream({ platform: "desktop" });
+  const connected = isTelemetryActive(app.connectionPhase);
+  const metrics = useMetricsStream({
+    platform: "desktop", connected,
+    sessionKey: `${app.selectedProfileTag ?? ""}|${app.snapshot?.mode ?? app.connectionMode}`,
   });
-  const tuningCapabilities =
-    baselineConfig?.subscription_metadata?.capabilities ?? null;
-  const selectedTuningPreset = getTuningPresetStates(tuningCapabilities).find(
-    (preset) => preset.value === tuningDraft.profile,
-  );
-  const tuningSaveDisabled =
-    busy || Boolean(selectedTuningPreset && !selectedTuningPreset.available);
+  const paths = useTransportPaths({
+    platform: "desktop", enabled: Boolean(app.selectedProfileTag), allowRelayFallback: app.connectionMode === "proxy",
+    refreshKey: `${app.selectedProfileTag}|${app.connectionMode}`,
+  });
+  const webRtcReady = Boolean(paths.snapshot?.paths.some((path) => path.kind === "telemost_sfu"
+    && (path.availability === "ready" || path.availability === "consent_required")));
+  const locked = app.busy || app.connectionBusy || app.modeSwitching || app.pendingConnectionMode !== null;
+
+  const run = async (action: () => Promise<void>, message: string) => {
+    try {
+      await action();
+    } catch (error) {
+      console.warn("[fracture] desktop settings action failed", error);
+      toast.error(message);
+    }
+  };
 
   return (
-    <NeoScreenFrame title="Расширенные настройки">
-      <p className="mb-2 font-body-md text-body-md text-on-surface-variant">
-        Транспорт и диагностика — для опытных пользователей. Основные действия на экране
-        Подключение.
-      </p>
-      <div className="flex w-full flex-col gap-grid-gutter lg:grid lg:grid-cols-12 lg:gap-grid-gutter">
-        <div className="flex flex-col gap-grid-gutter lg:col-span-8">
-        <NeoPanel elevated className="overflow-visible p-4 md:p-6">
-          <TransportTuningPanel
-            tuning={tuningDraft}
-            onChange={setTuningDraft}
-            busy={busy}
-            hasSubscription={Boolean(baselineConfig?.subscription_source)}
-            capabilities={baselineConfig?.subscription_metadata?.capabilities ?? null}
-          />
-        </NeoPanel>
-
-        <div className="flex flex-wrap gap-2">
-          <NeoButton disabled={tuningSaveDisabled} onClick={() => void handleSaveTuning()}>
-            Сохранить транспортную настройку
-          </NeoButton>
-        </div>
-
-        <NeoPanel className="p-4 md:p-6">
-          <h2 className="mb-1 font-display text-headline-lg-mobile text-on-surface">
-            Настройки туннеля
-          </h2>
-          <p className="mb-4 text-sm text-on-surface-variant">
-            Применяются в режиме «Туннель». Изменения вступают в силу при следующем подключении.
-          </p>
-          <TunnelSettingsPanel
-            value={tunnelDraft}
-            errors={tunnelErrors}
-            onChange={setTunnelDraft}
-            disabled={busy}
-          />
-          <NeoButton
-            className="mt-4"
-            disabled={busy || hasTunnelSettingsErrors(tunnelErrors)}
-            onClick={() => void handleSaveTunnel()}
-          >
-            Сохранить настройки туннеля
-          </NeoButton>
-        </NeoPanel>
-
-        <NeoPanel className="p-4 md:p-6">
-          <h2 className="mb-4 font-display text-headline-lg-mobile text-on-surface">
-            Пути и логи
-          </h2>
-          <dl className="space-y-3 font-code-sm text-code-sm">
-            <VersionRow
-              appBuild={appBuild ?? macosServiceFreshness?.app_build ?? null}
-              serviceBuild={
-                macosServiceFreshness?.service_build ?? snapshot?.service.build ?? null
-              }
-            />
-            <div>
-              <dt className="text-on-surface-variant">Конфиг Xray</dt>
-              <dd>
-                <code className="text-xs text-on-surface">
-                  {baselineConfig?.xray_config_path ?? "—"}
-                </code>
-              </dd>
+    <NeoScreenFrame data-screen="desktop-settings" title="Настройки и диагностика" mainClassName="@container">
+      <div className="grid min-w-0 flex-1 items-stretch gap-4 @min-[520px]:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
+        <div className="grid min-w-0 content-start gap-4">
+          <BypassAdaptersSection variant="desktop" webRtcReady={webRtcReady} />
+          <NeoPanel className="grid gap-4 p-4">
+            <h2 className="font-display text-lg">Система и туннель</h2>
+            <div className="flex flex-wrap gap-2" aria-label="Системный режим">
+              <NeoButton variant={app.connectionMode === "proxy" ? "primary" : "secondary"} aria-pressed={app.connectionMode === "proxy"}
+                disabled={locked || !isModeSupported(app.supportedModes, "proxy")}
+                onClick={() => void app.requestConnectionMode("proxy")}>Системный прокси</NeoButton>
+              <NeoButton variant={app.connectionMode === "tunnel" ? "primary" : "secondary"} aria-pressed={app.connectionMode === "tunnel"}
+                disabled={locked || !isModeSupported(app.supportedModes, "tunnel")}
+                onClick={() => void app.requestConnectionMode("tunnel")}>TUN-туннель</NeoButton>
             </div>
-            <div>
-              <dt className="text-on-surface-variant">Бинарник Xray</dt>
-              <dd>
-                <code className="text-xs text-on-surface">
-                  {snapshot?.engine.xray_bin ?? "—"}
-                </code>
-              </dd>
+            {app.connectionMode === "tunnel" && (
+              <details className="border-t border-outline-variant/35">
+                <summary className="neo-focus-ring min-h-11 cursor-pointer content-center text-sm">DNS и MTU</summary>
+                <TunnelSettingsPanel value={app.tunnelDraft} errors={app.tunnelErrors} onChange={app.setTunnelDraft} disabled={locked} />
+                <NeoButton className="mt-3" disabled={locked || hasTunnelSettingsErrors(app.tunnelErrors)}
+                  onClick={() => void app.handleSaveTunnel()}>Сохранить настройки туннеля</NeoButton>
+              </details>
+            )}
+            <div className="grid divide-y divide-outline-variant/35">
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <span className="text-sm">Kill Switch (Firewall)</span><NeoBadge>Недоступен</NeoBadge>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <span className="text-sm">Автозапуск</span>
+                {app.isMac || app.isWin ? (
+                  <NeoButton variant="ghost" className="text-tertiary-fixed"
+                    onClick={() => void run(app.isMac ? app.openMacosLoginItems : app.openWindowsServices, "Не удалось открыть системные настройки.")}>
+                    Системные настройки <ExternalLink aria-hidden className="size-4" />
+                  </NeoButton>
+                ) : <NeoBadge>Настраивается в ОС</NeoBadge>}
+              </div>
             </div>
-          </dl>
-          <NeoButton
-            variant="secondary"
-            disabled={busy}
-            className="mt-4"
-            onClick={() => void openLogs().catch(() => undefined)}
-          >
-            Открыть папку логов
-          </NeoButton>
-        </NeoPanel>
-        <UpdatePanel automaticOffer={automaticUpdate} />
-        </div>
-
-        <div className="flex flex-col gap-grid-gutter lg:col-span-4">
-          <NeoPanel className="p-4">
-            <h2 className="mb-3 font-label-caps text-label-caps uppercase tracking-widest text-on-surface-variant">
-              Телеметрия
-            </h2>
-            <div className="grid grid-cols-3 gap-2">
-              <NeoMetricTile
-                label="PING"
-                value={formatPingValue(metrics.snapshot?.ping_ms)}
-                unit="мс"
-                freshness={metrics.freshness}
-              />
-              <NeoMetricTile
-                label="RX"
-                value={formatBitrateValue(metrics.snapshot?.rx_bps)}
-                unit="Mbps"
-                variant="cyan"
-                freshness={metrics.freshness}
-              />
-              <NeoMetricTile
-                label="TX"
-                value={formatBitrateValue(metrics.snapshot?.tx_bps)}
-                unit="Mbps"
-                variant="secondary"
-                freshness={metrics.freshness}
-              />
-            </div>
-            <NeoTelemetryCharts
-              className="mt-4"
-              history={metrics.history}
-              freshness={metrics.freshness}
-            />
+            <NeoButton variant="secondary" className="justify-self-start" onClick={() => app.setActiveScreen("permissions")}>
+              <Shield aria-hidden className="size-4" /> Права и защита
+            </NeoButton>
           </NeoPanel>
-
-          <NeoTerminal
-            className="h-96"
-            header="XRAY_LOG_STREAM"
-            events={logStream.events}
-            toolbar="full"
-            autoScroll
-            autoScrollLocked={logStream.autoScrollLocked}
-            onAutoScrollLockedChange={logStream.setAutoScrollLocked}
-            onCopySanitized={() => logStream.copySanitizedLines()}
-            showCursor
-            cursorPulse
-            animateLines
-            emptyMessage={logEmptyMessage}
-          />
+          <DesktopUpdateControls version={app.appBuild?.version} offer={automaticUpdate}
+            onOpenUpdate={onOpenUpdate} onWhatsNew={() => app.setActiveScreen("whats-new")} />
+          <NeoPanel className="grid gap-2 p-4">
+            <h2 className="font-display text-lg">Диагностика</h2>
+            <div className="flex flex-wrap gap-2">
+              <NeoButton variant="secondary" onClick={() => void run(app.openLogs, "Не удалось открыть папку логов.")}>
+                <Terminal aria-hidden className="size-4" /> Открыть папку логов
+              </NeoButton>
+              <NeoButton variant="ghost" disabled={!logs.events.length} onClick={() => void run(async () => {
+                await logs.copySanitizedLines();
+                toast.success("Диагностика скопирована");
+              }, "Не удалось скопировать диагностику.")}>Копировать диагностику</NeoButton>
+            </div>
+          </NeoPanel>
         </div>
+        <NeoTerminal
+          className="sticky top-0 h-[min(720px,calc(100dvh-150px))] min-h-[360px] min-w-0"
+          events={logs.events} header="XRAY_LOG_STREAM" toolbar="full" showLevelPrefix autoScroll
+          autoScrollLocked={logs.autoScrollLocked} onAutoScrollLockedChange={logs.setAutoScrollLocked}
+          onCopySanitized={logs.copySanitizedLines}
+          sessionId={metrics.snapshot?.session_id} sessionStartedAtMs={metrics.snapshot?.connected_since}
+          emptyMessage={logsEmptyHint({ connected, hasLogError: Boolean(logs.error), hasEvents: logs.events.length > 0 }) ?? undefined}
+        />
       </div>
     </NeoScreenFrame>
   );

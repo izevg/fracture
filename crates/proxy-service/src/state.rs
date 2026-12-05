@@ -266,7 +266,11 @@ impl InnerState {
         dns_backend: TunnelDnsBackend,
     ) -> Self {
         let xray_config_path = ensure_xray_config_path(&mut config, &config_path);
-        let xray_error_log_path = default_log_dir().join("xray-error.log");
+        let log_dir = std::env::var_os("FRACTURE_LOG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_log_dir);
+        let xray_error_log_path = log_dir.join("xray-error.log");
 
         let proxy_adapter: Arc<dyn SystemProxyAdapter> = Arc::from(proxy_os::create_adapter(
             config.managed_network_services.clone(),

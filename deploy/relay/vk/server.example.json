@@ -32,7 +32,7 @@
           "uuid": "<dedicated-turnable-user-uuid>",
           "allowed_routes": ["xray-inbound"],
           "type": "relay",
-          "peers": 1
+          "peers": 8
         }
       ]
     }

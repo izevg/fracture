@@ -269,6 +269,34 @@ object VpnStatusStore {
         }
     }
 
+    /** Reserve an OFF sequence for the installer without overriding a newer user command. */
+    internal fun suspendForUpdate(expectedSeq: Long): Boolean = runOnPersistExecutor(false, awaitCommit = true) {
+        val prefs = sharedPreferences() ?: return@runOnPersistExecutor false
+        if (prefs.getLong(KEY_DESIRE_SEQ, 0L) != expectedSeq) return@runOnPersistExecutor false
+        revokeRecoveryBeforeClearing(prefs)
+        prefs.edit()
+            .remove(KEY_SPEC_PATH)
+            .putBoolean(KEY_USER_WANTS_VPN, false)
+            .putLong(KEY_DESIRE_SEQ, expectedSeq + 1)
+            .remove(KEY_RELAY_RECOVERY_GRANT)
+            .commit()
+    }
+
+    internal fun restoreAfterUpdate(expectedSeq: Long, specPath: String): Boolean =
+        runOnPersistExecutor(false, awaitCommit = true) {
+            val prefs = sharedPreferences() ?: return@runOnPersistExecutor false
+            if (prefs.getLong(KEY_DESIRE_SEQ, 0L) != expectedSeq ||
+                prefs.getBoolean(KEY_USER_WANTS_VPN, false)
+            ) {
+                return@runOnPersistExecutor false
+            }
+            prefs.edit()
+                .putString(KEY_SPEC_PATH, specPath)
+                .putBoolean(KEY_USER_WANTS_VPN, true)
+                .putLong(KEY_DESIRE_SEQ, expectedSeq + 1)
+                .commit()
+        }
+
     /**
      * Service give-up (retry cap, timeout, revoke, fatal start error): clears desire
      * only if no newer user intent was persisted since [seq]. Does not bump the seq.

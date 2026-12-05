@@ -1,12 +1,19 @@
+import { DIRECT_PATH_LABEL, ICE_SIGNALING_LABEL, WEBRTC_SIGNALING_LABEL } from "@/shared/constants";
 import {
   getDesktopFixture,
   resolveMockScenario,
   type MockScenario,
 } from "@/shared/ipc/fixtures/desktop";
 import { getMobileFixture } from "@/shared/ipc/fixtures/mobile";
-import type { DesktopUpdate } from "@/types";
 import type {
   AndroidConfigPreview,
+  DesktopPermissionsStatus,
+  DesktopUpdate,
+  MacosSettingsPane,
+  TvPairingMode,
+  TvPairingReceivedPayload,
+  TvPairingSession,
+  UpdateProgressEvent,
   AndroidPermissionStatus,
   AndroidSettingsAction,
   DeviceProfile,
@@ -39,7 +46,10 @@ import type {
   SubscriptionMetadata,
   SubscriptionProgress,
   SubscriptionResult,
+  TransportPathsSnapshot,
   TransportTuningConfig,
+  VkAuthStatus,
+  VkTurnTestResult,
   XrayConfigPreviewView,
 } from "@/types";
 
@@ -59,6 +69,8 @@ type MockEventMap = {
   permissionStatusChanged: AndroidPermissionStatus;
   "settings-window-visibility": SettingsWindowVisibilityPayload;
   "system-did-wake": void;
+  "tv-pairing-received": TvPairingReceivedPayload;
+  "desktop-update-progress": UpdateProgressEvent;
 };
 
 type Handler<T> = (payload: T) => void;
@@ -97,6 +109,8 @@ const listeners: {
   permissionStatusChanged: new Set(),
   "settings-window-visibility": new Set(),
   "system-did-wake": new Set(),
+  "tv-pairing-received": new Set(),
+  "desktop-update-progress": new Set(),
 };
 
 let state: MockState | null = null;
@@ -490,7 +504,7 @@ function buildState(scenario: MockScenario = readScenarioFromUrl()): MockState {
       usePersist && persisted?.mobileOnboarding
         ? persisted.mobileOnboarding
         : mobile.onboarding,
-    permissionStatus: mobile.permissionStatus,
+    permissionStatus: { installer_source: "sideload", can_install_packages: false, ...mobile.permissionStatus },
     vpnStatus: mobile.vpnStatus,
     storedAndroid:
       usePersist && persisted?.storedAndroid !== undefined
@@ -513,39 +527,36 @@ function stopMockMetricsPump(): void {
   }
 }
 
+let mockConnectedSinceMs = Date.now() - 180_000;
+let mockLastComparedAt: number | null = null;
+
 function startMockMetricsPump(): void {
   if (metricsPumpId != null) {
     return;
   }
+  mockConnectedSinceMs = Date.now();
   metricsPumpId = setInterval(() => {
-    metricsSeq += 1;
-    emitMockEvent("vpnMetricsSample", {
-      ping_ms: 20 + (metricsSeq % 15),
-      rx_bytes_total: metricsSeq * 1_500,
-      tx_bytes_total: metricsSeq * 800,
-      rx_bps: 1_200 + metricsSeq * 10,
-      tx_bps: 600 + metricsSeq * 5,
-      sampled_at: Date.now(),
-      source: "xray_stats",
-      stale: false,
-      session_id: mockSessionId,
-      seq: metricsSeq,
-    });
+    emitMockEvent("vpnMetricsSample", liveMetrics(Date.now(), "process_counters"));
   }, 1_000);
 }
 
 /** Test helper: reset in-memory mock + optional scenario. */
 export function __resetMockState(scenario?: MockScenario): void {
   mockDesktopUpdateInstalled = false;
+  mockUpdateAttempt = null;
+  mockTvPairing = null;
   mockAutomaticUpdateChecks = false;
   stopMockMetricsPump();
   metricsSeq = 0;
   statusSeq = 0;
   vpnSeq = 0;
   mockSessionId = "mock-session";
+  mockConnectedSinceMs = Date.now() - 180_000;
+  mockLastComparedAt = null;
   reconnectingBlip = false;
   mockConnectFailure = null;
   mockAllowRelayFallback = false;
+  mockVkAuthStatus = { connected: false };
   mockVpnConsent = "granted";
   mockVpnDialogShown = 0;
   mockSupportedModes = ["proxy", "tunnel"];
@@ -600,32 +611,120 @@ function emptyLogs(): LogTailResponse {
 
 function emptyMetrics(): AndroidVpnMetricsSample {
   return {
-    ping_ms: 42,
+    ping_ms: null,
+    ping_sampled_at: null,
     rx_bytes_total: 0,
     tx_bytes_total: 0,
-    rx_bps: 0,
-    tx_bps: 0,
-    sampled_at: Date.now(),
+    rx_bps: null,
+    tx_bps: null,
+    sampled_at: 0,
     source: "unavailable",
-    stale: false,
+    stale: true,
+    connected_since: null,
     session_id: mockSessionId,
     seq: metricsSeq,
   };
 }
 
-function liveMetrics(): AndroidVpnMetricsSample {
+function liveMetrics(
+  sampledAt = Date.now(),
+  source: "xray_stats" | "process_counters" = "xray_stats",
+): AndroidVpnMetricsSample {
   metricsSeq += 1;
+  const rxBytesPerSec = 2_400_000 + ((metricsSeq * 310_000) % 2_600_000);
+  const txBytesPerSec = 420_000 + ((metricsSeq * 140_000) % 680_000);
   return {
-    ping_ms: 20 + (metricsSeq % 15),
-    rx_bytes_total: metricsSeq * 1_500,
-    tx_bytes_total: metricsSeq * 800,
-    rx_bps: 1_200 + metricsSeq * 10,
-    tx_bps: 600 + metricsSeq * 5,
-    sampled_at: Date.now(),
-    source: "xray_stats",
+    ping_ms: 28 + (metricsSeq % 18),
+    ping_sampled_at: sampledAt,
+    rx_bytes_total: metricsSeq * 2_850_000,
+    tx_bytes_total: metricsSeq * 540_000,
+    rx_bps: rxBytesPerSec,
+    tx_bps: txBytesPerSec,
+    sampled_at: sampledAt,
+    source,
     stale: false,
+    connected_since: mockConnectedSinceMs,
     session_id: mockSessionId,
     seq: metricsSeq,
+  };
+}
+
+function buildMockTransportPaths(
+  connected: boolean,
+  allowRelayFallback?: boolean,
+  compared = false,
+): TransportPathsSnapshot {
+  const allowed = allowRelayFallback ?? mockAllowRelayFallback;
+  const now = Date.now();
+  const measuredAt = compared ? now : mockLastComparedAt;
+  const hasMeasurements = measuredAt != null;
+  if (compared) {
+    mockLastComparedAt = now;
+  }
+
+  return {
+    relay_fallback_allowed: allowed,
+    active_path_id: connected ? "direct" : null,
+    active_kind: connected ? "direct" : null,
+    comparing: false,
+    last_compared_at: measuredAt,
+    recommended_path_id: hasMeasurements ? "direct" : null,
+    paths: [
+      {
+        id: "direct",
+        kind: "direct",
+        label: DIRECT_PATH_LABEL,
+        availability: "ready",
+        active: connected,
+        state: hasMeasurements ? "reachable" : "untested",
+        prepare_ms: null,
+        ping_ms: hasMeasurements ? 34 : null,
+        download_bps: hasMeasurements ? 4_600_000 : null,
+        bulk_bytes: hasMeasurements ? 262_144 : null,
+        bulk_elapsed_ms: hasMeasurements ? 57 : null,
+        targets_ok: hasMeasurements ? 4 : 0,
+        targets_total: hasMeasurements ? 4 : 0,
+        measured_at: measuredAt,
+        expires_at: null,
+        error_code: null,
+      },
+      {
+        id: "ice-signaling-1",
+        kind: "vk_turn",
+        label: ICE_SIGNALING_LABEL,
+        availability: allowed ? "ready" : "consent_required",
+        active: false,
+        state: hasMeasurements && allowed ? "reachable" : "untested",
+        prepare_ms: hasMeasurements && allowed ? 1_420 : null,
+        ping_ms: hasMeasurements && allowed ? 78 : null,
+        download_bps: hasMeasurements && allowed ? 1_850_000 : null,
+        bulk_bytes: hasMeasurements && allowed ? 262_144 : null,
+        bulk_elapsed_ms: hasMeasurements && allowed ? 142 : null,
+        targets_ok: hasMeasurements && allowed ? 4 : 0,
+        targets_total: hasMeasurements && allowed ? 4 : 0,
+        measured_at: allowed ? measuredAt : null,
+        expires_at: Math.floor(now / 1_000) + 3_600,
+        error_code: null,
+      },
+      {
+        id: "webrtc-signaling-1",
+        kind: "telemost_sfu",
+        label: WEBRTC_SIGNALING_LABEL,
+        availability: allowed ? "ready" : "consent_required",
+        active: false,
+        state: hasMeasurements && allowed ? "reachable" : "untested",
+        prepare_ms: hasMeasurements && allowed ? 4_850 : null,
+        ping_ms: hasMeasurements && allowed ? 148 : null,
+        download_bps: hasMeasurements && allowed ? 920_000 : null,
+        bulk_bytes: hasMeasurements && allowed ? 262_144 : null,
+        bulk_elapsed_ms: hasMeasurements && allowed ? 285 : null,
+        targets_ok: hasMeasurements && allowed ? 3 : 0,
+        targets_total: hasMeasurements && allowed ? 3 : 0,
+        measured_at: allowed ? measuredAt : null,
+        expires_at: Math.floor(now / 1_000) + 3_600,
+        error_code: null,
+      },
+    ],
   };
 }
 
@@ -695,10 +794,13 @@ function openedTargetFor(action: AndroidSettingsAction): OpenSettingsTarget {
     case "request_notifications_permission":
       return "app_notifications";
     case "battery_optimization_request":
-    case "battery_optimization_settings":
       return "battery_request";
+    case "battery_optimization_settings":
+      return "battery_settings";
     case "vpn_settings":
       return "vpn_settings";
+    case "install_unknown_apps":
+      return "install_unknown_apps";
     case "app_details":
     case "manual":
       return "app_details";
@@ -710,10 +812,13 @@ export async function openAndroidSettings(
 ): Promise<OpenSettingsResult> {
   const current = ensureState();
   // Simulate Activity.onResume after returning from Settings.
+  await transitionDelay(PREPARE_MS);
+  if (current !== ensureState()) return { opened: "none", fallback_used: false };
   current.permissionStatus = {
     ...current.permissionStatus,
-    notifications_enabled: true,
-    battery_optimization_ignored: true,
+    ...(action === "install_unknown_apps"
+      ? { can_install_packages: true }
+      : { notifications_enabled: true, battery_optimization_ignored: true }),
   };
   emitMockEvent("permissionStatusChanged", current.permissionStatus);
   return { opened: openedTargetFor(action), fallback_used: false };
@@ -959,7 +1064,10 @@ function mockTunnelStatus(): TunnelStatus {
   };
 }
 
-export async function connect(): Promise<void> {
+export async function connect(
+  _allowRelayFallback?: boolean,
+  _preferredBindingId?: string | null,
+): Promise<void> {
   // Mirrors Connect{mode:None}: the service starts the saved mode and never rewrites it.
   // A typed failure leaves status untouched (nothing started).
   if (mockConnectFailure) {
@@ -1164,15 +1272,46 @@ export async function getMetrics(): Promise<RuntimeMetricsSnapshot> {
     current.status.snapshot.engine.listening ||
     current.status.recovery_hint === "recovering"
   ) {
-    return liveMetrics();
+    return liveMetrics(Date.now(), "xray_stats");
   }
   return emptyMetrics();
+}
+
+export async function getMetricsHistory(): Promise<RuntimeMetricsSnapshot[]> {
+  const current = ensureState();
+  if (
+    !current.status.snapshot.engine.listening &&
+    current.status.recovery_hint !== "recovering"
+  ) {
+    return [];
+  }
+  const now = Date.now();
+  return [
+    liveMetrics(now - 9_000, "xray_stats"),
+    liveMetrics(now - 6_000, "xray_stats"),
+    liveMetrics(now - 3_000, "xray_stats"),
+    liveMetrics(now, "xray_stats"),
+  ];
+}
+
+export async function getTransportPaths(
+  allowRelayFallback?: boolean,
+): Promise<TransportPathsSnapshot> {
+  const connected = ensureState().status.snapshot.engine.listening;
+  return buildMockTransportPaths(connected, allowRelayFallback, false);
+}
+
+export async function compareTransportPaths(
+  allowRelayFallback?: boolean,
+): Promise<TransportPathsSnapshot> {
+  const connected = ensureState().status.snapshot.engine.listening;
+  return buildMockTransportPaths(connected, allowRelayFallback, true);
 }
 
 export async function getAndroidVpnMetrics(): Promise<RuntimeMetricsSnapshot> {
   const state = ensureState().vpnStatus.state;
   if (state === "connected" || state === "reconnecting") {
-    return liveMetrics();
+    return liveMetrics(Date.now(), "process_counters");
   }
   return emptyMetrics();
 }
@@ -1184,7 +1323,33 @@ export async function getAndroidVpnMetricsHistory(): Promise<
   if (state !== "connected" && state !== "reconnecting") {
     return [];
   }
-  return [liveMetrics(), liveMetrics(), liveMetrics()];
+  const now = Date.now();
+  return [
+    liveMetrics(now - 2_000, "process_counters"),
+    liveMetrics(now - 1_000, "process_counters"),
+    liveMetrics(now, "process_counters"),
+  ];
+}
+
+export async function getAndroidTransportPaths(
+  allowRelayFallback?: boolean,
+): Promise<TransportPathsSnapshot> {
+  const state = ensureState().vpnStatus.state;
+  const connected = state === "connected" || state === "reconnecting";
+  return buildMockTransportPaths(connected, allowRelayFallback, false);
+}
+
+export async function compareAndroidTransportPaths(
+  allowRelayFallback?: boolean,
+): Promise<TransportPathsSnapshot> {
+  const state = ensureState().vpnStatus.state;
+  const connected = state === "connected" || state === "reconnecting";
+  if (connected) {
+    throw new Error(
+      "Отключите VPN перед сравнением путей на Android (ядро Xray работает в одном экземпляре)",
+    );
+  }
+  return buildMockTransportPaths(false, allowRelayFallback, true);
 }
 
 export interface MockMacosServiceKnobs {
@@ -1328,12 +1493,17 @@ export function isTauriRuntime(): boolean {
 installMockDebugApi();
 
 let mockDesktopUpdateInstalled = false;
+let mockUpdateAttempt: object | null = null;
+let mockTvPairing: TvPairingSession | null = null;
+const mockDownloadSize = 48_200_000;
 
 export async function checkDesktopUpdate(): Promise<DesktopUpdate> {
   return mockDesktopUpdateInstalled ? { status: "up_to_date" } : {
     status: "available",
     version: "2.0.0",
-    notes: "Улучшена стабильность соединения.",
+    notes: "### Added\n- Сравнение путей подключения.\n\n### Improved\n- Улучшена стабильность соединения.\n\n### Fixed\n- Восстановление подключения после сна.",
+    download_size_bytes: mockDownloadSize,
+    installer_source: ensureState().surface === "mobile" ? "sideload" : null,
     can_install: true,
     staged: false,
   };
@@ -1343,8 +1513,34 @@ export async function installDesktopUpdate(version: string): Promise<void> {
   if (version !== "2.0.0" || mockDesktopUpdateInstalled) {
     throw "release_changed";
   }
-  await Promise.resolve();
-  mockDesktopUpdateInstalled = true;
+  if (mockUpdateAttempt) throw "busy";
+  const attempt = {};
+  mockUpdateAttempt = attempt;
+  const report = (phase: UpdateProgressEvent["phase"], percent: number) => {
+    emitMockEvent("desktop-update-progress", {
+      phase,
+      downloaded_bytes: Math.round(mockDownloadSize * percent / 100),
+      total_bytes: mockDownloadSize,
+      percent,
+    });
+  };
+
+  try {
+    for (const percent of [0, 20, 45, 70, 100]) {
+      if (mockUpdateAttempt !== attempt) return;
+      report("downloading", percent);
+      await transitionDelay(PREPARE_MS);
+    }
+    if (mockUpdateAttempt !== attempt) return;
+    report("verifying", 100);
+    await transitionDelay(CONNECTING_MS);
+    if (mockUpdateAttempt !== attempt) return;
+    report("installing", 100);
+    await transitionDelay(CONNECTING_MS);
+    if (mockUpdateAttempt === attempt) mockDesktopUpdateInstalled = true;
+  } finally {
+    if (mockUpdateAttempt === attempt) mockUpdateAttempt = null;
+  }
 }
 
 export async function openDesktopReleases(): Promise<void> {
@@ -1375,4 +1571,125 @@ export async function listenDesktopUpdateNotice(
 ): Promise<() => void> {
   desktopUpdateListeners.add(handler);
   return () => { desktopUpdateListeners.delete(handler); };
+}
+
+let mockVkAuthStatus: VkAuthStatus = { connected: false };
+
+export async function getVkAuthStatus(): Promise<VkAuthStatus> {
+  return { ...mockVkAuthStatus };
+}
+
+export async function startVkLogin(): Promise<VkAuthStatus> {
+  await transitionDelay(PREPARE_MS);
+  mockVkAuthStatus = {
+    connected: true,
+    user_id: "12345678",
+    expires_at: Math.floor(Date.now() / 1000) + 86_400,
+  };
+  return { ...mockVkAuthStatus };
+}
+
+export async function openVkAuthInBrowser(): Promise<string> {
+  return "https://oauth.vk.ru/authorize?client_id=7793118&scope=1073737727&redirect_uri=https://oauth.vk.ru/blank.html&display=page&response_type=token&revoke=1&v=5.199";
+}
+
+export async function completeVkLoginFromUrl(redirectUrl: string): Promise<VkAuthStatus> {
+  await transitionDelay(PREPARE_MS);
+  if (!redirectUrl.includes("access_token=")) {
+    throw new Error("В вставленной ссылке не найден access_token");
+  }
+  mockVkAuthStatus = {
+    connected: true,
+    user_id: "12345678",
+    expires_at: Math.floor(Date.now() / 1000) + 86_400,
+  };
+  return { ...mockVkAuthStatus };
+}
+
+export async function logoutVk(): Promise<VkAuthStatus> {
+  await transitionDelay(DISCONNECTING_MS);
+  mockVkAuthStatus = { connected: false };
+  return { ...mockVkAuthStatus };
+}
+
+export async function testVkTurnCredentials(): Promise<VkTurnTestResult> {
+  await transitionDelay(CONNECTING_MS);
+  if (!mockVkAuthStatus.connected) {
+    throw new Error("Сначала авторизуйтесь в сигнальном канале");
+  }
+  return {
+    server_count: 2,
+    primary_address: "192.0.2.10:3478",
+    ttl_secs: 3600,
+  };
+}
+
+export async function openMacosSettings(pane: MacosSettingsPane): Promise<void> {
+  await transitionDelay(PREPARE_MS);
+  if (pane === "login_items" && macosServiceKnobs.daemonStatus === "requires_approval") {
+    macosServiceKnobs = { ...macosServiceKnobs, daemonStatus: "enabled" };
+  }
+}
+
+export async function getDesktopPermissionsStatus(): Promise<DesktopPermissionsStatus> {
+  const { daemonStatus, buildScenario, installKind, stale } = macosServiceKnobs;
+  return {
+    platform: "macos",
+    service_installed: installKind !== "missing",
+    service_needs_approval: daemonStatus === "requires_approval",
+    service_version_mismatch: stale || buildScenario === "mismatch",
+    tun_capable: mockSupportedModes.includes("tunnel"),
+    kill_switch_capable: false,
+  };
+}
+
+export async function startTvPairing(mode: TvPairingMode): Promise<TvPairingSession> {
+  const lan_ip = "192.0.2.10";
+  const port = 18765;
+  const code = String(crypto.getRandomValues(new Uint32Array(1))[0] ?? 0).slice(-6).padStart(6, "0");
+  const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  mockTvPairing = {
+    pair_url: `http://${lan_ip}:${port}/pair?t=${token}`,
+    lan_ip,
+    port,
+    pairing_code: `${code.slice(0, 3)}-${code.slice(3)}`,
+    mode,
+    expires_at_unix: Math.floor(Date.now() / 1000) + 300,
+  };
+  return { ...mockTvPairing };
+}
+
+export async function stopTvPairing(): Promise<void> {
+  mockTvPairing = null;
+}
+
+export async function getTvPairingStatus(): Promise<TvPairingSession | null> {
+  if (mockTvPairing && mockTvPairing.expires_at_unix * 1000 <= Date.now()) {
+    mockTvPairing = null;
+  }
+  return mockTvPairing && { ...mockTvPairing };
+}
+
+export async function onTvPairingReceived(handler: Handler<TvPairingReceivedPayload>): Promise<UnlistenFn> {
+  return subscribe("tv-pairing-received", handler);
+}
+
+/** Simulate a phone completing the current one-time pairing session. */
+export function __receiveMockTvPairing(payload: TvPairingReceivedPayload): boolean {
+  if (
+    !mockTvPairing || mockTvPairing.mode !== payload.mode
+    || mockTvPairing.expires_at_unix * 1000 <= Date.now()
+    || (payload.mode === "vk_auth") !== (payload.payload_kind === "vk_token")
+  ) return false;
+  mockTvPairing = null;
+  emitMockEvent("tv-pairing-received", payload);
+  return true;
+}
+
+export async function onUpdateProgress(handler: Handler<UpdateProgressEvent>): Promise<UnlistenFn> {
+  return subscribe("desktop-update-progress", handler);
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  window.open(url, "_blank", "noopener,noreferrer");
 }

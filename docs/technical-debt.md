@@ -1,12 +1,10 @@
 # Technical debt
 
-## VK TURN provider validation
+## ICE Signaling Channel validation
 
-VK TURN is deferred from the Telemost release. Keep `vk_turn` out of published relay capabilities until the live acceptance checks pass. Telemost SFU and the existing direct Xray path can ship independently.
+The credential-backed channel passed authenticated local testing. Publishing its capability requires an end-to-end check with credentials authorized for the operator's fixed Xray gateway. The WebRTC Signaling Channel and Direct can be verified independently.
 
-Fracture accepts provider-issued TURN credentials and the authenticated local TURN test passed. The remaining dependency is a VK-issued TURN grant that authorizes relaying to the operator's fixed gateway. [Operator inputs](../deploy/relay/runbook/operator-inputs.md)
-
-Close this item after both macOS and Android discover the VK route through a private manifest and pass HTTPS through live VK TURN with direct access denied. Verify legacy direct connectivity before and after rolling back the staging configuration. [Relay acceptance checks](../deploy/relay/runbook/canary.md)
+On macOS and Android, verify discovery through a private manifest and independent HTTPS through the ICE Signaling Channel with the test client's Direct route disabled. Verify Direct before and after rolling back the staging configuration. [Relay acceptance checks](architecture/wl-bypass/vps.md#приёмка-и-откат)
 
 ## Public release blockers
 

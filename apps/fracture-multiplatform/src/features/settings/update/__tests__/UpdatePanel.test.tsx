@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { checkDesktopUpdate, getAutomaticUpdateChecks, installDesktopUpdate, setAutomaticUpdateChecks } from "@/shared/ipc/tauri";
+import { checkDesktopUpdate, getAutomaticUpdateChecks, installDesktopUpdate, openExternalUrl, setAutomaticUpdateChecks } from "@/shared/ipc/tauri";
 import { UpdatePanel } from "..";
 
 vi.mock("@/shared/ipc/tauri", () => ({
@@ -10,6 +10,7 @@ vi.mock("@/shared/ipc/tauri", () => ({
   getAutomaticUpdateChecks: vi.fn(),
   installDesktopUpdate: vi.fn(),
   openDesktopReleases: vi.fn(),
+  openExternalUrl: vi.fn(),
   setAutomaticUpdateChecks: vi.fn(),
 }));
 
@@ -74,6 +75,7 @@ describe("desktop updates", () => {
       "[Исправление](https://github.com/izevg/fracture/issues/12)",
       "[Недопустимый адрес](javascript:alert%281%29)",
       "[Относительный адрес](/internal)",
+      "[Незащищённый адрес](http://example.com/)",
       "",
       "![Снимок экрана](https://example.invalid/tracking.png)",
       "",
@@ -93,13 +95,16 @@ describe("desktop updates", () => {
     expect(container.querySelector("li > strong")?.textContent).toBe("соединение");
     expect(container.querySelector("code")?.textContent).toBe("Fracture");
     expect(container.querySelector("del")?.textContent).toBe("Известная ошибка");
-    const links = container.querySelectorAll("a");
+    const links = container.querySelectorAll<HTMLButtonElement>('[role="link"]');
     expect(links).toHaveLength(1);
-    expect(links[0]?.getAttribute("href")).toBe("https://github.com/izevg/fracture/issues/12");
-    expect(links[0]?.getAttribute("target")).toBe("_blank");
-    expect(links[0]?.getAttribute("rel")?.split(" ")).toEqual(["noopener", "noreferrer"]);
+    expect(links[0]?.textContent).toBe("Исправление");
+    vi.mocked(openExternalUrl).mockResolvedValue(undefined);
+    await act(async () => links[0]?.click());
+    expect(openExternalUrl).toHaveBeenCalledExactlyOnceWith("https://github.com/izevg/fracture/issues/12");
+    expect(container.querySelector("a[target]")).toBeNull();
     expect(container.textContent).toContain("Недопустимый адрес");
     expect(container.textContent).toContain("Относительный адрес");
+    expect(container.textContent).toContain("Незащищённый адрес");
     expect(container.textContent).toContain("Снимок экрана");
     expect(container.querySelector("img")).toBeNull();
     expect(container.textContent).not.toContain("<img");
@@ -145,6 +150,7 @@ describe("desktop updates", () => {
   it.each([
     { error: "disconnect_failed", isAndroid: false, message: "Не удалось отключить Fracture" },
     { error: "permission_required", isAndroid: true, message: "Разрешите Fracture устанавливать приложения" },
+    { error: "permission_required", isAndroid: false, message: "Проверьте права записи в папку установки" },
     { error: "service_update_required", isAndroid: false, message: "Сначала установите системный сервис" },
   ])("keeps the verified update ready to retry after $error", async ({ error, isAndroid, message }) => {
     vi.spyOn(console, "warn").mockImplementationOnce(() => undefined);

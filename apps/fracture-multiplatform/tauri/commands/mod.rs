@@ -3,8 +3,10 @@
 pub mod compat;
 pub mod health;
 pub mod macos_update;
+pub mod permissions;
 
 use proxy_core::profile::features::SubscriptionCapabilities;
+use proxy_core::telemetry::paths::TransportPathsSnapshot;
 use proxy_core::{
     AppConfig, BypassEntry, ConnectionMode, IpcCommand, IpcErrorKind, IpcResponse, MetricsSource,
     RuntimeMetricsSnapshot, SubscriptionMetadata, SubscriptionSource, WhitelistEntry,
@@ -28,27 +30,31 @@ pub struct XrayConfigPreviewView {
 
 #[tauri::command]
 pub async fn get_status() -> Result<StatusView, String> {
-    let responses = ipc_call(IpcCommand::GetStatus)
+    let mut snapshot = get_status_snapshot()
         .await
         .map_err(TrayError::into_message)?;
-    let mut snapshot = extract_response(&responses, |response| match response {
-        IpcResponse::Status { snapshot } => Some(snapshot.clone()),
-        _ => None,
-    })
-    .map_err(TrayError::into_message)?;
     if wants_user_proxy_layer(snapshot.mode) {
         enrich_current_user_proxy_status(&mut snapshot);
     }
     Ok(StatusView::from_snapshot(snapshot))
 }
 
+async fn get_status_snapshot() -> Result<proxy_core::StatusSnapshot, TrayError> {
+    let responses = ipc_call(IpcCommand::GetStatus).await?;
+    extract_response(&responses, |response| match response {
+        IpcResponse::Status { snapshot } => Some(snapshot.clone()),
+        _ => None,
+    })
+}
+
 #[tauri::command]
 pub async fn connect(
     app: tauri::AppHandle,
     allow_relay_fallback: Option<bool>,
+    preferred_binding_id: Option<String>,
 ) -> Result<(), String> {
     let _lease = connection_lease(&app)?;
-    connect_with_existing_lease(app, allow_relay_fallback).await
+    connect_with_existing_lease_and_path(app, allow_relay_fallback, preferred_binding_id).await
 }
 
 pub(crate) fn connection_lease(
@@ -62,21 +68,37 @@ pub(crate) async fn connect_with_existing_lease(
     app: AppHandle,
     allow_relay_fallback: Option<bool>,
 ) -> Result<(), String> {
+    connect_with_existing_lease_and_path(app, allow_relay_fallback, None).await
+}
+
+pub(crate) async fn connect_with_existing_lease_and_path(
+    app: AppHandle,
+    allow_relay_fallback: Option<bool>,
+    preferred_binding_id: Option<String>,
+) -> Result<(), String> {
+    let preferred_binding_id = preferred_binding_id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty() && id != "direct");
     // `mode: None`: the service starts the persisted `AppConfig.connection_mode` and never
     // rewrites it. Unsupported modes come back as a typed error with nothing started.
-    let allow_relay_fallback = match allow_relay_fallback {
-        Some(allowed) => allowed,
-        None => match crate::relay_preferences::get_allow_relay_fallback(app).await {
-            Ok(allowed) => allowed,
-            Err(error) => {
-                log::warn!("[fracture] relay preference unavailable: {error}");
-                false
-            }
-        },
+    let allow_relay_fallback = if preferred_binding_id.is_some() {
+        true
+    } else {
+        match allow_relay_fallback {
+            Some(allowed) => allowed,
+            None => match crate::relay_preferences::get_allow_relay_fallback(app).await {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    log::warn!("[fracture] relay preference unavailable: {error}");
+                    false
+                }
+            },
+        }
     };
     let responses = ipc_call(IpcCommand::Connect {
         mode: None,
         allow_relay_fallback: allow_relay_fallback.then_some(true),
+        preferred_binding_id,
     })
     .await
     .map_err(TrayError::into_message)?;
@@ -360,6 +382,79 @@ pub async fn get_metrics() -> Result<RuntimeMetricsSnapshot, String> {
 }
 
 #[tauri::command]
+pub async fn get_metrics_history() -> Result<Vec<RuntimeMetricsSnapshot>, String> {
+    let responses = match ipc_call(IpcCommand::GetMetricsHistory).await {
+        Ok(responses) => responses,
+        Err(error) if is_compat_transport_error(&error) => {
+            return match fallback_metrics_snapshot().await {
+                Ok(snapshot) => Ok(vec![snapshot]),
+                Err(_) => Ok(Vec::new()),
+            };
+        }
+        Err(error) => return Err(error.into_message()),
+    };
+
+    match extract_response(&responses, |response| match response {
+        IpcResponse::MetricsHistory { samples, .. } => Some(samples.clone()),
+        _ => None,
+    }) {
+        Ok(samples) => Ok(samples),
+        Err(error) if is_compat_transport_error(&error) => Ok(Vec::new()),
+        Err(error) => Err(error.into_message()),
+    }
+}
+
+#[tauri::command]
+pub async fn get_transport_paths(
+    app: AppHandle,
+    allow_relay_fallback: Option<bool>,
+) -> Result<TransportPathsSnapshot, String> {
+    let allow = match allow_relay_fallback {
+        Some(value) => Some(value),
+        None => Some(
+            crate::relay_preferences::get_allow_relay_fallback(app)
+                .await
+                .unwrap_or(false),
+        ),
+    };
+    let responses = ipc_call(IpcCommand::GetTransportPaths {
+        allow_relay_fallback: allow,
+    })
+    .await
+    .map_err(TrayError::into_message)?;
+    extract_response(&responses, |response| match response {
+        IpcResponse::TransportPaths { snapshot } => Some(snapshot.clone()),
+        _ => None,
+    })
+    .map_err(TrayError::into_message)
+}
+
+#[tauri::command]
+pub async fn compare_transport_paths(
+    app: AppHandle,
+    allow_relay_fallback: Option<bool>,
+) -> Result<TransportPathsSnapshot, String> {
+    let allow = match allow_relay_fallback {
+        Some(value) => Some(value),
+        None => Some(
+            crate::relay_preferences::get_allow_relay_fallback(app)
+                .await
+                .unwrap_or(false),
+        ),
+    };
+    let responses = ipc_call(IpcCommand::CompareTransportPaths {
+        allow_relay_fallback: allow,
+    })
+    .await
+    .map_err(TrayError::into_message)?;
+    extract_response(&responses, |response| match response {
+        IpcResponse::TransportPaths { snapshot } => Some(snapshot.clone()),
+        _ => None,
+    })
+    .map_err(TrayError::into_message)
+}
+
+#[tauri::command]
 pub async fn get_macos_service_freshness() -> service::MacosServiceFreshnessView {
     let probe = match ipc_call(IpcCommand::GetStatus).await {
         Ok(responses) => {
@@ -552,8 +647,27 @@ async fn fallback_metrics_snapshot() -> Result<RuntimeMetricsSnapshot, TrayError
         _ => None,
     })?;
 
+    if !status_snapshot.engine.listening {
+        crate::commands::compat::reset_metrics_cache();
+        return Ok(RuntimeMetricsSnapshot {
+            ping_ms: None,
+            ping_sampled_at: None,
+            rx_bytes_total: 0,
+            tx_bytes_total: 0,
+            rx_bps: None,
+            tx_bps: None,
+            sampled_at: 0,
+            source: MetricsSource::Unavailable,
+            stale: true,
+            connected_since: None,
+            session_id: None,
+            seq: None,
+        });
+    }
+
     crate::commands::compat::sample_metrics_from_xray(
         status_snapshot.engine.port,
+        status_snapshot.mode,
         status_snapshot.engine.active_outbound.as_deref(),
     )
     .await

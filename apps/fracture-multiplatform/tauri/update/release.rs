@@ -112,12 +112,22 @@ impl Release {
         &self.version
     }
 
-    pub(super) fn view(&self, can_install: bool, staged: bool) -> DesktopUpdate {
+    pub(super) fn view(
+        &self,
+        can_install: bool,
+        staged: bool,
+        asset: Option<&Asset>,
+        installer_source: Option<&str>,
+    ) -> DesktopUpdate {
         DesktopUpdate::Available {
             version: self.version.to_string(),
             notes: self.notes.clone(),
             can_install,
             staged,
+            download_size_bytes: asset.map(|asset| asset.size),
+            build_number: None,
+            xray_version: asset.and_then(|asset| asset.xray_version.clone()),
+            installer_source: installer_source.map(str::to_owned),
         }
     }
 
@@ -132,6 +142,8 @@ impl Release {
 #[derive(Deserialize)]
 struct Manifest {
     version: String,
+    #[serde(default)]
+    xray_version: Option<String>,
     assets: BTreeMap<String, ManifestEntry>,
 }
 
@@ -146,6 +158,7 @@ struct ManifestEntry {
 pub(super) struct Asset {
     pub(super) name: String,
     pub(super) size: u64,
+    xray_version: Option<String>,
     digest: [u8; 32],
 }
 
@@ -222,6 +235,7 @@ impl SignedManifest {
         Ok(Asset {
             name: entry.name.clone(),
             size: entry.size,
+            xray_version: manifest.xray_version,
             digest: decode_sha256(&entry.sha256).ok_or(Error::InvalidAsset)?,
         })
     }

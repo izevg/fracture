@@ -43,7 +43,7 @@ export {
   type NeoConnectionToggleSize,
 } from "./controls/NeoConnectionToggle";
 export { NeoBottomNav, type NeoBottomNavProps, type NeoNavItem } from "./nav/NeoBottomNav";
-export { NeoNavRail, type NeoNavRailProps } from "./nav/NeoNavRail";
+export { NeoNavRail, type NeoNavRailProps, type NeoNavRailVariant } from "./nav/NeoNavRail";
 export { NeoSidebar, type NeoSidebarProps } from "./nav/NeoSidebar";
 export {
   NeoScreenFrame,
@@ -56,3 +56,6 @@ export {
   type NeoProgressBarProps,
   type NeoProgressBarVariant,
 } from "./status/NeoProgressBar";
+export { SegmentedTabs, type SegmentedTab, type SegmentedTabsProps } from "./tabs";
+export { DpadHintBar, type DpadHintBarProps, encodeQrMatrix, TvQrCard, type TvQrCardProps } from "./tv";
+export { PermissionCard, type PermissionCardProps, type PermissionCardVariant, type PermissionStatus } from "./permissions";

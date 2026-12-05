@@ -46,19 +46,42 @@ describe("DesktopApp sidebar wizard entry", () => {
     const item = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Мастер настройки"),
     );
-    expect(item).toBeDefined();
+    if (!item) throw new Error("Wizard navigation is missing");
     await act(async () => {
-      item!.click();
+      item.click();
     });
 
     await vi.waitFor(() => {
-      expect(container.textContent).toMatch(/Добро пожаловать|Шаг|Далее/);
+      expect(container.textContent).toContain("Подключите подписку");
     });
     await act(async () => {
       await new Promise((r) => setTimeout(r, 150));
     });
     // Wizard still visible and no silent completion rewrote onboarding.
-    expect(container.textContent).toMatch(/Добро пожаловать|Шаг|Далее/);
+    expect(container.textContent).toContain("Подключите подписку");
     expect((await api.getConfig()).onboarding?.completed_at ?? null).toBe(before);
+  });
+
+  it("opens the desktop updater and suppresses a skipped offer after remount", async () => {
+    await api.setAutomaticUpdateChecks(true);
+    await act(async () => { root.render(<DesktopApp />); });
+
+    const available = () => Array.from(container.querySelectorAll("button"))
+      .find((button) => button.textContent?.includes("Доступно v2.0.0"));
+    await vi.waitFor(() => expect(available()).toBeDefined());
+    await act(async () => available()?.click());
+    const modal = document.querySelector('[role="dialog"]');
+    expect(modal?.textContent).toContain("Доступно обновление Fracture v2.0.0");
+    const skip = Array.from(modal?.querySelectorAll("button") ?? [])
+      .find((button) => button.textContent === "Пропустить эту версию");
+    if (!skip) throw new Error("Skip version action is missing");
+    await act(async () => skip.click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(available()).toBeUndefined();
+
+    await act(async () => root.render(null));
+    await act(async () => root.render(<DesktopApp />));
+    await vi.waitFor(() => expect(container.textContent).toContain("Сервис"));
+    expect(available()).toBeUndefined();
   });
 });

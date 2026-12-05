@@ -47,11 +47,9 @@ const PHASE_LABELS: Record<ConnectionPhase, string> = {
 };
 
 const ANDROID_BLOCKED_STATES = new Set([
-  "permission_denied",
-  "permission_required",
-  "revoked",
+  // Permission and subscription statuses can outlive the condition that produced
+  // them. With a valid profile, the next connect attempt can request consent.
   "another_vpn_active",
-  "no_subscription",
   "xray_runtime_missing",
 ]);
 

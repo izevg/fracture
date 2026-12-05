@@ -31,14 +31,17 @@ fn all_ipc_commands_roundtrip() {
     roundtrip_command(IpcCommand::Connect {
         mode: None,
         allow_relay_fallback: None,
+        preferred_binding_id: None,
     });
     roundtrip_command(IpcCommand::Connect {
         mode: Some(ConnectionMode::Proxy),
         allow_relay_fallback: Some(true),
+        preferred_binding_id: Some("vk-turn-fvds1".to_string()),
     });
     roundtrip_command(IpcCommand::Connect {
         mode: Some(ConnectionMode::Tunnel),
         allow_relay_fallback: None,
+        preferred_binding_id: None,
     });
     roundtrip_command(IpcCommand::Disconnect);
     roundtrip_command(IpcCommand::RestartEngine);
@@ -113,6 +116,7 @@ fn all_ipc_responses_roundtrip() {
     roundtrip_response(IpcResponse::Metrics {
         snapshot: RuntimeMetricsSnapshot {
             ping_ms: Some(18),
+            ping_sampled_at: Some(1_700_000_000_000),
             rx_bytes_total: 4_096,
             tx_bytes_total: 2_048,
             rx_bps: Some(800),
@@ -120,7 +124,30 @@ fn all_ipc_responses_roundtrip() {
             sampled_at: 1_700_000_000_000,
             source: MetricsSource::XrayStats,
             stale: false,
+            connected_since: Some(1_699_999_900_000),
+            session_id: Some("sess-1".to_string()),
+            seq: Some(2),
         },
+    });
+    roundtrip_response(IpcResponse::MetricsHistory {
+        latest: RuntimeMetricsSnapshot {
+            ping_ms: Some(18),
+            ping_sampled_at: Some(1_700_000_000_000),
+            rx_bytes_total: 4_096,
+            tx_bytes_total: 2_048,
+            rx_bps: Some(800),
+            tx_bps: Some(400),
+            sampled_at: 1_700_000_000_000,
+            source: MetricsSource::XrayStats,
+            stale: false,
+            connected_since: Some(1_699_999_900_000),
+            session_id: Some("sess-1".to_string()),
+            seq: Some(2),
+        },
+        samples: vec![],
+    });
+    roundtrip_response(IpcResponse::TransportPaths {
+        snapshot: proxy_core::telemetry::paths::TransportPathsSnapshot::default(),
     });
     let capabilities = aggregate_subscription_capabilities(
         vec![build_profile_descriptor_from_vless_params(
@@ -193,6 +220,7 @@ fn connect_disconnect_commands_use_snake_case_tags() {
     let connect = serde_json::to_value(IpcCommand::Connect {
         mode: Some(ConnectionMode::Tunnel),
         allow_relay_fallback: None,
+        preferred_binding_id: None,
     })
     .unwrap();
     assert_eq!(connect["command"], "connect");

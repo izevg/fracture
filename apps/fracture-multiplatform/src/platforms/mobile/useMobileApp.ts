@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { isAppForeground, subscribeAppForeground } from "@/shared/platform/appForeground";
@@ -27,17 +27,16 @@ import type {
   MobileSetupStep,
   OnboardingPersistence,
   SubscriptionCapabilities,
+  TransportTuningConfig,
 } from "@/types";
+import { initialNavigation, reduceNavigation, type MobileOverlay, type MobileScreenId, type NavigationState } from "./state/navigation";
+import { useMobileUpdate } from "./state/useMobileUpdate";
+import type { TvPairingMode, TvPairingReceivedPayload } from "@/types";
 import { DEFAULT_MIXED_PORT } from "@/shared/constants";
 
 export type MobileSubscriptionSource = "url" | "body";
 
-export type MobileScreenId =
-  | "connection"
-  | "subscriptions"
-  | "routing"
-  | "advanced"
-  | "setup-wizard";
+export type { MobileScreenId } from "./state/navigation";
 
 function buildSubscriptionArgs(
   subscriptionSource: MobileSubscriptionSource,
@@ -230,9 +229,34 @@ export function isSetupIncomplete(runtime: MobileRuntimeView | null): boolean {
   );
 }
 
-export function useMobileApp() {
-  const [screen, setScreenState] = useState<MobileScreenId>("connection");
-  const [navigationExplicit, setNavigationExplicit] = useState(false);
+export function useMobileApp(initial: NavigationState = initialNavigation) {
+  const [{ screen, explicit, overlay }, sendNavigation] = useReducer(reduceNavigation, initial);
+  const update = useMobileUpdate();
+  const resolvePairing = useRef<(() => void) | null>(null);
+  const selectedPath = useRef<{ scope: object; allowRelay: boolean } | null>(null);
+  const switchingPath = useRef(false);
+
+  const openOverlay = useCallback((next: MobileOverlay) => {
+    sendNavigation({ type: "open", overlay: next });
+  }, []);
+
+  const settlePairing = useCallback(() => {
+    resolvePairing.current?.();
+    resolvePairing.current = null;
+  }, []);
+
+  const closeOverlay = useCallback(() => {
+    settlePairing();
+    sendNavigation({ type: "back" });
+  }, [settlePairing]);
+
+  const openTvPairing = useCallback((mode: TvPairingMode) => {
+    settlePairing();
+    openOverlay({ kind: "pairing", mode });
+    return new Promise<void>((resolve) => { resolvePairing.current = resolve; });
+  }, [openOverlay, settlePairing]);
+
+  useEffect(() => settlePairing, [settlePairing]);
   const onboardingDispatchRef = useRef<
     ((action: { type: "PERMISSION_RESULT"; granted: boolean }) => void) | null
   >(null);
@@ -265,9 +289,9 @@ export function useMobileApp() {
   const [onboardingLoaded, setOnboardingLoaded] = useState(false);
 
   const setScreen = useCallback((next: MobileScreenId) => {
-    setNavigationExplicit(true);
-    setScreenState(next);
-  }, []);
+    settlePairing();
+    sendNavigation({ type: "navigate", screen: next });
+  }, [settlePairing]);
 
   const hasStoredSubscription = Boolean(persistedSubscription?.stored);
   const allBootstrapSourcesLoaded = useMemo(
@@ -325,8 +349,8 @@ export function useMobileApp() {
     try {
       const next = await api.getAndroidVpnStatus();
       setVpnStatus((prev) => applyInvokeVpnStatus(prev, next));
-    } catch {
-      // Plugin may be unavailable outside Android runtime.
+    } catch (error) {
+      console.warn("[fracture] Android VPN status unavailable", error);
       setVpnStatus(null);
     } finally {
       setVpnStatusLoaded(true);
@@ -337,6 +361,7 @@ export function useMobileApp() {
     try {
       setRuntime(await api.getMobileRuntimeStatus());
     } catch (err) {
+      console.warn("[fracture] mobile runtime status unavailable", err);
       toast.error(String(err));
     } finally {
       setRuntimeLoaded(true);
@@ -346,66 +371,55 @@ export function useMobileApp() {
   const loadPermissionStatus = useCallback(async () => {
     try {
       setPermissionStatus(await api.getAndroidPermissionStatus());
-    } catch {
+    } catch (error) {
+      console.warn("[fracture] Android permission status unavailable", error);
       setPermissionStatus(null);
     } finally {
       setPermissionStatusLoaded(true);
     }
   }, []);
 
-  const restoreStoredSubscription = useCallback(async () => {
-    try {
-      const stored = await api.getStoredAndroidSubscription();
-      if (!stored) {
-        return;
-      }
+  const applyRestoredSubscription = useCallback((stored: AndroidStoredSubscriptionView | null) => {
+    if (stored) {
       setSubscriptionSource(stored.source_kind);
       setPort(stored.port);
       setPortError(validatePort(stored.port));
       setPreview(null);
       setPersistedSubscription(stored);
       setRestoredFromStorage(true);
-    } catch {
-      // Silent restore — no toast on failure or missing config.
-    } finally {
-      setSubscriptionRestoreDone(true);
     }
+    setSubscriptionRestoreDone(true);
   }, []);
 
   useEffect(() => {
-    void loadRuntime();
-    void restoreStoredSubscription();
     void loadPermissionStatus();
     void loadVpnStatus();
-  }, [loadRuntime, restoreStoredSubscription, loadPermissionStatus, loadVpnStatus]);
+  }, [loadPermissionStatus, loadVpnStatus]);
 
   useEffect(() => {
     let unlistenVpn: (() => void) | undefined;
     let unlistenPermissions: (() => void) | undefined;
     let cancelled = false;
 
-    void (async () => {
-      const stopVpn = await api.listenAndroidVpnStatusChanged((status) => {
-        if (!cancelled) {
-          setVpnStatus((prev) => applyInvokeVpnStatus(prev, status));
-        }
-      });
-      const stopPermissions = await api.listenAndroidPermissionStatusChanged(
-        (status) => {
-          if (!cancelled) {
-            setPermissionStatus(status);
-            setPermissionStatusLoaded(true);
-          }
-        },
-      );
+    void api.listenAndroidVpnStatusChanged((status) => {
+      if (!cancelled) setVpnStatus((prev) => applyInvokeVpnStatus(prev, status));
+    }).then((cleanup) => {
+      if (cancelled) cleanup();
+      else unlistenVpn = cleanup;
+    }).catch((error: unknown) => {
+      console.warn("[fracture] Android VPN listener unavailable", error);
+    });
+    void api.listenAndroidPermissionStatusChanged((status) => {
       if (!cancelled) {
-        unlistenVpn = stopVpn;
-        unlistenPermissions = stopPermissions;
-      } else {
-        stopVpn();
-        stopPermissions();
+        setPermissionStatus(status);
+        setPermissionStatusLoaded(true);
       }
-    })();
+    }).then((cleanup) => {
+      if (cancelled) cleanup();
+      else unlistenPermissions = cleanup;
+    }).catch((error: unknown) => {
+      console.warn("[fracture] Android permissions listener unavailable", error);
+    });
 
     return () => {
       cancelled = true;
@@ -562,33 +576,28 @@ export function useMobileApp() {
     }
   }, [port, subscriptionSource, subscriptionBody, subscriptionUrl]);
 
-  const handleInstall = useCallback(
-    async (preferredProfileTag?: string | null) => {
-      const err = validatePort(port);
+  const installingSubscription = useRef(false);
+  const installSubscription = useCallback(
+    async (
+      source: MobileSubscriptionSource,
+      body: string,
+      url: string,
+      preferredProfileTag?: string | null,
+      paired = false,
+    ): Promise<boolean> => {
+      if (installingSubscription.current) return false;
+      const installPort = paired && validatePort(port) ? DEFAULT_MIXED_PORT : port;
+      const err = validatePort(installPort);
       if (err) {
         setPortError(err);
-        return;
+        return false;
       }
-      if (
-        !validateSubscriptionInput(
-          subscriptionSource,
-          subscriptionBody,
-          subscriptionUrl,
-        )
-      ) {
-        return;
-      }
+      if (!validateSubscriptionInput(source, body, url)) return false;
+      installingSubscription.current = true;
       setPortError(null);
       setBusy(true);
       try {
-        const result = await api.installAndroidSubscription(
-          buildSubscriptionArgs(
-            subscriptionSource,
-            subscriptionBody,
-            subscriptionUrl,
-            port,
-          ),
-        );
+        const result = await api.installAndroidSubscription(buildSubscriptionArgs(source, body, url, installPort));
 
         let preview = result.preview;
         const preferred = preferredProfileTag?.trim();
@@ -602,6 +611,8 @@ export function useMobileApp() {
           preview = await api.selectAndroidProfile(preferred);
         }
 
+        setSubscriptionSource(result.source_kind);
+        setPort(installPort);
         setPersistedSubscription({
           preview,
           stored: result.stored,
@@ -609,7 +620,7 @@ export function useMobileApp() {
           capabilities: preview.capabilities,
           selected_profile_tag: preview.selected_profile_tag ?? null,
           profile_selection_notice: preview.profile_selection_notice ?? null,
-          port,
+          port: installPort,
         });
         setPreview(null);
         setRestoredFromStorage(false);
@@ -620,23 +631,43 @@ export function useMobileApp() {
         } else {
           toast.success("Конфигурация проверена и сохранена (VPN не запущен)");
         }
-        await loadRuntime();
-        await loadVpnStatus();
-      } catch (e) {
-        toast.error(String(e));
+        routingRetryRef.current?.();
+        await Promise.all([loadRuntime(), loadVpnStatus()]);
+        return result.stored;
+      } catch (error) {
+        if (paired) {
+          console.warn("[fracture] TV subscription import failed");
+        } else {
+          toast.error(String(error));
+        }
+        return false;
       } finally {
+        installingSubscription.current = false;
         setBusy(false);
       }
     },
-    [
-      loadRuntime,
-      loadVpnStatus,
-      port,
-      subscriptionBody,
-      subscriptionSource,
-      subscriptionUrl,
-    ],
+    [loadRuntime, loadVpnStatus, port],
   );
+
+  const handleInstall = useCallback(
+    (preferredProfileTag?: string | null) =>
+      installSubscription(subscriptionSource, subscriptionBody, subscriptionUrl, preferredProfileTag),
+    [installSubscription, subscriptionBody, subscriptionSource, subscriptionUrl],
+  );
+
+  const receiveTvPairing = useCallback(async (payload: TvPairingReceivedPayload) => {
+    if (payload.mode === "subscription") {
+      if (payload.payload_kind === "url") return installSubscription("url", "", payload.value, null, true);
+      if (payload.payload_kind === "body") return installSubscription("body", payload.value, "", null, true);
+      return false;
+    }
+    if (payload.payload_kind !== "vk_token" || !payload.value.trim()) return false;
+    const value = payload.value.trim();
+    const redirect = /^(?:https?:\/\/|#|access_token=)/i.test(value)
+      ? value
+      : new URLSearchParams({ access_token: value }).toString();
+    return (await api.completeVkLoginFromUrl(redirect)).connected;
+  }, [installSubscription]);
 
   const installResult = useMemo(
     () =>
@@ -650,6 +681,8 @@ export function useMobileApp() {
     [persistedSubscription],
   );
 
+  const routingRetryRef = useRef<(() => void) | null>(null);
+
   const handleDeleteSubscription = useCallback(async () => {
     setBusy(true);
     try {
@@ -661,6 +694,7 @@ export function useMobileApp() {
       setPort(DEFAULT_MIXED_PORT);
       setPortError(null);
       toast.success("Подписка удалена");
+      routingRetryRef.current?.();
       await loadRuntime();
       await loadVpnStatus();
     } catch (e) {
@@ -742,14 +776,21 @@ export function useMobileApp() {
   );
 
   const loadOnboardingSources = useCallback(async () => {
-    const persisted = await api.getMobileOnboarding();
+    const [persisted, nextRuntime, stored] = await Promise.all([
+      api.getMobileOnboarding(),
+      api.getMobileRuntimeStatus(),
+      api.getStoredAndroidSubscription(),
+    ]);
+    setRuntime(nextRuntime);
+    setRuntimeLoaded(true);
+    applyRestoredSubscription(stored);
     setOnboardingLoaded(true);
     return persisted;
-  }, []);
+  }, [applyRestoredSubscription]);
 
   const reloadMobileSources = useCallback(async () => {
-    await Promise.all([loadRuntime(), loadPermissionStatus(), loadVpnStatus()]);
-  }, [loadPermissionStatus, loadRuntime, loadVpnStatus]);
+    await Promise.all([loadPermissionStatus(), loadVpnStatus()]);
+  }, [loadPermissionStatus, loadVpnStatus]);
 
   const deriveMobileReadiness = useCallback(
     (persisted: OnboardingPersistence) =>
@@ -866,8 +907,13 @@ export function useMobileApp() {
   const connection = useConnectionController({
     phase: connectionPhase,
     start: async ({ isCurrent }) => {
-      const attempt = relayFallback.beginAttempt();
-      if (attempt == null) return;
+      const relayAttempt = relayFallback.beginAttempt();
+      if (relayAttempt == null) return;
+      const pathPreference = selectedPath.current;
+      selectedPath.current = null;
+      const attempt = pathPreference?.scope === relayScope
+        ? { ...relayAttempt, allowRelayFallback: pathPreference.allowRelay }
+        : relayAttempt;
       const blockReason = vpnToggleBlockReason(
         runtime,
         hasStoredSubscription,
@@ -884,6 +930,7 @@ export function useMobileApp() {
         !state ||
         state === "permission_required" ||
         state === "permission_denied" ||
+        state === "no_subscription" ||
         state === "disconnected" ||
         state === "revoked" ||
         state === "error";
@@ -932,6 +979,7 @@ export function useMobileApp() {
       setVpnStatus((prev) => applyInvokeVpnStatus(prev, stopped));
     },
     onError: (err) => {
+      console.warn("[fracture] Android connection action failed", err);
       toast.error(ipcErrorCopy(err));
       void loadVpnStatus();
     },
@@ -945,14 +993,35 @@ export function useMobileApp() {
       connectionPhase === "connecting" ||
       connectionPhase === "reconnecting",
   });
+  routingRetryRef.current = routing.retryLoad;
+
+  const applyXrayPreset = async (tuning: TransportTuningConfig) => {
+    if (routing.dirty || routing.saving) return;
+    const persisted = await api.getAndroidRouting();
+    const result = await api.saveAndroidRouting({ ...persisted, transport_tuning: tuning });
+    await routing.retryLoad();
+    if (result.requires_reconnect) await connection.restart();
+  };
 
   const navigateTo = useCallback((next: MobileScreenId) => {
-    setNavigationExplicit(true);
-    if (next === "setup-wizard") {
-      onboarding.reopen();
+    if (next === "setup-wizard") onboarding.reopen();
+    setScreen(next);
+  }, [onboarding.reopen, setScreen]);
+
+  const selectTransportPath = async (pathId: string) => {
+    if (switchingPath.current || connection.connectionBusy || connection.policy.disabled) return;
+    switchingPath.current = true;
+    try {
+      const allowRelay = pathId !== "direct";
+      selectedPath.current = { scope: relayScope, allowRelay };
+      await relayFallback.setEnabled(allowRelay);
+      if (connection.policy.intent === "stop") await connection.restart();
+      else await connection.startIfIdle();
+    } finally {
+      selectedPath.current = null;
+      switchingPath.current = false;
     }
-    setScreenState(next);
-  }, [onboarding.reopen]);
+  };
 
   const profileSelectionNotice = useMemo(
     () => getProfileSelectionNotice(preview, persistedSubscription),
@@ -990,21 +1059,31 @@ export function useMobileApp() {
     async (tag: string) => {
       setBusy(true);
       try {
-        const preview = await api.selectAndroidProfile(tag);
+        const nextPreview = await api.selectAndroidProfile(tag);
+        clearTransientPreview();
         setPersistedSubscription((prev) =>
           prev
             ? {
                 ...prev,
-                preview,
-                capabilities: preview.capabilities,
+                preview: nextPreview,
+                capabilities: nextPreview.capabilities,
                 selected_profile_tag:
-                  preview.selected_profile_tag ?? tag,
+                  nextPreview.selected_profile_tag ?? tag,
                 profile_selection_notice:
-                  preview.profile_selection_notice ?? null,
+                  nextPreview.profile_selection_notice ?? null,
               }
             : null,
         );
-        toast.success("Профиль выбран");
+        const shouldReconnect =
+          vpnStatus?.state === "connected" ||
+          vpnStatus?.state === "connecting" ||
+          vpnStatus?.state === "reconnecting";
+        if (shouldReconnect) {
+          toast.success("Профиль выбран, переподключаем VPN…");
+          await connection.restart();
+        } else {
+          toast.success("Профиль выбран");
+        }
         await loadVpnStatus();
       } catch (e) {
         toast.error(String(e));
@@ -1012,14 +1091,14 @@ export function useMobileApp() {
         setBusy(false);
       }
     },
-    [loadVpnStatus],
+    [clearTransientPreview, connection, loadVpnStatus, vpnStatus?.state],
   );
 
   const visibleScreen = resolveVisibleWizardScreen(
     screen,
     onboarding.state.wizardOpen,
     "setup-wizard",
-    navigationExplicit,
+    explicit,
   );
 
   /** Explicit user tap only: launches the system VPN consent dialog. */
@@ -1033,6 +1112,14 @@ export function useMobileApp() {
     screen: visibleScreen,
     setScreen,
     navigateTo,
+    overlay,
+    openOverlay,
+    closeOverlay,
+    openTvPairing,
+    receiveTvPairing,
+    selectTransportPath,
+    applyXrayPreset,
+    update,
     runtime,
     loadRuntime,
     subscriptionSource,

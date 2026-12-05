@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+XRAY_PIN = Path(__file__).resolve().parents[3] / "build" / "xray" / "pins" / "xray.txt"
+
 ASSETS = {
     "android-arm64-apk": "android-arm64.apk",
     "macos-arm64-dmg": "macos-arm64.dmg",
@@ -31,8 +33,13 @@ def write_manifest(dist: Path, version: str) -> None:
         if not size:
             raise ValueError(f"empty release payload: {name}")
         assets[platform] = {"name": name, "size": size, "sha256": digest.hexdigest()}
+    manifest = {
+        "version": version,
+        "assets": assets,
+        "xray_version": XRAY_PIN.read_text(encoding="utf-8").strip().removeprefix("v"),
+    }
     (dist / "fracture-updates.json").write_text(
-        json.dumps({"version": version, "assets": assets}, indent=2, sort_keys=True) + "\n",
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
 

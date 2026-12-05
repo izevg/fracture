@@ -3,6 +3,7 @@ package io.fracture.client.vpn.store
 import android.content.Context
 import android.net.TrafficStats
 import android.os.Process
+import android.os.SystemClock
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import java.util.ArrayDeque
@@ -11,12 +12,14 @@ import org.json.JSONObject
 
 data class MetricsSample(
     val pingMs: Int?,
+    val pingSampledAtMs: Long? = null,
     val rxBytesTotal: Long,
     val txBytesTotal: Long,
     val rxBps: Long?,
     val txBps: Long?,
     val sampledAtMs: Long,
     val source: String,
+    val connectedSinceMs: Long? = null,
     val sessionId: String,
     val seq: Long,
 ) {
@@ -26,6 +29,11 @@ data class MetricsSample(
             obj.put("ping_ms", pingMs)
         } else {
             obj.put("ping_ms", null)
+        }
+        if (pingSampledAtMs != null) {
+            obj.put("ping_sampled_at", pingSampledAtMs)
+        } else {
+            obj.put("ping_sampled_at", null)
         }
         obj.put("rx_bytes_total", rxBytesTotal)
         obj.put("tx_bytes_total", txBytesTotal)
@@ -42,6 +50,11 @@ data class MetricsSample(
         obj.put("sampled_at", sampledAtMs)
         obj.put("source", source)
         obj.put("stale", stale)
+        if (connectedSinceMs != null) {
+            obj.put("connected_since", connectedSinceMs)
+        } else {
+            obj.put("connected_since", null)
+        }
         obj.put("session_id", sessionId)
         obj.put("seq", seq)
         return obj
@@ -54,11 +67,26 @@ data class UidCounters(val rxBytes: Long, val txBytes: Long) {
 }
 
 /**
- * The VPN app is excluded from its own TUN, so its uid counters are exactly
- * the libXray upstream wire traffic. Injectable so JVM tests avoid TrafficStats.
+ * The VPN app is excluded from its own TUN, so its uid counters reflect
+ * upstream wire traffic. Injectable so JVM tests avoid TrafficStats.
  */
 fun interface UidCounterReader {
     fun read(): UidCounters
+}
+
+/** Injectable monotonic + wall clock so JVM tests avoid SystemClock. */
+interface MetricsClock {
+    fun wallMs(): Long
+    fun elapsedMs(): Long
+}
+
+private val systemMetricsClock = object : MetricsClock {
+    override fun wallMs(): Long = System.currentTimeMillis()
+    override fun elapsedMs(): Long = try {
+        SystemClock.elapsedRealtime()
+    } catch (_: Throwable) {
+        System.currentTimeMillis()
+    }
 }
 
 private val trafficStatsReader = UidCounterReader {
@@ -74,7 +102,9 @@ object VpnMetricsStore {
     const val FOREGROUND_MS = 1_000L
     const val BACKGROUND_MS = 5_000L
     const val STALE_AFTER_MS = 15_000L
+    const val PING_STALE_AFTER_MS = 35_000L
     const val RING_CAPACITY = 60
+    private const val PERSIST_EVERY_N_SAMPLES = 10L
 
     private const val PREFS_NAME = "fracture_vpn_metrics"
     private const val KEY_AGGREGATES_JSON = "metrics_aggregates_json"
@@ -88,16 +118,33 @@ object VpnMetricsStore {
     private val lock = Any()
     private val ring = ArrayDeque<MetricsSample>(RING_CAPACITY)
     private var lastSampleAtMs: Long? = null
+    private var lastSampleElapsedMs: Long? = null
     private var sessionMetricsId: String = ""
+    private var connectedSinceMs: Long? = null
     private var sampleSeq: Long = 0L
     private var appContext: Context? = null
     private var sampleListener: ((MetricsSample) -> Unit)? = null
+
     @Volatile
     private var counterReader: UidCounterReader = trafficStatsReader
+
+    @Volatile
+    private var clock: MetricsClock = systemMetricsClock
+
     private var baseline: UidCounters? = null
+    private var carriedRxBytes: Long = 0L
+    private var carriedTxBytes: Long = 0L
+
+    private var livePingMs: Int? = null
+    private var livePingWallMs: Long? = null
+    private var livePingElapsedMs: Long? = null
 
     internal fun setCounterReaderForTests(reader: UidCounterReader?) {
         counterReader = reader ?: trafficStatsReader
+    }
+
+    internal fun setClockForTests(testClock: MetricsClock?) {
+        clock = testClock ?: systemMetricsClock
     }
 
     fun init(context: Context) {
@@ -123,18 +170,41 @@ object VpnMetricsStore {
         }
     }
 
-    fun configureSession(sessionId: String) {
+    fun configureSession(sessionId: String, connectedAtMs: Long = clock.wallMs()) {
         // TrafficStats is a binder call on Android 12+: never read it under `lock`.
         val counters = counterReader.read()
         synchronized(lock) {
-            if (shouldResetRing(sessionMetricsId, sessionId)) {
+            val isNewSession = shouldResetRing(sessionMetricsId, sessionId)
+            if (isNewSession) {
                 ring.clear()
                 lastSampleAtMs = null
+                lastSampleElapsedMs = null
                 sampleSeq = 0L
+                carriedRxBytes = 0L
+                carriedTxBytes = 0L
+                livePingMs = null
+                livePingWallMs = null
+                livePingElapsedMs = null
+                connectedSinceMs = connectedAtMs
+                baseline = counters.takeIf { it.supported }
+                sessionMetricsId = sessionId
                 persistAggregatesLocked()
+                return
+            }
+
+            // Sticky restart preserving the same session: carry forward previously
+            // accumulated totals so byte counts remain monotonic across process death.
+            if (sessionId == sessionMetricsId && baseline == null) {
+                ring.lastOrNull()?.let { prev ->
+                    carriedRxBytes = prev.rxBytesTotal
+                    carriedTxBytes = prev.txBytesTotal
+                }
             }
             if (sessionId != sessionMetricsId || baseline == null) {
                 baseline = counters.takeIf { it.supported }
+            }
+            if (connectedSinceMs == null) {
+                connectedSinceMs = ring.firstOrNull()?.connectedSinceMs ?: connectedAtMs
             }
             sessionMetricsId = sessionId
         }
@@ -144,26 +214,87 @@ object VpnMetricsStore {
         synchronized(lock) {
             ring.clear()
             lastSampleAtMs = null
+            lastSampleElapsedMs = null
             sampleSeq = 0L
             sessionMetricsId = ""
+            connectedSinceMs = null
             baseline = null
+            carriedRxBytes = 0L
+            carriedTxBytes = 0L
+            livePingMs = null
+            livePingWallMs = null
+            livePingElapsedMs = null
             persistAggregatesLocked()
         }
     }
 
     /**
-     * Take one sample. Interval pacing lives in the service executor — this
-     * method does not apply the old 3s push gate.
+     * Records a freshly measured tunnel RTT (`pingMs != null`) or clears any
+     * cached ping on probe failure (`pingMs == null`) so stale ping never sticks.
+     */
+    fun recordPing(
+        pingMs: Int?,
+        expectedSessionId: String? = null,
+        wallMs: Long = clock.wallMs(),
+        elapsedMs: Long = clock.elapsedMs(),
+    ) {
+        val (emitted, listener) = synchronized(lock) {
+            if (expectedSessionId != null && expectedSessionId != sessionMetricsId) {
+                return
+            }
+            if (pingMs != null && pingMs > 0) {
+                livePingMs = pingMs
+                livePingWallMs = wallMs
+                livePingElapsedMs = elapsedMs
+            } else {
+                livePingMs = null
+                livePingWallMs = null
+                livePingElapsedMs = null
+            }
+
+            // Update the latest sample immediately so UI gets fresh ping without waiting.
+            val prev = ring.lastOrNull()
+            if (prev != null && prev.sessionId == sessionMetricsId) {
+                sampleSeq += 1L
+                val updated = prev.copy(
+                    pingMs = livePingMs,
+                    pingSampledAtMs = livePingWallMs,
+                    sampledAtMs = maxOf(wallMs, prev.sampledAtMs),
+                    seq = sampleSeq,
+                )
+                lastSampleAtMs = updated.sampledAtMs
+                lastSampleElapsedMs = elapsedMs
+                appendSampleLocked(updated)
+                updated to sampleListener
+            } else {
+                null to sampleListener
+            }
+        }
+        if (emitted != null) {
+            listener?.invoke(emitted)
+        }
+    }
+
+    /**
+     * Take one sample. Interval pacing lives in the service executor.
      */
     fun sampleNow(expectedSessionId: String? = null): MetricsSample? {
         if (VpnStatusStore.current().state != VpnStatusStore.State.CONNECTED) {
             return null
         }
 
-        return recordCounterSample(System.currentTimeMillis(), expectedSessionId)
+        return recordCounterSample(
+            now = clock.wallMs(),
+            expectedSessionId = expectedSessionId,
+            elapsedNow = clock.elapsedMs(),
+        )
     }
 
-    internal fun recordCounterSample(now: Long, expectedSessionId: String? = null): MetricsSample? {
+    internal fun recordCounterSample(
+        now: Long,
+        expectedSessionId: String? = null,
+        elapsedNow: Long = now,
+    ): MetricsSample? {
         // Late sample from a stopped/reset session: drop before touching TrafficStats.
         if (!isCurrentSession(expectedSessionId)) {
             return null
@@ -171,15 +302,15 @@ object VpnMetricsStore {
         // Binder call stays outside `lock`.
         val counters = counterReader.read()
         val (sample, listener) = synchronized(lock) {
-            // Re-check: the session may have changed while reading.
             if (expectedSessionId != null && expectedSessionId != sessionMetricsId) {
                 return@synchronized null to sampleListener
             }
-            lastSampleAtMs = now
-            val next = buildCounterSampleLocked(now, counters)
+            val next = buildCounterSampleLocked(now, elapsedNow, counters)
             if (!shouldRecordSampleLocked(next)) {
                 return@synchronized null to sampleListener
             }
+            lastSampleAtMs = now
+            lastSampleElapsedMs = elapsedNow
             appendSampleLocked(next)
             next to sampleListener
         }
@@ -191,13 +322,19 @@ object VpnMetricsStore {
 
     /** `{ latest, samples }` so the UI can seed history (ring order, oldest first). */
     fun currentSnapshotWithSamples(): JSObject {
-        val now = System.currentTimeMillis()
-        val ringCopy = synchronized(lock) { ring.toList() }
+        val now = clock.wallMs()
+        val elapsedNow = clock.elapsedMs()
+        val (latestObj, ringCopy) = synchronized(lock) {
+            expireStalePingLocked(elapsedNow)
+            val latest = currentSnapshotLocked(now, elapsedNow)
+            latest to ring.toList()
+        }
         val out = JSObject()
-        out.put("latest", currentSnapshot())
+        out.put("latest", latestObj)
         val arr = JSArray()
         for (sample in ringCopy) {
-            arr.put(sample.toJSObject(stale = isStale(sample.sampledAtMs, now)))
+            val cleaned = stripExpiredPing(sample, now)
+            arr.put(cleaned.toJSObject(stale = isStale(sample.sampledAtMs, now)))
         }
         out.put("samples", arr)
         return out
@@ -207,13 +344,42 @@ object VpnMetricsStore {
     internal fun ringSizeForTests(): Int = synchronized(lock) { ring.size }
 
     fun currentSnapshot(): JSObject {
-        val now = System.currentTimeMillis()
-        val latest = synchronized(lock) { ring.lastOrNull() }
+        val now = clock.wallMs()
+        val elapsedNow = clock.elapsedMs()
+        return synchronized(lock) {
+            expireStalePingLocked(elapsedNow)
+            currentSnapshotLocked(now, elapsedNow)
+        }
+    }
+
+    private fun currentSnapshotLocked(nowWallMs: Long, nowElapsedMs: Long): JSObject {
+        val latest = ring.lastOrNull()
         if (latest == null) {
-            return unavailableSample(now, sessionId = sessionMetricsId, seq = 0L)
+            return unavailableSample(nowWallMs, sessionId = sessionMetricsId, seq = 0L)
                 .toJSObject(stale = true)
         }
-        return latest.toJSObject(stale = isStale(latest.sampledAtMs, now))
+        val stale = lastSampleElapsedMs?.let { nowElapsedMs - it > STALE_AFTER_MS }
+            ?: isStale(latest.sampledAtMs, nowWallMs)
+        val cleaned = stripExpiredPing(latest, nowWallMs)
+        return cleaned.toJSObject(stale = stale)
+    }
+
+    private fun expireStalePingLocked(nowElapsedMs: Long) {
+        val pingElapsed = livePingElapsedMs ?: return
+        if (nowElapsedMs - pingElapsed > PING_STALE_AFTER_MS) {
+            livePingMs = null
+            livePingWallMs = null
+            livePingElapsedMs = null
+        }
+    }
+
+    private fun stripExpiredPing(sample: MetricsSample, nowWallMs: Long): MetricsSample {
+        val pingAt = sample.pingSampledAtMs ?: return sample
+        return if (nowWallMs - pingAt > PING_STALE_AFTER_MS) {
+            sample.copy(pingMs = null, pingSampledAtMs = null)
+        } else {
+            sample
+        }
     }
 
     internal fun shouldSampleNow(
@@ -253,12 +419,20 @@ object VpnMetricsStore {
     private fun isCurrentSession(expectedSessionId: String?): Boolean =
         expectedSessionId == null || synchronized(lock) { expectedSessionId == sessionMetricsId }
 
-    private fun buildCounterSampleLocked(nowMs: Long, current: UidCounters): MetricsSample {
+    private fun buildCounterSampleLocked(
+        nowWallMs: Long,
+        nowElapsedMs: Long,
+        current: UidCounters,
+    ): MetricsSample {
+        expireStalePingLocked(nowElapsedMs)
         if (!current.supported) {
-            return unavailableSample(nowMs, sessionMetricsId, sampleSeq)
+            return unavailableSample(nowWallMs, sessionMetricsId, sampleSeq).copy(
+                pingMs = livePingMs,
+                pingSampledAtMs = livePingWallMs,
+                connectedSinceMs = connectedSinceMs,
+            )
         }
-        // Baseline missing (unsupported at session start) or counters went backwards
-        // (uid stats reset): rebase so totals restart from 0 and bps is never negative.
+        // Baseline missing or counters went backwards (uid stats reset): rebase cleanly.
         var base = baseline
         var rebased = false
         if (base == null || current.rxBytes < base.rxBytes || current.txBytes < base.txBytes) {
@@ -266,27 +440,30 @@ object VpnMetricsStore {
             baseline = current
             rebased = true
         }
-        val rx = current.rxBytes - base.rxBytes
-        val tx = current.txBytes - base.txBytes
+        val rx = carriedRxBytes + (current.rxBytes - base.rxBytes)
+        val tx = carriedTxBytes + (current.txBytes - base.txBytes)
         val prev = ring.lastOrNull()?.takeIf {
             !rebased && it.source == Source.PROCESS_COUNTERS && it.sessionId == sessionMetricsId
         }
         var rxBps: Long? = null
         var txBps: Long? = null
         if (prev != null && rx >= prev.rxBytesTotal && tx >= prev.txBytesTotal) {
-            val dt = nowMs - prev.sampledAtMs
+            val monoDt = lastSampleElapsedMs?.let { nowElapsedMs - it }?.takeIf { it > 0L }
+            val dt = monoDt ?: (nowWallMs - prev.sampledAtMs)
             rxBps = computeBps(rx - prev.rxBytesTotal, dt)
             txBps = computeBps(tx - prev.txBytesTotal, dt)
         }
         sampleSeq += 1L
         return MetricsSample(
-            pingMs = null,
+            pingMs = livePingMs,
+            pingSampledAtMs = livePingWallMs,
             rxBytesTotal = rx,
             txBytesTotal = tx,
             rxBps = rxBps,
             txBps = txBps,
-            sampledAtMs = nowMs,
+            sampledAtMs = nowWallMs,
             source = Source.PROCESS_COUNTERS,
+            connectedSinceMs = connectedSinceMs,
             sessionId = sessionMetricsId,
             seq = sampleSeq,
         )
@@ -304,7 +481,9 @@ object VpnMetricsStore {
             ring.removeFirst()
         }
         ring.addLast(sample)
-        persistAggregatesLocked()
+        if (sampleSeq == 1L || sampleSeq % PERSIST_EVERY_N_SAMPLES == 0L) {
+            persistAggregatesLocked()
+        }
     }
 
     private fun hydrateAggregatesLocked() {
@@ -321,13 +500,15 @@ object VpnMetricsStore {
                 val entry = samples.getJSONObject(index)
                 ring.addLast(
                     MetricsSample(
-                        pingMs = entry.optInt("ping_ms", -1).takeIf { it >= 0 },
+                        pingMs = entry.optInt("ping_ms", -1).takeIf { it > 0 },
+                        pingSampledAtMs = entry.optLong("ping_sampled_at", 0L).takeIf { it > 0L },
                         rxBytesTotal = entry.optLong("rx_bytes_total", 0L),
                         txBytesTotal = entry.optLong("tx_bytes_total", 0L),
                         rxBps = entry.optLong("rx_bps", -1L).takeIf { it >= 0L },
                         txBps = entry.optLong("tx_bps", -1L).takeIf { it >= 0L },
                         sampledAtMs = entry.optLong("sampled_at", 0L),
                         source = entry.optString("source", Source.UNAVAILABLE),
+                        connectedSinceMs = entry.optLong("connected_since", 0L).takeIf { it > 0L },
                         sessionId = entry.optString("session_id", ""),
                         seq = entry.optLong("seq", 0L),
                     ),
@@ -338,6 +519,7 @@ object VpnMetricsStore {
             }
             lastSampleAtMs = payload.optLong("last_sample_at", 0L).takeIf { it > 0L }
             sessionMetricsId = payload.optString("session_id", sessionMetricsId)
+            connectedSinceMs = payload.optLong("connected_since", 0L).takeIf { it > 0L }
             sampleSeq = payload.optLong("sample_seq", sampleSeq)
         } catch (_: Exception) {
             ring.clear()
@@ -353,6 +535,9 @@ object VpnMetricsStore {
             if (sample.pingMs != null) {
                 entry.put("ping_ms", sample.pingMs)
             }
+            if (sample.pingSampledAtMs != null) {
+                entry.put("ping_sampled_at", sample.pingSampledAtMs)
+            }
             entry.put("rx_bytes_total", sample.rxBytesTotal)
             entry.put("tx_bytes_total", sample.txBytesTotal)
             if (sample.rxBps != null) {
@@ -363,6 +548,9 @@ object VpnMetricsStore {
             }
             entry.put("sampled_at", sample.sampledAtMs)
             entry.put("source", sample.source)
+            if (sample.connectedSinceMs != null) {
+                entry.put("connected_since", sample.connectedSinceMs)
+            }
             entry.put("session_id", sample.sessionId)
             entry.put("seq", sample.seq)
             samples.put(entry)
@@ -372,6 +560,9 @@ object VpnMetricsStore {
         payload.put("samples", samples)
         payload.put("session_id", sessionMetricsId)
         payload.put("sample_seq", sampleSeq)
+        if (connectedSinceMs != null) {
+            payload.put("connected_since", connectedSinceMs)
+        }
         if (lastSampleAtMs != null) {
             payload.put("last_sample_at", lastSampleAtMs)
         }
@@ -385,12 +576,14 @@ object VpnMetricsStore {
     private fun unavailableSample(nowMs: Long, sessionId: String, seq: Long): MetricsSample {
         return MetricsSample(
             pingMs = null,
+            pingSampledAtMs = null,
             rxBytesTotal = 0L,
             txBytesTotal = 0L,
             rxBps = null,
             txBps = null,
             sampledAtMs = nowMs,
             source = Source.UNAVAILABLE,
+            connectedSinceMs = null,
             sessionId = sessionId,
             seq = seq,
         )

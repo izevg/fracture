@@ -22,7 +22,7 @@ const neoColors = {
   "outline-variant": neoColor("neo-outline-variant", "67 73 51"),
   "on-primary": neoColor("neo-on-primary", "37 54 0"),
   "primary-container": neoColor("neo-primary-container", "183 247 0"),
-  "on-primary-container": neoColor("neo-on-primary-container", "80 110 0"),
+  "on-primary-container": neoColor("neo-on-primary-container", "20 31 0"),
   "inverse-primary": neoColor("neo-inverse-primary", "75 103 0"),
   "primary-fixed": neoColor("neo-primary-fixed", "183 247 0"),
   "primary-fixed-dim": neoColor("neo-primary-fixed-dim", "160 216 0"),
@@ -30,7 +30,7 @@ const neoColors = {
   "on-primary-fixed-variant": neoColor("neo-on-primary-fixed-variant", "55 78 0"),
   "on-secondary": neoColor("neo-on-secondary", "16 0 169"),
   "secondary-container": neoColor("neo-secondary-container", "49 49 192"),
-  "on-secondary-container": neoColor("neo-on-secondary-container", "176 178 255"),
+  "on-secondary-container": neoColor("neo-on-secondary-container", "225 224 255"),
   "secondary-fixed": neoColor("neo-secondary-fixed", "225 224 255"),
   "secondary-fixed-dim": neoColor("neo-secondary-fixed-dim", "192 193 255"),
   "on-secondary-fixed": neoColor("neo-on-secondary-fixed", "7 0 108"),
@@ -38,7 +38,7 @@ const neoColors = {
   tertiary: neoColor("neo-tertiary", "255 255 255"),
   "on-tertiary": neoColor("neo-on-tertiary", "0 54 58"),
   "tertiary-container": neoColor("neo-tertiary-container", "125 244 255"),
-  "on-tertiary-container": neoColor("neo-on-tertiary-container", "0 111 119"),
+  "on-tertiary-container": neoColor("neo-on-tertiary-container", "0 32 34"),
   "tertiary-fixed": neoColor("neo-tertiary-fixed", "125 244 255"),
   "tertiary-fixed-dim": neoColor("neo-tertiary-fixed-dim", "0 219 233"),
   "on-tertiary-fixed": neoColor("neo-on-tertiary-fixed", "0 32 34"),
@@ -56,40 +56,44 @@ export default {
   theme: {
     extend: {
       colors: {
-        // shadcn semantic tokens — hsl CSS variables from index.css
-        background: "hsl(var(--background))",
-        foreground: "hsl(var(--foreground))",
+        // shadcn semantic tokens — color variables from index.css
+        background: "var(--background)",
+        foreground: "var(--foreground)",
         card: {
-          DEFAULT: "hsl(var(--card))",
-          foreground: "hsl(var(--card-foreground))",
+          DEFAULT: "var(--card)",
+          foreground: "var(--card-foreground)",
         },
         primary: {
-          DEFAULT: "hsl(var(--primary))",
-          foreground: "hsl(var(--primary-foreground))",
+          DEFAULT: "var(--primary)",
+          foreground: "var(--primary-foreground)",
         },
         secondary: {
-          DEFAULT: "hsl(var(--secondary))",
-          foreground: "hsl(var(--secondary-foreground))",
+          DEFAULT: "var(--secondary)",
+          foreground: "var(--secondary-foreground)",
         },
         muted: {
-          DEFAULT: "hsl(var(--muted))",
-          foreground: "hsl(var(--muted-foreground))",
+          DEFAULT: "var(--muted)",
+          foreground: "var(--muted-foreground)",
         },
         accent: {
-          DEFAULT: "hsl(var(--accent))",
-          foreground: "hsl(var(--accent-foreground))",
+          DEFAULT: "var(--accent)",
+          foreground: "var(--accent-foreground)",
         },
         destructive: {
-          DEFAULT: "hsl(var(--destructive))",
-          foreground: "hsl(var(--destructive-foreground))",
+          DEFAULT: "var(--destructive)",
+          foreground: "var(--destructive-foreground)",
         },
-        border: "hsl(var(--border))",
-        input: "hsl(var(--input))",
-        ring: "hsl(var(--ring))",
+        border: "var(--border)",
+        input: "var(--input)",
+        ring: "var(--ring)",
         // Neo-Vortex Material tokens
         ...neoColors,
       },
       fontFamily: {
+        headline: ["Space Grotesk Variable", "Space Grotesk", "sans-serif"],
+        body: ["Geist Variable", "Geist", "sans-serif"],
+        code: ["JetBrains Mono Variable", "JetBrains Mono", "monospace"],
+        label: ["JetBrains Mono Variable", "JetBrains Mono", "monospace"],
         display: ["Space Grotesk Variable", "Space Grotesk", "sans-serif"],
         "headline-lg": ["Space Grotesk Variable", "Space Grotesk", "sans-serif"],
         "headline-lg-mobile": ["Space Grotesk Variable", "Space Grotesk", "sans-serif"],
@@ -101,43 +105,46 @@ export default {
         display: [
           "48px",
           {
-            lineHeight: "1.1",
+            lineHeight: "52px",
             letterSpacing: "-0.02em",
             fontWeight: "700",
           },
         ],
+        "display-mobile": ["32px", { lineHeight: "38px", fontWeight: "700", letterSpacing: "-0.02em" }],
+        "headline-sm": ["18px", { lineHeight: "24px", fontWeight: "600" }],
+        "body-sm": ["13px", { lineHeight: "19px", fontWeight: "400" }],
         "headline-lg": [
           "32px",
           {
-            lineHeight: "1.2",
+            lineHeight: "38px",
             fontWeight: "600",
           },
         ],
         "headline-lg-mobile": [
-          "24px",
+          "22px",
           {
-            lineHeight: "1.2",
+            lineHeight: "28px",
             fontWeight: "600",
           },
         ],
         "body-md": [
-          "16px",
+          "15px",
           {
-            lineHeight: "1.6",
+            lineHeight: "23px",
             fontWeight: "400",
           },
         ],
         "code-sm": [
           "13px",
           {
-            lineHeight: "1.4",
+            lineHeight: "18px",
             fontWeight: "500",
           },
         ],
         "label-caps": [
           "11px",
           {
-            lineHeight: "1",
+            lineHeight: "14px",
             letterSpacing: "0.1em",
             fontWeight: "700",
           },
@@ -150,35 +157,34 @@ export default {
         "grid-gutter": "20px",
       },
       borderRadius: {
-        sm: "0.125rem",
-        DEFAULT: "0.25rem",
-        md: "0.375rem",
-        lg: "0.5rem",
-        xl: "0.75rem",
+        sm: "4px",
+        DEFAULT: "6px",
+        md: "8px",
+        lg: "12px",
+        xl: "16px",
         full: "9999px",
       },
+      backdropBlur: { md: "12px" },
       transitionDuration: {
+        press: "var(--neo-motion-press)",
+        hover: "var(--neo-motion-hover)",
+        tab: "var(--neo-motion-tab)",
+        sheet: "var(--neo-motion-sheet)",
         200: "200ms",
         300: "300ms",
         500: "500ms",
         700: "700ms",
       },
       transitionTimingFunction: {
-        "ease-out": "cubic-bezier(0, 0, 0.2, 1)",
+        emil: "var(--neo-ease-emil)",
+        sheet: "var(--neo-ease-sheet)",
+        "ease-out": "cubic-bezier(0.22, 1, 0.36, 1)",
         linear: "linear",
       },
       keyframes: {
         "neo-pulse-glow": {
-          "0%, 100%": {
-            opacity: "1",
-            boxShadow:
-              "0 0 15px rgba(183, 247, 0, 0.5), 0 0 30px rgba(183, 247, 0, 0.2)",
-          },
-          "50%": {
-            opacity: "0.7",
-            boxShadow:
-              "0 0 5px rgba(183, 247, 0, 0.3), 0 0 10px rgba(183, 247, 0, 0.1)",
-          },
+          "0%, 100%": { opacity: "1" },
+          "50%": { opacity: "0.82" },
         },
         "neo-ping-ring": {
           "0%": {
@@ -186,42 +192,25 @@ export default {
             opacity: "0.4",
           },
           "75%, 100%": {
-            transform: "scale(2)",
+            transform: "scale(1.6)",
             opacity: "0",
           },
         },
         "neo-topology-dash": {
-          to: { strokeDashoffset: "-8" },
-        },
-        "neo-terminal-cursor": {
-          "0%, 49%": { opacity: "1" },
-          "50%, 100%": { opacity: "0" },
-        },
-        "neo-scanline": {
-          "0%": { transform: "translateY(-100%)" },
-          "100%": { transform: "translateY(100vh)" },
+          from: { opacity: "0.72" },
+          to: { opacity: "1" },
         },
         "neo-connecting-dot-bounce": {
           "0%, 100%": { transform: "translateY(0)" },
           "50%": { transform: "translateY(-4px)" },
         },
         "neo-status-pulse": {
-          "0%, 100%": {
-            opacity: "1",
-            boxShadow: "0 0 8px rgba(183, 247, 0, 0.8)",
-          },
-          "50%": {
-            opacity: "0.55",
-            boxShadow: "0 0 4px rgba(183, 247, 0, 0.35)",
-          },
+          "0%, 100%": { opacity: "1" },
+          "50%": { opacity: "0.55" },
         },
         "neo-wizard-progress-glow": {
-          "0%, 100%": {
-            boxShadow: "0 0 8px rgba(183, 247, 0, 0.5)",
-          },
-          "50%": {
-            boxShadow: "0 0 14px rgba(183, 247, 0, 0.75)",
-          },
+          "0%, 100%": { opacity: "1" },
+          "50%": { opacity: "0.85" },
         },
         "neo-verified-pulse": {
           "0%, 100%": { opacity: "1" },
@@ -234,21 +223,19 @@ export default {
       },
       animation: {
         "neo-pulse-glow":
-          "neo-pulse-glow 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
+          "neo-pulse-glow 240ms var(--neo-ease-emil) 1",
         "neo-ping-ring":
-          "neo-ping-ring 1.5s cubic-bezier(0, 0, 0.2, 1) infinite",
-        "neo-topology-dash": "neo-topology-dash 2s linear infinite",
-        "neo-terminal-cursor": "neo-terminal-cursor 1s step-end infinite",
-        "neo-scanline": "neo-scanline 8s linear infinite",
+          "neo-ping-ring 1.5s var(--neo-ease-emil) 1",
+        "neo-topology-dash": "neo-topology-dash 240ms var(--neo-ease-emil) 1",
         "neo-connecting-dot":
           "neo-connecting-dot-bounce 1s cubic-bezier(0.4, 0, 0.6, 1) infinite",
         "neo-status-pulse":
-          "neo-status-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
+          "neo-status-pulse 240ms var(--neo-ease-emil) 1",
         "neo-wizard-progress-glow":
-          "neo-wizard-progress-glow 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
+          "neo-wizard-progress-glow 240ms var(--neo-ease-emil) 1",
         "neo-verified-pulse":
-          "neo-verified-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
-        "neo-log-line-enter": "neo-log-line-enter 300ms cubic-bezier(0, 0, 0.2, 1) forwards",
+          "neo-verified-pulse 240ms var(--neo-ease-emil) 1",
+        "neo-log-line-enter": "neo-log-line-enter var(--neo-motion-tab) var(--neo-ease-emil) forwards",
       },
     },
   },

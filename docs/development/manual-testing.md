@@ -40,11 +40,11 @@ The arm64 `1.1.0` release candidate from GitHub Actions also passed all three sc
 
 On Ubuntu 22.04 amd64, the `1.1.0` DEB installed and started the system service. The packaged GNOME companion applied the proxy settings in an isolated user session. Independent HTTP and HTTPS requests passed through Proxy, and Disconnect restored the dconf snapshot. Tunnel passed HTTPS and DNS and restored routes and resolver state after Disconnect, an Xray crash and a service stop. The AppImage runtime reported its version on the native amd64 runner.
 
-## Telemost release verification
+## WebRTC Signaling Channel release verification
 
-The `1.1.0-rc.3` arm64 DMG's bundled Xray and relay sidecar passed an isolated Proxy test through a live Telemost room. The legacy subscription returned HTTP 200 to an ordinary request. The same Xray profile passed an independent HTTPS check directly before the canary and through Telemost during the canary. The temporary creator reported provider signaling, a configuration acknowledgment, and a connection to the configured Xray backend. The rollback removed the temporary service and its files. Existing listener, process and configuration checks matched the baseline.
+The `1.1.0-rc.3` arm64 DMG's bundled Xray and relay sidecar passed an isolated Proxy test through a live WebRTC Signaling Channel. The legacy subscription returned HTTP 200 to an ordinary request. The same Xray profile passed an independent HTTPS check directly before the canary and through the signaling channel during the canary. The temporary relay established a connection to the configured Xray backend. The rollback removed the temporary service and its files. Existing listener, process and configuration checks matched the baseline.
 
-In a separate Tahoe VM, the packaged macOS service installed an HTTPS subscription from the temporary publisher and used Telemost in Proxy mode. An independent HTTPS request returned 200 with the direct routes rejected by the guest. The disconnect command succeeded. The guest's post-disconnect proxy summary differed from the pre-connect summary and requires a separate restoration check. The host network and VPS baseline checks passed.
+In a separate Tahoe VM, the packaged macOS service installed an HTTPS subscription from the temporary publisher and used the signaling channel in Proxy mode. An independent HTTPS request returned 200 with the direct routes rejected by the guest. The disconnect command succeeded. The guest's post-disconnect proxy summary differed from the pre-connect summary and requires a separate restoration check. The host network and VPS baseline checks passed.
 
 The signed Android `1.1.0-rc.3` APK installed over the signed `rc.2` APK and preserved the application UID, first-install time and completed onboarding state. In a separate disposable emulator, the signed `rc.3` APK imported the authorized HTTPS subscription. After the emulator rejected direct traffic, the app offered the relay. Accepting the offer brought up its VPN interface and an independent HTTPS request returned 204 with the direct-endpoint block still in place. The harness timed out locating the disconnect control. It then cleared the app data and removed the temporary device rules and server services. The legacy direct checks passed afterward.
 
@@ -56,11 +56,11 @@ The fixed service, built from the `rc.3` source with the macOS restoration fix a
 
 The installed arm64 `1.1.0-rc.4` DMG (`30f0699`) passed the same Proxy restoration checks in a clean Tahoe VM. The installer passed the DMG permission, build stamp and bundled binary checks.
 
-The `rc.4` Android APK imported the authorized subscription, detected the Telemost relay and offered it after Direct failed. It returned independent HTTPS 204 with direct traffic still denied. Disconnect from the dashboard removed the VPN interface and routes and returned the screen to its disconnected state. The temporary publisher and creator were removed, and the legacy direct checks passed after rollback.
+The `rc.4` Android APK imported the authorized subscription, detected the signaling channel and offered it after Direct failed. It returned independent HTTPS 204 with direct traffic still denied. Disconnect from the dashboard removed the VPN interface and routes and returned the screen to its disconnected state. The temporary publisher and relay were removed, and the legacy direct checks passed after rollback.
 
 On macOS `rc.4`, the packaged service accepted the subscription and completed Connect with the direct routes blocked. The independent HTTPS probes timed out in two attempts. Disconnect restored the guest proxy and resolver settings in both attempts. The legacy direct checks passed before and after the canaries.
 
-The `1.1.0` GitHub Actions DMG passed the live Telemost check in Tahoe. With the direct endpoint routes rejected, three independent HTTPS requests returned 204, 200 and 200. The temporary creator reached the configured Xray backend. Disconnect restored the guest proxy and resolver settings. The temporary services stopped, and ordinary Xray clients passed their direct checks before and after the canary.
+The `1.1.0` GitHub Actions DMG passed the live signaling channel check in Tahoe. With the direct endpoint routes rejected, three independent HTTPS requests returned 204, 200 and 200. The temporary relay reached the configured Xray backend. Disconnect restored the guest proxy and resolver settings. The temporary services stopped, and ordinary Xray clients passed their direct checks before and after the canary.
 
 The signed `1.1.0` Android APK installed over `rc.4`, launched and preserved notification and VPN permissions. The APK and AAB both verified against the certificate used for `rc.4`.
 

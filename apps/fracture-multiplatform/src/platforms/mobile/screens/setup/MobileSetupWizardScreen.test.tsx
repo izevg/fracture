@@ -13,7 +13,7 @@ vi.mock("@/shared/ipc/tauri", async () => {
   return { ...m, isTauriRuntime: () => true };
 });
 
-import { __resetMockState } from "@/shared/ipc/mock";
+import { __resetMockState, saveMobileOnboarding } from "@/shared/ipc/mock";
 import { useMobileApp } from "@/platforms/mobile/useMobileApp";
 
 import { MobileSetupWizardScreen } from "./MobileSetupWizardScreen";
@@ -46,32 +46,22 @@ describe("MobileSetupWizardScreen machine wiring", () => {
     registerWizardBackHandler(null);
   });
 
-  it("clicks through welcome → permissions and Back stays on welcome", async () => {
+  it("resumes the permissions stage and returns to subscription on Back", async () => {
+    await saveMobileOnboarding({
+      wizard_step: "permissions",
+      vpn_disclosure_accepted_at: "2026-12-05T12:00:00Z",
+    });
     await act(async () => {
       root.render(<Harness />);
     });
-    await vi.waitFor(() => {
-      expect(container.textContent).toContain("Добро пожаловать");
-    });
 
-    const next = Array.from(container.querySelectorAll("button")).find((btn) =>
-      btn.textContent?.includes("Далее"),
+    await vi.waitFor(() => expect(container.textContent).toContain("Разрешения системы"));
+
+    const back = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Назад"),
     );
-    expect(next).toBeTruthy();
-    await act(async () => {
-      next?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-
-    expect(container.textContent).toContain("Подготовка среды");
-    expect(container.textContent).not.toContain("Добро пожаловать в Fracture");
-
-    const back = Array.from(container.querySelectorAll("button")).find((btn) =>
-      btn.textContent?.includes("Назад"),
-    );
-    await act(async () => {
-      back?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-
-    expect(container.textContent).toContain("Добро пожаловать");
+    expect(back).toBeTruthy();
+    await act(async () => back?.click());
+    expect(container.textContent).toContain("Подключите подписку");
   });
 });

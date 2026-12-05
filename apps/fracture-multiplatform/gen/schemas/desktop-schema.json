@@ -209,6 +209,36 @@
         {
           "description": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-registerListener`\n- `allow-removeListener`",
           "type": "string",
+          "const": "android-vk-auth:default",
+          "markdownDescription": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-registerListener`\n- `allow-removeListener`"
+        },
+        {
+          "description": "Enables the registerListener command without any pre-configured scope.",
+          "type": "string",
+          "const": "android-vk-auth:allow-registerListener",
+          "markdownDescription": "Enables the registerListener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the removeListener command without any pre-configured scope.",
+          "type": "string",
+          "const": "android-vk-auth:allow-removeListener",
+          "markdownDescription": "Enables the removeListener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the registerListener command without any pre-configured scope.",
+          "type": "string",
+          "const": "android-vk-auth:deny-registerListener",
+          "markdownDescription": "Denies the registerListener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the removeListener command without any pre-configured scope.",
+          "type": "string",
+          "const": "android-vk-auth:deny-removeListener",
+          "markdownDescription": "Denies the removeListener command without any pre-configured scope."
+        },
+        {
+          "description": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-registerListener`\n- `allow-removeListener`",
+          "type": "string",
           "const": "android-vpn:default",
           "markdownDescription": "Default plugin permissions.\n#### This default permission set includes:\n\n- `allow-registerListener`\n- `allow-removeListener`"
         },

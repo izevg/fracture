@@ -30,6 +30,7 @@ object VpnLogStore {
     const val DEFAULT_TAIL_LIMIT = 200
     const val XRAY_ERROR_LOG_PLACEHOLDER = "__FRACTURE_XRAY_ERROR_LOG__"
     private const val MAX_INGEST_BYTES = 64 * 1024
+    private const val MAX_XRAY_LOG_FILE_BYTES = 8L * 1024L * 1024L
 
     object Level {
         const val DEBUG = "debug"
@@ -50,6 +51,7 @@ object VpnLogStore {
     }
 
     private val lock = Any()
+    private val fileSyncLock = Any()
     private val events = ArrayDeque<LogEvent>(MAX_EVENTS)
     private var nextId = 1L
     private var xrayErrorLogByteOffset = 0L
@@ -103,8 +105,10 @@ object VpnLogStore {
             ?.takeIf { it.isNotEmpty() }
 
         val matched = synchronized(lock) {
+            val latestId = events.lastOrNull()?.id ?: 0L
+            val effectiveAfterId = if (afterId != null && afterId > latestId) null else afterId
             events.filter { event ->
-                val afterCursor = afterId == null || event.id > afterId
+                val afterCursor = effectiveAfterId == null || event.id > effectiveAfterId
                 val sourceMatches = sourceFilter == null || event.source in sourceFilter
                 val levelMatches = levelFilter == null || event.level in levelFilter
                 afterCursor && sourceMatches && levelMatches
@@ -133,54 +137,79 @@ object VpnLogStore {
         }
     }
 
-    fun syncXrayErrorLog(context: Context) {
-        val file = xrayErrorLogFile(context)
-        if (!file.exists()) {
-            return
-        }
-
-        val fileSize = file.length()
-        val startOffset = synchronized(lock) {
-            if (fileSize < xrayErrorLogByteOffset) {
-                xrayErrorLogByteOffset = 0L
+    fun capXrayErrorLog(context: Context) {
+        synchronized(fileSyncLock) {
+            val file = xrayErrorLogFile(context)
+            if (file.exists() && file.length() > MAX_XRAY_LOG_FILE_BYTES) {
+                val rotated = File(file.parentFile, "${file.name}.1")
+                rotated.delete()
+                if (!file.renameTo(rotated)) {
+                    file.delete()
+                }
+                synchronized(lock) {
+                    xrayErrorLogByteOffset = 0L
+                }
             }
-            if (fileSize <= xrayErrorLogByteOffset) {
+        }
+    }
+
+    fun syncXrayErrorLog(context: Context) {
+        synchronized(fileSyncLock) {
+            val file = xrayErrorLogFile(context)
+            if (!file.exists()) {
                 return
             }
-            xrayErrorLogByteOffset
-        }
 
-        val unreadLength = fileSize - startOffset
-        if (unreadLength <= 0L) {
-            return
-        }
-        val readLength = minOf(unreadLength, MAX_INGEST_BYTES.toLong()).toInt()
-        val bytes = ByteArray(readLength)
-        val bytesRead = RandomAccessFile(file, "r").use { reader ->
-            reader.seek(startOffset)
-            reader.read(bytes)
-        }
-        if (bytesRead <= 0) {
-            return
-        }
-        val content = bytes.copyOf(bytesRead).toString(Charsets.UTF_8)
-        val lastNewline = content.lastIndexOf('\n')
-        if (lastNewline < 0) {
-            return
-        }
-
-        val complete = content.substring(0, lastNewline + 1)
-        val consumedBytes = complete.toByteArray(Charsets.UTF_8).size.toLong()
-        synchronized(lock) {
-            xrayErrorLogByteOffset = startOffset + consumedBytes
-        }
-
-        for (line in complete.split('\n')) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) {
-                continue
+            val fileSize = file.length()
+            val startOffset = synchronized(lock) {
+                if (fileSize < xrayErrorLogByteOffset) {
+                    xrayErrorLogByteOffset = 0L
+                }
+                if (fileSize <= xrayErrorLogByteOffset) {
+                    return
+                }
+                xrayErrorLogByteOffset
             }
-            append(inferLevelFromLine(trimmed), Source.XRAY, trimmed)
+
+            val unreadLength = fileSize - startOffset
+            if (unreadLength <= 0L) {
+                return
+            }
+            val readLength = minOf(unreadLength, MAX_INGEST_BYTES.toLong()).toInt()
+            val bytes = ByteArray(readLength)
+            val bytesRead = RandomAccessFile(file, "r").use { reader ->
+                reader.seek(startOffset)
+                reader.read(bytes)
+            }
+            if (bytesRead <= 0) {
+                return
+            }
+            val content = bytes.copyOf(bytesRead).toString(Charsets.UTF_8)
+            val lastNewline = content.lastIndexOf('\n')
+            val complete: String
+            val consumedBytes: Long
+            if (lastNewline >= 0) {
+                complete = content.substring(0, lastNewline + 1)
+                consumedBytes = complete.toByteArray(Charsets.UTF_8).size.toLong()
+            } else if (bytesRead >= MAX_INGEST_BYTES) {
+                // Single overlong line without '\n': advance anyway so ingestion never wedges.
+                complete = content
+                consumedBytes = bytesRead.toLong()
+            } else {
+                return
+            }
+
+            synchronized(lock) {
+                xrayErrorLogByteOffset = startOffset + consumedBytes
+            }
+
+            for (line in complete.split('\n')) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) {
+                    continue
+                }
+                append(inferLevelFromLine(trimmed), Source.XRAY, trimmed)
+            }
         }
     }
 

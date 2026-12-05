@@ -18,11 +18,9 @@ export interface NeoSidebarProps {
 function NeoSidebarLink({
   item,
   onSelect,
-  footer = false,
 }: {
   item: NeoNavItem;
   onSelect?: (id: string) => void;
-  footer?: boolean;
 }) {
   return (
     <button
@@ -32,24 +30,16 @@ function NeoSidebarLink({
       title={item.label}
       onClick={() => onSelect?.(item.id)}
       className={cn(
-        "neo-nav-pop neo-focus-ring group flex w-full items-center rounded-lg p-3",
-        footer && "active:scale-95!",
+        "neo-nav-pop neo-focus-ring flex min-h-[44px] w-full items-center gap-3 rounded-lg border px-3 py-2 text-left font-body text-body-md",
         item.active
-          ? "neo-sidebar-active-shimmer border border-primary-fixed/20 bg-primary-container/10 text-primary-fixed neo-connected-glow-reduced"
-          : "border border-transparent text-on-surface-variant hover:bg-surface-container hover:text-on-surface",
+          ? "border-primary-fixed/50 bg-primary-container/15 text-primary-fixed"
+          : "border-transparent text-on-surface-variant hover:bg-surface-container hover:text-on-surface",
       )}
     >
-      <span
-        className={cn(
-          "flex shrink-0 items-center justify-center transition-transform duration-300 group-hover:scale-110 [&_svg]:size-6",
-          item.active && "neo-text-glow-primary",
-        )}
-      >
+      <span className="flex shrink-0 items-center justify-center [&_svg]:size-5" aria-hidden="true">
         {item.icon}
       </span>
-      <span className="ml-4 hidden font-label-caps text-label-caps uppercase tracking-widest lg:block">
-        {item.label}
-      </span>
+      <span className="min-w-0 wrap-anywhere">{item.label}</span>
     </button>
   );
 }
@@ -61,30 +51,29 @@ export const NeoSidebar = React.forwardRef<HTMLElement, NeoSidebarProps>(
         ref={ref}
         aria-label="Боковая навигация"
         className={cn(
-          "relative z-40 flex h-full w-20 shrink-0 flex-col overflow-hidden border-r border-outline-variant/20 bg-surface-container-lowest transition-all duration-300 lg:w-60",
+          "relative z-40 flex h-full w-60 shrink-0 flex-col overflow-hidden border-r border-outline-variant/35 bg-surface-container-lowest",
           className,
         )}
       >
         {brand !== undefined && (
-          <div className="flex h-20 min-w-0 items-center justify-center overflow-hidden border-b border-outline-variant/20 px-2 lg:px-4">
+          <div className="flex h-20 min-w-0 items-center justify-center overflow-hidden border-b border-outline-variant/35 px-4">
             {brand}
           </div>
         )}
 
-        <div className="flex flex-1 flex-col gap-2 px-3 py-6">
+        <div className="flex flex-1 flex-col gap-1.5 p-4">
           {items.map((item) => (
             <NeoSidebarLink key={item.id} item={item} onSelect={onItemSelect} />
           ))}
         </div>
 
         {footerItems && footerItems.length > 0 && (
-          <div className="mb-4 border-t border-outline-variant/20 p-3">
+          <div className="flex flex-col gap-1.5 border-t border-outline-variant/35 p-4">
             {footerItems.map((item) => (
               <NeoSidebarLink
                 key={item.id}
                 item={item}
                 onSelect={onItemSelect}
-                footer
               />
             ))}
           </div>

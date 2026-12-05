@@ -8,9 +8,11 @@ use crate::error::{IpcErrorKind, ProxyError};
 use crate::profile::features::SubscriptionCapabilities;
 use crate::profile::progress::SubscriptionProgress;
 use crate::protocol::subscription::{SubscriptionMetadata, SubscriptionSource};
+use crate::relay_auth::{VkAuthStatus, VkTurnTestResult};
 use crate::state::status::StatusSnapshot;
 use crate::telemetry::logs::{LogEvent, LogLevel, LogSource};
 use crate::telemetry::metrics::RuntimeMetricsSnapshot;
+use crate::telemetry::paths::TransportPathsSnapshot;
 
 /// Whitelisted commands the tray may send to the service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +23,17 @@ use crate::telemetry::metrics::RuntimeMetricsSnapshot;
 pub enum IpcCommand {
     GetStatus,
     GetMetrics,
+    GetMetricsHistory,
+    GetTransportPaths {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        allow_relay_fallback: Option<bool>,
+    },
+    CompareTransportPaths {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        allow_relay_fallback: Option<bool>,
+    },
     EnableProxy,
     DisableProxy,
     /// Preferred connect command. `None` and `Some(Proxy)` map to the enable path.
@@ -30,6 +43,10 @@ pub enum IpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         allow_relay_fallback: Option<bool>,
+        /// Force a specific relay binding ID (e.g. `vk-turn-fvds1`) instead of Direct.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        preferred_binding_id: Option<String>,
     },
     /// Preferred disconnect command (alias of [`IpcCommand::DisableProxy`]).
     Disconnect,
@@ -62,6 +79,18 @@ pub enum IpcCommand {
         sources: Option<Vec<LogSource>>,
         levels: Option<Vec<LogLevel>>,
     },
+    GetVkAuthStatus,
+    SaveVkAuthToken {
+        access_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional))]
+        user_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+        expires_in_secs: Option<u64>,
+    },
+    ClearVkAuthToken,
+    TestVkTurnCredentials,
 }
 
 /// Typed response envelope returned by the service.
@@ -74,6 +103,13 @@ pub enum IpcResponse {
     },
     Metrics {
         snapshot: RuntimeMetricsSnapshot,
+    },
+    MetricsHistory {
+        latest: RuntimeMetricsSnapshot,
+        samples: Vec<RuntimeMetricsSnapshot>,
+    },
+    TransportPaths {
+        snapshot: TransportPathsSnapshot,
     },
     Config {
         config: AppConfig,
@@ -98,6 +134,12 @@ pub enum IpcResponse {
         events: Vec<LogEvent>,
         #[cfg_attr(feature = "ts", ts(type = "number | null"))]
         next_cursor: Option<u64>,
+    },
+    VkAuthStatus {
+        status: VkAuthStatus,
+    },
+    VkTurnTest {
+        result: VkTurnTestResult,
     },
     Ok,
     Error {
@@ -173,6 +215,7 @@ mod tests {
         let response = IpcResponse::Metrics {
             snapshot: RuntimeMetricsSnapshot {
                 ping_ms: Some(25),
+                ping_sampled_at: Some(1_700_000_000_000),
                 rx_bytes_total: 10_000,
                 tx_bytes_total: 5_000,
                 rx_bps: Some(2_000),
@@ -180,6 +223,9 @@ mod tests {
                 sampled_at: 1_700_000_000_000,
                 source: MetricsSource::XrayObservatory,
                 stale: false,
+                connected_since: Some(1_699_999_900_000),
+                session_id: Some("sess-1".to_string()),
+                seq: Some(1),
             },
         };
         let json = serde_json::to_string(&response).unwrap();

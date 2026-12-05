@@ -578,6 +578,7 @@ mod tests {
             status: Some(200),
             bytes,
             elapsed_ms: 10,
+            transfer_ms: None,
             error_kind: None,
         }
     }

@@ -124,11 +124,13 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Package notarized macOS arm64
+    name: Package macOS arm64
     if: github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 85
     environment: macos-signing
+    outputs:
+      notarize: ${{ steps.signing.outputs.notarize }}
     env:
       RELEASE_VERSION: ${{ inputs.version }}
       FRACTURE_UPDATER_PUBLIC_KEY: ${{ vars.FRACTURE_UPDATER_PUBLIC_KEY }}
@@ -150,8 +152,22 @@ jobs:
           test -n "$FRACTURE_UPDATER_PUBLIC_KEY"
           ./scripts/release/bump-version.sh --no-changelog "$RELEASE_VERSION"
           ./scripts/ci/check-version.sh
+      - name: Select macOS signing mode
+        id: signing
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_API_KEY_P8" ]]; then
+            echo 'notarize=1' >> "$GITHUB_OUTPUT"
+          else
+            echo 'notarize=0' >> "$GITHUB_OUTPUT"
+          fi
       - name: Build application and bundled executables
         shell: bash
+        env:
+          FRACTURE_MACOS_NOTARIZE: ${{ steps.signing.outputs.notarize }}
         run: |
           umask 022
           ./scripts/release/verify-submodule.sh
@@ -159,17 +175,22 @@ jobs:
           ./build/xray/generate-manifest.sh
           cd apps/fracture-multiplatform
           pnpm install --frozen-lockfile
-          cargo tauri build --no-bundle --ci
+          if [[ "$FRACTURE_MACOS_NOTARIZE" == 1 ]]; then
+            cargo tauri build --no-bundle --ci
+          else
+            APPLE_SIGNING_IDENTITY=- cargo tauri build --bundles dmg --ci
+          fi
       - name: Sign application, bundled executables and DMG
+        if: steps.signing.outputs.notarize == '1'
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: ./scripts/release/sign/macos-bundle.sh --ci-keychain
-      - name: Notarize, validate and stage DMG
+      - name: Validate and stage DMG, notarizing Developer ID builds
         shell: bash
         env:
-          FRACTURE_MACOS_NOTARIZE: '1'
+          FRACTURE_MACOS_NOTARIZE: ${{ steps.signing.outputs.notarize }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -263,6 +284,7 @@ jobs:
     env:
       RELEASE_VERSION: ${{ inputs.version }}
       SOURCE_SHA: ${{ inputs.source || github.sha }}
+      FRACTURE_MACOS_NOTARIZE: ${{ needs.build-macos.outputs.notarize }}
     outputs:
       version: ${{ steps.notes.outputs.version }}
     steps:
@@ -304,7 +326,12 @@ jobs:
           python3 scripts/release/publish/updates.py release-assets "$RELEASE_VERSION"
           echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
           {
-            printf '%s\n\n' '> The macOS DMG is Developer ID signed and notarized. Windows is unsigned. The in-app updater verifies its own cryptographic signature.'
+            case "$FRACTURE_MACOS_NOTARIZE" in
+              1) macos_note='The macOS DMG is Developer ID signed and notarized.' ;;
+              0) macos_note='The macOS DMG has no Developer ID signature or notarization. The app uses an ad-hoc signature. macOS may require approval in System Settings.' ;;
+              *) echo 'error: missing macOS signing mode' >&2; exit 1 ;;
+            esac
+            printf '> %s Windows is unsigned. The in-app updater verifies its own cryptographic signature.\n\n' "$macos_note"
             cat release-assets/CHANGELOG.md
           } > release-notes.md
       - name: Install update signature verifier

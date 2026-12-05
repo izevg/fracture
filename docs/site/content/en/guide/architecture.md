@@ -1,42 +1,56 @@
 +++
 title = "How Fracture works"
-description = "Follow traffic from the app through Xray, with or without a relay."
+description = "Explore the desktop and Android runtimes, signaling transports, and update flow."
 weight = 30
 +++
 
-## Direct connections
+## Desktop hexagonal architecture
 
-The desktop UI talks to a background service over local authenticated IPC. The service owns the Xray process and applies the selected OS network strategy. Android uses the system VPN API to capture traffic. Xray then uses the outbound from the selected profile.
-
-```mermaid
-flowchart LR
-    Apps["Applications"] --> Mode["Proxy or TUN"]
-    Mode --> Xray["Xray client"]
-    Xray -->|Direct VLESS or REALITY| Server["Your Xray server"]
-    Server --> Sites["Destinations"]
-```
-
-The desktop service saves the network settings it changes and restores them when the session ends. In Tunnel mode it keeps an uplink route for the proxy endpoint so Xray can reach it outside the TUN interface.
-
-## Discovery and relay
-
-Fracture adds `Fracture-Discovery: 1` when fetching an HTTPS subscription. An enabled origin returns the familiar subscription and can advertise an authenticated same-origin capabilities URL. Fracture ties the response to the specific profile and its expiry.
+The desktop UI sends typed commands through local IPC, which authenticates the peer before forwarding requests. A single command actor owns connection state and coordinates Xray, network changes, and transport selection. The OS adapter snapshots the settings before applying changes and restores them on disconnect or recovery.
 
 ```mermaid
-sequenceDiagram
-    participant A as Fracture
-    participant O as Subscription origin
-    participant R as Telemost room
-    participant C as Relay creator on VPS
-    participant X as Loopback Xray inbound
-    A->>O: GET subscription with discovery
-    O-->>A: Original subscription and capabilities path
-    A->>O: GET authorized capabilities
-    O-->>A: Profile-bound relay credentials
-    A->>R: Join room after relay opt-in
-    C->>R: Join as operator-controlled peer
-    A->>C: Authenticate the relay over media
-    C->>X: Forward only to the configured TCP inbound
+flowchart TD
+    UI["Desktop UI shell"] --> IPC["Authenticated IPC boundary"]
+    IPC --> Actor["Single-owner command actor"]
+    Actor --> OS["OS network adapter: snapshot, apply, restore"]
+    Actor --> Xray["Xray core"]
+    Actor --> Registry["Pluggable transport registry"]
 ```
 
-The VLESS/REALITY session still ends at the operator's Xray backend. The relay transports the stream and authenticates the creator and client. Ordinary Xray clients keep using the same subscription and direct endpoint. [Wire contract](https://github.com/izevg/fracture/blob/main/docs/architecture/wl-bypass/contract/manifest.md)
+## Mobile and Android TV architecture
+
+The Android UI adapts to phones, tablets, and TVs. Android's VpnService owns the VPN lifecycle and runs Xray locally. On Android TV, a phone can scan a QR code and send a subscription through a temporary HTTP listener on the TV. The transfer requires the same local Wi-Fi network and works without internet access.
+
+```mermaid
+flowchart TD
+    UI["Adaptive UI: phone, tablet, TV"] --> VPN["VpnService and local runtime"]
+    UI --> TV["Android TV pairing screen"]
+    TV <-->|"Temporary pairing session"| LAN["Local Wi-Fi HTTP listener"]
+    LAN <-->|"Scan QR, send subscription"| Phone["Phone browser"]
+```
+
+## Pluggable signaling transports
+
+The core requests a connection through a transport port. The registry resolves the route to Direct, a credential-backed ICE Signaling Channel, or a subscription-provisioned WebRTC Signaling Channel. The alternate paths require user consent. The selected Xray profile still identifies the destination. [Signaling relays]({{< relref "/server/signaling-relays" >}})
+
+```mermaid
+flowchart TD
+    Port["Core transport port"] --> Registry["Transport registry"]
+    Registry --> Direct["Direct adapter"]
+    Registry --> ICE["ICE Signaling Channel adapter"]
+    Registry --> RTC["WebRTC Signaling Channel adapter"]
+```
+
+## Signed in-app updates and distribution
+
+Fracture checks for a newer release. Android store installations open the store, which manages package verification and installation. For direct Android and desktop updates, Fracture verifies the signed release manifest and the matching package before installation.
+
+```mermaid
+flowchart TD
+    Release["New release available"] --> Channel{"Platform and installation source"}
+    Channel -->|"Android store"| Store["App store verifies and installs update"]
+    Channel -->|"Android direct or desktop"| Verify{"Signed manifest and package valid?"}
+    Verify -->|No| Stop["Reject update"]
+    Verify -->|"Yes, Android"| APK["PackageInstaller"]
+    Verify -->|"Yes, desktop"| Desktop["Desktop updater"]
+```

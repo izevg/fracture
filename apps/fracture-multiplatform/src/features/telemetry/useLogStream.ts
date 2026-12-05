@@ -5,6 +5,8 @@ import * as api from "@/shared/ipc/tauri";
 import { formatLogEventLine } from "@/shared/format/log";
 import type { LogEvent, LogLevel, LogSource } from "@/types";
 
+import { redactLogText } from "./logs/redactLogText";
+
 const MAX_EVENTS = 500;
 const DEFAULT_POLL_MS = 2000;
 const DEFAULT_POLL_LIMIT = 100;
@@ -232,7 +234,7 @@ export function useLogStream({
 
   const copySanitizedLines = useCallback(async () => {
     const text = events.map((event) => formatLogEventLine(event)).join("\n");
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(redactLogText(text));
   }, [events]);
 
   return {

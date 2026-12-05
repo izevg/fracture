@@ -17,6 +17,8 @@ export interface NeoScreenFrameProps
   header?: ReactNode;
   /** Bottom slot — typically `<NeoBottomNav />`. */
   bottom?: ReactNode;
+  /** Footer beneath the canvas and any rail, such as a TV D-pad hint bar. */
+  footer?: ReactNode;
   /** Left rail — typically `<NeoNavRail />`. Used when `navPlacement` is `rail`. */
   rail?: ReactNode;
   /**
@@ -35,7 +37,7 @@ export interface NeoScreenFrameProps
 
 function DefaultHeader({ title, actions }: { title?: ReactNode; actions?: ReactNode }) {
   return (
-    <header className="sticky top-0 z-50 w-full border-b border-outline-variant/20 bg-surface/30 shadow-[0_4px_30px_rgba(0,0,0,0.1)] backdrop-blur-xl">
+    <header className="sticky top-0 z-50 w-full border-b border-outline-variant/35 bg-surface/85 backdrop-blur-md">
       <div className="flex h-16 w-full items-center justify-between px-container-padding py-unit">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           {title !== undefined &&
@@ -43,7 +45,7 @@ function DefaultHeader({ title, actions }: { title?: ReactNode; actions?: ReactN
               <h1
                 tabIndex={-1}
                 data-screen-heading=""
-                className="truncate font-display text-headline-lg-mobile tracking-tighter text-primary-fixed md:text-headline-lg neo-text-glow-primary"
+                className="truncate font-headline text-headline-lg-mobile text-on-surface md:text-headline-lg"
               >
                 {title}
               </h1>
@@ -66,6 +68,7 @@ export const NeoScreenFrame = React.forwardRef<HTMLDivElement, NeoScreenFramePro
       actions,
       header,
       bottom,
+      footer,
       rail,
       navPlacement,
       layout = "stack",
@@ -113,20 +116,22 @@ export const NeoScreenFrame = React.forwardRef<HTMLDivElement, NeoScreenFramePro
       <div
         ref={ref}
         className={cn(
-          "flex min-h-0 flex-1 overflow-hidden",
-          placement === "rail" ? "flex-row" : "flex-col",
+          "flex min-h-0 flex-1 flex-col overflow-hidden",
           className,
         )}
         {...props}
       >
-        {placement === "rail" ? rail : null}
         {placement === "rail" ? (
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            {canvas}
+          <div className="neo-screen-rail-layout flex min-h-0 flex-1 overflow-hidden">
+            {rail}
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+              {canvas}
+            </div>
           </div>
         ) : (
           canvas
         )}
+        {footer}
       </div>
     );
   },

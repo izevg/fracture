@@ -11,6 +11,7 @@ enum Outcome {
     Submitted,
     Opened,
     PermissionRequired,
+    DisconnectFailed,
     InvalidAsset,
     Busy,
     Failed,
@@ -44,6 +45,7 @@ pub(crate) async fn install(app: &AppHandle, path: &str, version: &str) -> Resul
     match call(app, "installUpdate", Install { path, version }).await? {
         Outcome::Submitted => Ok(()),
         Outcome::PermissionRequired => Err(Error::PermissionRequired),
+        Outcome::DisconnectFailed => Err(Error::DisconnectFailed),
         Outcome::InvalidAsset => Err(Error::InvalidAsset),
         Outcome::Busy => Err(Error::Busy),
         Outcome::Opened | Outcome::Failed => Err(Error::InstallFailed),

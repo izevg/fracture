@@ -59,6 +59,13 @@ class AndroidUpdatePlugin(private val activity: Activity) : Plugin(activity) {
         AndroidUpdateSession.worker.execute {
           val outcome = AndroidUpdateSession.submit(context, File(args.path), args.version)
           invoke.resolve(result(outcome))
+          if (outcome != "submitted" && outcome != "busy") {
+            activity.runOnUiThread {
+              if (owner?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true) {
+                AndroidUpdateReceiver.resume(activity)
+              }
+            }
+          }
         }
       } catch (error: RuntimeException) {
         Log.w("FractureUpdate", "Could not start update", error)

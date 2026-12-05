@@ -56,6 +56,7 @@ import type {
   SubscriptionProgressPhase,
   TransportTuningConfig,
   TunnelSettings,
+  TransportPathMetrics,
   WhitelistEntry,
 } from "@/types";
 import { DEFAULT_MIXED_PORT } from "@/shared/constants";
@@ -65,7 +66,10 @@ export type DesktopScreenId =
   | "subscriptions"
   | "routing"
   | "advanced"
-  | "setup-wizard";
+  | "setup-wizard"
+  | "service-setup"
+  | "permissions"
+  | "whats-new";
 
 export type DesktopPlatform = "macos" | "windows" | "other";
 
@@ -148,12 +152,14 @@ export function useDesktopApp() {
   const [busy, setBusy] = useState(false);
   const [subscriptionProgress, setSubscriptionProgress] =
     useState<SubscriptionProgress | null>(null);
+  const subscriptionProgressTimeout = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [applyOpen, setApplyOpen] = useState(false);
   const [applySummary, setApplySummary] = useState<ApplySummary | null>(null);
   const [macosDaemon, setMacosDaemon] = useState<MacosDaemonRegistrationView | null>(null);
   const [appBuild, setAppBuild] = useState<BuildInfo | null>(null);
   const [macosServiceFreshness, setMacosServiceFreshness] =
     useState<MacosServiceFreshnessView | null>(null);
+  const [serviceError, setServiceError] = useState<string | null>(null);
   const [tuningDraft, setTuningDraft] = useState<TransportTuningConfig>({
     profile: "off",
     custom_overlay: null,
@@ -185,11 +191,6 @@ export function useDesktopApp() {
   const setActiveScreen = useCallback((screen: DesktopScreenId) => {
     setNavigationExplicit(true);
     setActiveScreenState(screen);
-  }, []);
-  /** Single entry into the wizard; assigned once the onboarding machine exists. */
-  const openSetupWizardRef = useRef<() => void>(() => {});
-  const openSetupWizard = useCallback(() => {
-    openSetupWizardRef.current();
   }, []);
   const allBootstrapSourcesLoaded = useMemo(
     () =>
@@ -288,20 +289,19 @@ export function useDesktopApp() {
     await loadInitial();
     await refreshMacosDaemon();
     const ok = await refreshStatus();
-    if (ok) {
-      setBootstrapError(null);
-      toast.success("Служба Fracture доступна");
-    }
+    if (!ok) throw new Error("Не удалось получить состояние службы Fracture.");
+    setBootstrapError(null);
+    toast.success("Служба Fracture доступна");
   }, [loadInitial, refreshMacosDaemon, refreshStatus]);
 
   const registerMacosDaemon = useCallback(async () => {
     setBusy(true);
+    setServiceError(null);
     try {
       const view = await api.registerMacosDaemon();
       setMacosDaemon(view);
       toast.info(view.message);
       if (view.status === "requires_approval") {
-        openSetupWizard();
         toast.info("Подтвердите Fracture в Login Items, затем повторите подключение");
       }
       if (view.status === "enabled") {
@@ -309,16 +309,17 @@ export function useDesktopApp() {
       }
     } catch (err) {
       const message = String(err);
+      setServiceError(message);
       setBootstrapError(message);
-      openSetupWizard();
       toast.error(message);
     } finally {
       setBusy(false);
     }
-  }, [openSetupWizard, retryBootstrapSources]);
+  }, [retryBootstrapSources]);
 
   const installUnsignedMacosDaemon = useCallback(async () => {
     setBusy(true);
+    setServiceError(null);
     try {
       const view = await api.installUnsignedMacosDaemon();
       setMacosDaemon(view);
@@ -326,21 +327,24 @@ export function useDesktopApp() {
       await retryBootstrapSources();
     } catch (err) {
       const message = String(err);
+      setServiceError(message);
       setBootstrapError(message);
-      openSetupWizard();
       toast.error(message);
     } finally {
       setBusy(false);
     }
-  }, [openSetupWizard, retryBootstrapSources]);
+  }, [retryBootstrapSources]);
 
   const upgradeMacosService = useCallback(async () => {
     setBusy(true);
+    setServiceError(null);
     try {
       const reconnected = await api.upgradeMacosService();
       toast.success(reconnected ? "Служба обновлена. Подключение восстановлено." : "Служба обновлена.");
     } catch (error) {
-      toast.error(String(error));
+      const message = ipcErrorCopy(error);
+      setServiceError(message);
+      toast.error(message);
     } finally {
       await Promise.all([refreshMacosDaemon(), refreshStatus()]);
       setBusy(false);
@@ -348,7 +352,7 @@ export function useDesktopApp() {
   }, [refreshMacosDaemon, refreshStatus]);
 
   const openMacosLoginItems = useCallback(async () => {
-    await api.openMacosLoginItemsSettings();
+    await api.openMacosSettings("login_items");
   }, []);
 
   const openWindowsServices = useCallback(async () => {
@@ -395,8 +399,11 @@ export function useDesktopApp() {
       try {
         await loadInitial();
         await refreshMacosDaemon();
-        await refreshStatus();
-        await reconcileTelemetryRuntime();
+        if (!(await refreshStatus())) {
+          setBootstrapError("Не удалось получить состояние службы Fracture.");
+        } else {
+          await reconcileTelemetryRuntime();
+        }
       } catch (err) {
         const message = String(err);
         setBootstrapError(message);
@@ -562,10 +569,10 @@ export function useDesktopApp() {
     [configQueue],
   );
 
-  const handleSaveTuning = useCallback(async () => {
+  const handleSaveTuning = useCallback(async (tuning = tuningDraft) => {
     const capabilities = baselineConfig?.subscription_metadata?.capabilities ?? null;
     const selectedPreset = getTuningPresetStates(capabilities).find(
-      (preset) => preset.value === tuningDraft.profile,
+      (preset) => preset.value === tuning.profile,
     );
     if (selectedPreset && !selectedPreset.available) {
       toast.error(
@@ -578,7 +585,7 @@ export function useDesktopApp() {
     setBusy(true);
     try {
       const written = await configQueue.writeConfig((latest) =>
-        buildConfigPayload(latest, false, true),
+        ({ ...buildConfigPayload(latest, false, true), transport_tuning: clone(tuning) }),
       );
       // A reload queued ahead of this save may have reset the draft; show what was saved.
       setTuningDraft(clone(written.transport_tuning ?? { profile: "off", custom_overlay: null }));
@@ -591,7 +598,7 @@ export function useDesktopApp() {
     } finally {
       setBusy(false);
     }
-  }, [baselineConfig?.subscription_metadata?.capabilities, buildConfigPayload, configQueue, refreshStatus, tuningDraft.profile]);
+  }, [baselineConfig?.subscription_metadata?.capabilities, buildConfigPayload, configQueue, refreshStatus, tuningDraft]);
 
   const tunnelErrors = useMemo(() => validateTunnelSettings(tunnelDraft), [tunnelDraft]);
 
@@ -677,14 +684,19 @@ export function useDesktopApp() {
     }
   }, [buildConfigPayload, bypass, configQueue, refreshStatus, whitelist]);
 
+  useEffect(() => () => clearTimeout(subscriptionProgressTimeout.current), []);
+
   const runSubscriptionOp = useCallback(
     async (op: () => Promise<{ phases: SubscriptionProgress[] }>) => {
+      clearTimeout(subscriptionProgressTimeout.current);
       setBusy(true);
       setSubscriptionProgress({ phase: "downloading", message: "Запуск…" });
-      const unlisten = await api.listenSubscriptionProgress((p) => {
-        setSubscriptionProgress(p);
-      });
+      let unlisten: (() => void) | undefined;
       try {
+        unlisten = await api.listenSubscriptionProgress(setSubscriptionProgress).catch((error: unknown) => {
+          console.warn("[fracture] subscription progress listener failed", error);
+          return undefined;
+        });
         let result: { phases: SubscriptionProgress[] } | undefined;
         await loadInitial(async () => {
           result = await op();
@@ -692,31 +704,34 @@ export function useDesktopApp() {
         const phases = result?.phases ?? [];
         const last = phases[phases.length - 1];
         if (last?.phase === "error") {
+          setSubscriptionProgress(last);
           toast.error(last.message ?? "Операция с подпиской не удалась");
         } else {
           setSubscriptionProgress({ phase: "done", message: "Завершено" });
           toast.success("Подписка успешно обновлена");
         }
         await refreshStatus();
+        return last?.phase !== "error";
       } catch (err) {
         setSubscriptionProgress({ phase: "error", message: String(err) });
         toast.error(String(err));
+        return false;
       } finally {
-        unlisten();
+        unlisten?.();
         setBusy(false);
-        setTimeout(() => setSubscriptionProgress(null), 4000);
+        subscriptionProgressTimeout.current = setTimeout(() => setSubscriptionProgress(null), 4000);
       }
     },
     [loadInitial, refreshStatus],
   );
 
-  const handleInstallSubscription = useCallback(() => {
-    const src = readSubscriptionSource(subscriptionDraft);
+  const handleInstallSubscription = useCallback(async (draft = subscriptionDraft) => {
+    const src = readSubscriptionSource(draft);
     if (!src) {
       toast.error("Укажите URL подписки или путь к локальному файлу");
-      return;
+      return false;
     }
-    void runSubscriptionOp(() =>
+    return runSubscriptionOp(() =>
       api.installSubscription({
         url: src.type === "url" ? src.url : null,
         localFile: src.type === "local_file" ? src.path : null,
@@ -807,6 +822,10 @@ export function useDesktopApp() {
     [connectionMode, selectedProfileTagForPhase, meta?.last_update, modeSwitching, pendingConnectionMode],
   );
   const relayFallback = useRelayFallback(relayScope, connectionPhase);
+  const [pathPreference, setPathPreference] = useState<{ scope: string; id: string } | null>(null);
+  const pendingPath = useRef<string | null>(null);
+  const pathScope = JSON.stringify([connectionMode, selectedProfileTagForPhase, meta?.last_update]);
+  const preferredPathId = pathPreference?.scope === pathScope ? pathPreference.id : null;
   const proxyEnabled = Boolean(snapshot?.proxy.enabled);
   const connection = useConnectionController({
     phase: connectionPhase,
@@ -819,11 +838,16 @@ export function useDesktopApp() {
         return;
       }
       setConnectError(null);
+      const path = connectionMode === "proxy" ? pendingPath.current ?? preferredPathId : null;
       try {
-        await api.connect(connectionMode === "proxy" && attempt.allowRelayFallback);
+        if (path !== null) {
+          await api.connect(path !== "direct", path === "direct" ? null : path);
+        } else {
+          await api.connect(connectionMode === "proxy" && attempt.allowRelayFallback);
+        }
       } catch (err) {
         if (isCurrent()) {
-          if (connectionMode === "proxy") relayFallback.reportFailure(attempt, err);
+          if (connectionMode === "proxy" && path === null) relayFallback.reportFailure(attempt, err);
           const mode = baselineRef.current?.connection_mode ?? "proxy";
           setConnectError(connectErrorMessage(err, mode));
         }
@@ -864,6 +888,25 @@ export function useDesktopApp() {
   const connectionActive = isConnectionActivePhase(connection.displayPhase);
   const connectionDisconnecting = connection.displayPhase === "disconnecting";
 
+  async function selectTransportPath(path: TransportPathMetrics) {
+    if (
+      pendingPath.current !== null || busy || connection.connectionBusy || modeSwitching || relayFallback.saving ||
+      pendingConnectionMode || modeNotice || connection.policy.disabled ||
+      path.availability === "unsupported_on_platform" || path.availability === "not_configured" ||
+      (connectionMode !== "proxy" && path.kind !== "direct") ||
+      !hasValidatedProfileSelection(capabilities, selectedProfileTagForPhase)
+    ) return;
+
+    pendingPath.current = path.id;
+    setPathPreference({ scope: pathScope, id: path.id });
+    try {
+      if (connection.policy.intent === "stop") await connection.restart();
+      else await connection.startIfIdle();
+    } finally {
+      pendingPath.current = null;
+    }
+  }
+
   const applyConnectionMode = useCallback(
     async (mode: ConnectionMode, reconnect: boolean) => {
       setModeSwitching(true);
@@ -893,7 +936,7 @@ export function useDesktopApp() {
   /** Idle: persist right away. Active: ask first (see confirmConnectionMode). */
   const requestConnectionMode = useCallback(
     async (mode: ConnectionMode) => {
-      if (modeSwitching || mode === connectionMode) return;
+      if (pendingPath.current !== null || modeSwitching || mode === connectionMode) return;
       if (connectionDisconnecting) {
         toast.info("Дождитесь завершения отключения и повторите");
         return;
@@ -1009,7 +1052,6 @@ export function useDesktopApp() {
     setActiveScreenState("setup-wizard");
     onboarding.reopen();
   }, [onboarding.reopen]);
-  openSetupWizardRef.current = navigateToSetupWizard;
 
   const onboardingPersistence = onboarding.state.persisted;
   const onboardingReadiness = deriveDesktopReadiness(onboardingPersistence);
@@ -1041,6 +1083,8 @@ export function useDesktopApp() {
     statusError,
     bootstrapError: onboarding.bootstrapError ?? bootstrapError,
     baselineConfig,
+    baselineWhitelist,
+    baselineBypass,
     networkDraft,
     setNetworkDraft,
     subscriptionDraft,
@@ -1065,6 +1109,7 @@ export function useDesktopApp() {
     applySummary,
     macosDaemon,
     macosServiceFreshness,
+    serviceError,
     appBuild,
     tuningDraft,
     setTuningDraft,
@@ -1121,6 +1166,8 @@ export function useDesktopApp() {
     selectProfile,
     handleUnregisterMacosDaemon,
     handleConnectionToggle: connection.toggle,
+    preferredPathId,
+    selectTransportPath,
     relayFallback: {
       ...relayFallback,
       disabled: connection.connectionBusy || connection.policy.intent === "stop",

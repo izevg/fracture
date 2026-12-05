@@ -29,6 +29,7 @@ pub fn parse_xray_debug_vars(
 
     RuntimeMetricsSnapshot {
         ping_ms,
+        ping_sampled_at: ping_ms.map(|_| sampled_at),
         rx_bytes_total,
         tx_bytes_total,
         rx_bps: None,
@@ -36,6 +37,9 @@ pub fn parse_xray_debug_vars(
         sampled_at,
         source,
         stale: false,
+        connected_since: None,
+        session_id: None,
+        seq: None,
     }
 }
 
@@ -48,7 +52,18 @@ fn parse_inbound_traffic(stats: &Value, inbound_tag: &str) -> (u64, u64, bool) {
     let nested = stats.get("inbound").and_then(Value::as_object);
     if let Some(inbound) = nested {
         if let Some(tag_stats) = inbound.get(inbound_tag) {
-            if let Some((rx, tx, has_counters)) = parse_nested_tag_traffic(tag_stats) {
+            if let Some((mut rx, mut tx, has_counters)) = parse_nested_tag_traffic(tag_stats) {
+                // Desktop TUN runs both `tun-in` and `mixed-in`; include loopback mixed traffic.
+                if inbound_tag == crate::consts::net::TUNNEL_INBOUND_TAG {
+                    if let Some(mixed) = inbound.get(crate::consts::net::MIXED_INBOUND_TAG) {
+                        if let Some((m_rx, m_tx, m_has)) = parse_nested_tag_traffic(mixed) {
+                            if m_has {
+                                rx = rx.saturating_add(m_rx);
+                                tx = tx.saturating_add(m_tx);
+                            }
+                        }
+                    }
+                }
                 return (rx, tx, has_counters);
             }
         }
@@ -139,27 +154,37 @@ fn parse_nested_tag_traffic(tag_stats: &Value) -> Option<(u64, u64, bool)> {
     Some((counter_value(downlink), counter_value(uplink), true))
 }
 
+fn entry_is_alive(status: &Value) -> bool {
+    status.get("alive").and_then(Value::as_bool).unwrap_or(true)
+}
+
 fn pick_ping_ms(observatory: &Value, active_outbound_tag: Option<&str>) -> Option<u32> {
     let entries = observatory.as_object()?;
 
     if let Some(tag) = active_outbound_tag {
         if let Some(status) = entries.get(tag) {
+            if entry_is_alive(status) {
+                if let Some(delay) = parse_delay(status) {
+                    return Some(delay);
+                }
+            }
+            // Active outbound is explicitly dead: never report its stale delay
+            // or substitute an unrelated outbound's ping.
+            if status.get("alive").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+        }
+    }
+
+    for status in entries.values() {
+        if entry_is_alive(status) {
             if let Some(delay) = parse_delay(status) {
                 return Some(delay);
             }
         }
     }
 
-    for (_, status) in entries {
-        let alive = status.get("alive").and_then(Value::as_bool).unwrap_or(true);
-        if alive {
-            if let Some(delay) = parse_delay(status) {
-                return Some(delay);
-            }
-        }
-    }
-
-    entries.values().find_map(parse_delay)
+    None
 }
 
 fn parse_delay(status: &Value) -> Option<u32> {
@@ -232,5 +257,45 @@ mod tests {
         assert_eq!(snapshot.rx_bytes_total, 150);
         assert_eq!(snapshot.tx_bytes_total, 50);
         assert_eq!(snapshot.source, MetricsSource::XrayStats);
+    }
+
+    #[test]
+    fn dead_active_outbound_never_reports_stale_delay() {
+        let body = json!({
+            "burstObservatory": {
+                "proxy-reality-1": { "alive": false, "delay": 999 },
+                "proxy-ws-2": { "alive": true, "delay": 45 }
+            }
+        });
+        let snapshot = parse_xray_debug_vars(&body, "mixed-in", Some("proxy-reality-1"), 2);
+        assert_eq!(snapshot.ping_ms, None);
+        assert_eq!(snapshot.ping_sampled_at, None);
+    }
+
+    #[test]
+    fn all_dead_outbounds_return_none_ping() {
+        let body = json!({
+            "observatory": {
+                "proxy-1": { "alive": false, "delay": 120 },
+                "proxy-2": { "alive": false, "delay": 80 }
+            }
+        });
+        let snapshot = parse_xray_debug_vars(&body, "mixed-in", None, 2);
+        assert_eq!(snapshot.ping_ms, None);
+    }
+
+    #[test]
+    fn tun_inbound_sums_mixed_in_traffic_when_both_exist() {
+        let body = json!({
+            "stats": {
+                "inbound": {
+                    "tun-in": { "downlink": 1_000, "uplink": 400 },
+                    "mixed-in": { "downlink": 250, "uplink": 50 }
+                }
+            }
+        });
+        let snapshot = parse_xray_debug_vars(&body, "tun-in", None, 1);
+        assert_eq!(snapshot.rx_bytes_total, 1_250);
+        assert_eq!(snapshot.tx_bytes_total, 450);
     }
 }

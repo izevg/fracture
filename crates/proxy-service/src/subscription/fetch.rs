@@ -1,8 +1,15 @@
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use proxy_core::{IpcErrorKind, ProxyError, SubscriptionSource};
 use tokio::sync::watch;
 
 const USER_AGENT: &str = "fracture-service/1.0";
+const CONNECT_TIMEOUT_SECS: u64 = 10;
 const FETCH_TIMEOUT_SECS: u64 = 30;
+pub(crate) const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
+
+static SHARED_SUBSCRIPTION_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 /// Resolves when `cancel` is set or the sender is dropped.
 pub async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
@@ -53,11 +60,9 @@ pub fn local_file_forbidden() -> ProxyError {
 }
 
 async fn fetch_url(url: &str) -> Result<String, ProxyError> {
-    let client = subscription_client()
-        .build()
-        .map_err(|error| request_error(&error))?;
+    let client = shared_subscription_client()?;
 
-    let response = subscription_request(&client, url.trim())
+    let mut response = subscription_request(client, url.trim())
         .send()
         .await
         .map_err(|error| request_error(&error))?;
@@ -71,13 +76,59 @@ async fn fetch_url(url: &str) -> Result<String, ProxyError> {
         ));
     }
 
-    response.text().await.map_err(|error| request_error(&error))
+    if let Some(len) = response.content_length() {
+        if len > u64::try_from(MAX_SUBSCRIPTION_BYTES).unwrap_or(u64::MAX) {
+            return Err(ProxyError::with_debug(
+                IpcErrorKind::Internal,
+                "subscription.too_large",
+                "Subscription response exceeded size limit",
+                "response limit",
+            ));
+        }
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| request_error(&error))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_BYTES {
+            return Err(ProxyError::with_debug(
+                IpcErrorKind::Internal,
+                "subscription.too_large",
+                "Subscription response exceeded size limit",
+                "response limit",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(body).map_err(|_| {
+        ProxyError::with_debug(
+            IpcErrorKind::Internal,
+            "subscription.fetch_failed",
+            "Failed to download subscription",
+            "invalid utf-8",
+        )
+    })
+}
+
+pub(crate) fn shared_subscription_client() -> Result<&'static reqwest::Client, ProxyError> {
+    if let Some(client) = SHARED_SUBSCRIPTION_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = subscription_client()
+        .build()
+        .map_err(|error| request_error(&error))?;
+    Ok(SHARED_SUBSCRIPTION_CLIENT.get_or_init(|| built))
 }
 
 pub(crate) fn subscription_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
         .no_proxy()
 }
 

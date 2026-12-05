@@ -58,6 +58,7 @@ export function resolveScreenFocusTarget(input: {
   screen: string;
   remembered: ScreenFocusMark | undefined;
   initialScreen?: string;
+  preferInteractive?: boolean;
 }): HTMLElement | null {
   const mark = input.remembered;
   if (mark) {
@@ -77,15 +78,15 @@ export function resolveScreenFocusTarget(input: {
     const toggle = input.container.querySelector<HTMLElement>(
       CONNECTION_TOGGLE_SELECTOR,
     );
-    if (toggle) {
+    if (isEnabled(toggle)) {
       return toggle;
     }
   }
   const heading = input.container.querySelector<HTMLElement>(SCREEN_HEADING_SELECTOR);
-  if (heading) {
+  if (heading && !(input.preferInteractive && heading.classList.contains("sr-only"))) {
     return heading;
   }
-  return getTabbable(input.container)[0] ?? null;
+  return getTabbable(input.container)[0] ?? heading ?? null;
 }
 
 export function rememberScreenFocus(
@@ -142,9 +143,38 @@ export function useFocusOnScreenChange({
     const onFocusIn = (event: FocusEvent) => {
       rememberScreenFocus(memoryRef.current, container, screen, event.target);
     };
+    // Rescue orphaned TV focus if an active control became disabled or unmounted.
+    const onDocKeyDown = (event: KeyboardEvent) => {
+      if (navMode !== "tv") {
+        return;
+      }
+      if (
+        event.key !== "ArrowUp" &&
+        event.key !== "ArrowDown" &&
+        event.key !== "ArrowLeft" &&
+        event.key !== "ArrowRight"
+      ) {
+        return;
+      }
+      const current = document.activeElement;
+      if (!current || current === document.body || current === document.documentElement) {
+        event.preventDefault();
+        const fallback =
+          resolveScreenFocusTarget({
+            container,
+            screen,
+            remembered: memoryRef.current.get(screen),
+            initialScreen,
+            preferInteractive: true,
+          }) ?? navRef?.current?.querySelector<HTMLElement>('[aria-current="page"]');
+        fallback?.focus();
+      }
+    };
     container.addEventListener("focusin", onFocusIn);
+    document.addEventListener("keydown", onDocKeyDown);
     const cleanup = () => {
       container.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("keydown", onDocKeyDown);
     };
 
     const screenChanged = prevScreenRef.current !== screen;
@@ -164,6 +194,7 @@ export function useFocusOnScreenChange({
       screen,
       remembered: memoryRef.current.get(screen),
       initialScreen,
+      preferInteractive: navMode === "tv",
     });
     target?.focus();
 
@@ -246,9 +277,70 @@ export interface UseReturnFocusToNavOptions {
   enabled?: boolean;
 }
 
+type SpatialDir = "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight";
+
+/** Geometric 2D nearest-neighbor D-pad navigation inside `container`. */
+export function findSpatialCandidate(
+  container: HTMLElement,
+  current: HTMLElement,
+  dir: SpatialDir,
+): HTMLElement | null {
+  const from = current.getBoundingClientRect();
+  if (from.width === 0 && from.height === 0) {
+    return null;
+  }
+  const cx = from.left + from.width / 2;
+  const cy = from.top + from.height / 2;
+
+  let best: HTMLElement | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const node of getTabbable(container)) {
+    if (node === current || !isRendered(node)) {
+      continue;
+    }
+    const r = node.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) {
+      continue;
+    }
+    const nx = r.left + r.width / 2;
+    const ny = r.top + r.height / 2;
+    const dx = nx - cx;
+    const dy = ny - cy;
+
+    let primary = 0;
+    let secondary = 0;
+    if (dir === "ArrowRight") {
+      if (dx <= 4) continue;
+      primary = dx;
+      secondary = Math.abs(dy);
+    } else if (dir === "ArrowLeft") {
+      if (dx >= -4) continue;
+      primary = -dx;
+      secondary = Math.abs(dy);
+    } else if (dir === "ArrowDown") {
+      if (dy <= 4) continue;
+      primary = dy;
+      secondary = Math.abs(dx);
+    } else {
+      if (dy >= -4) continue;
+      primary = -dy;
+      secondary = Math.abs(dx);
+    }
+
+    // Weight off-axis misalignment so same-row / same-column moves win cleanly.
+    const score = primary + secondary * 2.5;
+    if (score < bestScore) {
+      bestScore = score;
+      best = node;
+    }
+  }
+  return best;
+}
+
 /**
- * Left-to-rail as a React `onKeyDown` for `<main>` (spread onto the element),
- * so a child React handler's `preventDefault` is observed before we steal Left.
+ * Spatial D-pad navigation & Left-to-rail as a React `onKeyDown` for `<main>`,
+ * so a child React handler's `preventDefault` is observed before we move focus.
  */
 export function useReturnFocusToNav({
   content,
@@ -257,14 +349,45 @@ export function useReturnFocusToNav({
 }: UseReturnFocusToNavOptions): (event: React.KeyboardEvent<HTMLElement>) => void {
   return useCallback(
     (event) => {
-      if (!enabled || !content || event.key !== "ArrowLeft" || event.defaultPrevented) {
+      if (!enabled || !content || event.defaultPrevented) {
         return;
       }
-      if (!isLeftmostInContent(content, event.target)) {
+      const key = event.key;
+      if (
+        key !== "ArrowLeft" &&
+        key !== "ArrowRight" &&
+        key !== "ArrowUp" &&
+        key !== "ArrowDown"
+      ) {
         return;
       }
-      event.preventDefault();
-      focusActiveNavItem(navRef.current);
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (!target || !content.contains(target)) {
+        return;
+      }
+      if ((key === "ArrowLeft" || key === "ArrowRight") && ownsHorizontalArrows(target)) {
+        return;
+      }
+      if ((key === "ArrowUp" || key === "ArrowDown") && target.matches(TEXT_ENTRY_SELECTOR)) {
+        return;
+      }
+
+      const next = findSpatialCandidate(content, target, key);
+      if (next) {
+        event.preventDefault();
+        next.focus();
+        next.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        return;
+      }
+
+      if (key === "ArrowLeft") {
+        const rect = target.getBoundingClientRect();
+        const hasLayout = rect.width > 0 || rect.height > 0;
+        if (hasLayout || isLeftmostInContent(content, target)) {
+          event.preventDefault();
+          focusActiveNavItem(navRef.current);
+        }
+      }
     },
     [content, enabled, navRef],
   );

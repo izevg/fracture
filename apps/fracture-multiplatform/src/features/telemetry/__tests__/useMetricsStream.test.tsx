@@ -493,8 +493,8 @@ describe("useMetricsStream android lifecycle", () => {
     await act(async () => {
       root.render(<MobileToggleProbe connected={false} />);
     });
-    // Old snapshot stays visible until the first new sample (no empty flash).
-    expect(len()).toBe("3");
+    // Disconnect clears previous session telemetry so stale values never linger.
+    expect(len()).toBe("0");
     await act(async () => {
       root.render(<MobileToggleProbe connected />);
     });
@@ -693,7 +693,7 @@ describe("useMetricsStream session reset", () => {
     await act(async () => {
       root.render(<ConnectedProbe connected={false} />);
     });
-    expect(container.querySelector("[data-testid='history-len']")?.textContent).toBe("1");
+    expect(container.querySelector("[data-testid='history-len']")?.textContent).toBe("0");
 
     await act(async () => {
       root.render(<ConnectedProbe connected />);

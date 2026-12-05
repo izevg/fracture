@@ -33,10 +33,15 @@ struct Offer {
 
 impl Offer {
     fn view(&self) -> DesktopUpdate {
-        self.release.view(true, self.staged_download.is_some())
+        self.release.view(
+            true,
+            self.staged_download.is_some(),
+            Some(&self.asset),
+            None,
+        )
     }
 
-    async fn stage(&mut self, client: &reqwest::Client) -> Result<(), Error> {
+    async fn stage(&mut self, app: &AppHandle, client: &reqwest::Client) -> Result<(), Error> {
         if self.staged_download.is_some() {
             return Ok(());
         }
@@ -50,7 +55,14 @@ impl Offer {
         .map_err(|_| Error::InstallFailed)?
         .map_err(|_| Error::InstallFailed)?;
         let path = dir.path().join(&self.asset.name);
-        network::download(client, &self.release, &self.asset, &path).await?;
+        let result = network::download(client, &self.release, &self.asset, &path, |event| {
+            network::emit_progress(app, event);
+        })
+        .await;
+        if let Err(error) = result {
+            tauri::async_runtime::spawn_blocking(move || drop(dir));
+            return Err(error);
+        }
         self.staged_download = Some(dir);
         Ok(())
     }
@@ -147,7 +159,7 @@ pub async fn check_desktop_update(
     check(&app, &state, false).await
 }
 
-async fn check(_app: &AppHandle, state: &UpdateState, stage: bool) -> Result<DesktopUpdate, Error> {
+async fn check(app: &AppHandle, state: &UpdateState, stage: bool) -> Result<DesktopUpdate, Error> {
     let _lease = state.lease.try_acquire().map_err(|_| Error::Busy)?;
     let client = release_client().await?;
     let (view, mut next) = fetch_offer(&client).await?;
@@ -161,7 +173,7 @@ async fn check(_app: &AppHandle, state: &UpdateState, stage: bool) -> Result<Des
     tauri::async_runtime::spawn_blocking(move || drop(previous));
     if stage {
         if let Some(offer) = next.as_mut() {
-            if let Err(error) = offer.stage(&client).await {
+            if let Err(error) = offer.stage(app, &client).await {
                 log::warn!("[fracture] desktop update could not be staged: {error:?}");
             }
         }
@@ -186,13 +198,13 @@ async fn fetch_offer(client: &reqwest::Client) -> Result<(DesktopUpdate, Option<
         (PUBLIC_KEY.filter(|key| !key.is_empty()), installation)
     else {
         log::debug!("[fracture] no supported updater key or desktop installation");
-        return Ok((release.view(false, false), None));
+        return Ok((release.view(false, false, None, None), None));
     };
     let Some(manifest) = network::manifest(client, &release).await? else {
-        return Ok((release.view(false, false), None));
+        return Ok((release.view(false, false, None, None), None));
     };
     let asset = manifest.asset(public_key, release.version(), installation.package())?;
-    let view = release.view(true, false);
+    let view = release.view(true, false, Some(&asset), None);
     Ok((
         view,
         Some(Offer {
@@ -237,7 +249,12 @@ pub async fn install_desktop_update(
 
 async fn install_offer(app: &AppHandle, offer: &mut Offer) -> Result<OwnedSemaphorePermit, Error> {
     if offer.staged_download.is_none() {
-        offer.stage(&release_client().await?).await?;
+        offer.stage(app, &release_client().await?).await?;
+    } else {
+        network::emit_progress(
+            app,
+            network::progress("verifying", offer.asset.size, offer.asset.size),
+        );
     }
     // The caller only chooses the offered version. No path, URL, or installer flags
     // cross the WebView boundary. Verify the exact cached bytes before changing the connection.
@@ -276,6 +293,10 @@ async fn install_offer(app: &AppHandle, offer: &mut Offer) -> Result<OwnedSemaph
                 return Err(Error::DisconnectFailed);
             }
         }
+        network::emit_progress(
+            app,
+            network::progress("installing", offer.asset.size, offer.asset.size),
+        );
         offer.apply().await
     }
     .await;

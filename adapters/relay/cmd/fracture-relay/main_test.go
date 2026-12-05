@@ -16,6 +16,8 @@ import (
 
 	"fracture.local/relay/contract"
 	"fracture.local/relay/netenv"
+	"fracture.local/relay/ports"
+	"fracture.local/relay/registry"
 	"fracture.local/relay/session"
 )
 
@@ -61,18 +63,17 @@ func TestPipeHelloPrepareEndpointGateAndStop(t *testing.T) {
 	})
 
 	prov := &pipeFakeProv{stopped: make(chan struct{})}
-	mgr := session.NewManagerWithStarter(func(
+	mgr := session.NewManagerWithStarter(registry.Default(), func(
 		_ context.Context,
 		prepCtx context.Context,
-		_ *contract.ValidatedRequest,
+		_ *registry.ValidatedCall,
 		env *netenv.Env,
-		onReady func(int, []string),
-		_ func(string, string),
-	) (session.ProviderSession, error) {
+		cb ports.Callbacks,
+	) (ports.Session, error) {
 		if err := env.ApproveIP(prepCtx, net.ParseIP("198.51.100.2")); err != nil {
 			return nil, err
 		}
-		onReady(40001, []string{"198.51.100.2:26000"})
+		cb.OnReady(40001, []string{"198.51.100.2:26000"})
 		return prov, nil
 	})
 
@@ -213,7 +214,7 @@ func TestPipeVKWithoutBootstrapFailsClosed(t *testing.T) {
 	var stderr bytes.Buffer
 	exit := make(chan int, 1)
 	go func() {
-		exit <- runPipeServer(inR, outW, &stderr, session.NewManager())
+		exit <- runPipeServer(inR, outW, &stderr, session.NewManager(registry.Default()))
 		_ = outW.Close()
 	}()
 
@@ -289,15 +290,14 @@ func TestPipeBrokenStdoutStopsLeasesAndExits(t *testing.T) {
 	prov := &pipeFakeProv{stopped: make(chan struct{})}
 
 	readySent := make(chan struct{})
-	mgr := session.NewManagerWithStarter(func(
+	mgr := session.NewManagerWithStarter(registry.Default(), func(
 		_ context.Context,
 		_ context.Context,
-		_ *contract.ValidatedRequest,
+		_ *registry.ValidatedCall,
 		_ *netenv.Env,
-		onReady func(int, []string),
-		_ func(string, string),
-	) (session.ProviderSession, error) {
-		onReady(40002, []string{"198.51.100.2:26000"})
+		cb ports.Callbacks,
+	) (ports.Session, error) {
+		cb.OnReady(40002, []string{"198.51.100.2:26000"})
 		close(readySent)
 		return prov, nil
 	})

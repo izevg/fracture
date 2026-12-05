@@ -74,6 +74,14 @@ impl EgressGate for ProbeEgressGate {
             .map(|(line, _)| line)
             .collect();
             let passed = egress_passes(&results);
+            if let Some(first) = results.first() {
+                crate::telemetry::paths::record_probe_result(
+                    crate::telemetry::paths::DIRECT_PATH_ID,
+                    first,
+                    None,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
             EgressOutcome { passed, summary }
         })
     }
@@ -108,6 +116,7 @@ mod tests {
             status: ok.then_some(200),
             bytes,
             elapsed_ms: 1,
+            transfer_ms: None,
             error_kind: None,
         }
     }

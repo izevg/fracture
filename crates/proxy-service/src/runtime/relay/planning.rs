@@ -147,4 +147,31 @@ impl RelayCandidate {
         let config = config_ready_for_apply(config, &state.xray_error_log_path);
         serde_json::to_vec(&config).ok()
     }
+
+    /// Returns the unpatched `proxy-*` outbound and identity so path comparison
+    /// can build an ephemeral probe core without affecting the live session.
+    pub(crate) fn direct_outbound_for_probe(
+        &self,
+        state: &InnerState,
+    ) -> Option<(Value, ProfileIdentity)> {
+        let cache = state.subscription_cache.as_ref()?;
+        let runtime = XrayRuntime::default();
+        let input = xray_build_input(
+            &state.config.transport_tuning,
+            state.config.local_port,
+            cache.links.clone(),
+            &state.config.whitelist,
+            &state.config.bypass,
+            Some(&self.tag),
+            &runtime,
+        );
+        let config = build_xray_config(&input).ok()?.config;
+        let outbound = config
+            .get("outbounds")?
+            .as_array()?
+            .iter()
+            .find(|outbound| outbound["tag"] == self.tag)?
+            .clone();
+        Some((outbound, self.identity.clone()))
+    }
 }

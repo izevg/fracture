@@ -13,7 +13,28 @@ pub enum DesktopUpdate {
         can_install: bool,
         #[serde(default)]
         staged: bool,
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional, type = "number | null"))]
+        download_size_bytes: Option<u64>,
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        build_number: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        xray_version: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        installer_source: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct UpdateProgressEvent {
+    pub phase: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,4 +53,30 @@ pub enum DesktopUpdateError {
     PermissionRequired,
     ServiceUpdateRequired,
     InstallFailed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_update_offer_defaults_optional_metadata() {
+        let available: DesktopUpdate = serde_json::from_str(
+            r#"{"status":"available","version":"1.2.3","notes":"","can_install":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            available,
+            DesktopUpdate::Available {
+                version: "1.2.3".to_owned(),
+                notes: String::new(),
+                can_install: true,
+                staged: false,
+                download_size_bytes: None,
+                build_number: None,
+                xray_version: None,
+                installer_source: None,
+            },
+        );
+    }
 }

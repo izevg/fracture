@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -12,7 +13,8 @@ use crate::protocol::vless::parsed_vless_profile_from_link;
 use crate::xray::connect::{profile_identity, ProfileIdentity};
 
 /// Why a profile cannot use a relay binding.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
 pub enum IneligibleReason {
     #[error("profile is not a VLESS outbound")]
     NotVless,
@@ -40,7 +42,8 @@ pub enum IneligibleReason {
 
 /// Static relay eligibility verdict computed from raw profile inputs BEFORE
 /// panel JSON normalization.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RelayEligibility {
     Eligible,
     Ineligible(IneligibleReason),
@@ -55,7 +58,7 @@ impl RelayEligibility {
 
 /// Identity, canonical `outbound_digest`, and static relay eligibility for one
 /// subscription profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileFingerprint {
     pub profile_identity: ProfileIdentity,
     pub outbound_digest: Digest256,

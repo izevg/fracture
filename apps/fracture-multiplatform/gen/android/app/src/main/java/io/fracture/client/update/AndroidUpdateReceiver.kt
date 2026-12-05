@@ -67,6 +67,7 @@ class AndroidUpdateReceiver : BroadcastReceiver() {
     NotificationManagerCompat.from(context).cancel(CHANNEL, CONFIRMATION)
     main.post {
       if (prompt?.first == id) prompt = null
+      foreground.get()?.let { restoreVpn(it) }
       if (status != PackageInstaller.STATUS_FAILURE_ABORTED) {
         Log.w(AndroidUpdateSession.TAG, "Android installer returned status $status")
         foreground.get()?.let {
@@ -110,6 +111,16 @@ class AndroidUpdateReceiver : BroadcastReceiver() {
     internal fun resume(activity: Activity) {
       foreground = WeakReference(activity)
       showConfirmation(activity)
+      restoreVpn(activity)
+    }
+
+    private fun restoreVpn(activity: Activity) {
+      if (activity.isFinishing || activity.isDestroyed) return
+      val context = activity.applicationContext
+      AndroidUpdateSession.worker.execute {
+        runCatching { AndroidUpdateSession.restoreVpn(context) }
+          .onFailure { Log.w(AndroidUpdateSession.TAG, "Could not restore VPN after update", it) }
+      }
     }
 
     @MainThread
@@ -133,6 +144,7 @@ class AndroidUpdateReceiver : BroadcastReceiver() {
           runCatching { context.packageManager.packageInstaller.abandonSession(id) }
           AndroidUpdateSession.finish(context, id)
         }
+        restoreVpn(activity)
       }
     }
   }

@@ -13,16 +13,10 @@
   0%,
   100% {
     opacity: 1;
-    box-shadow:
-      0 0 15px rgba(var(--neo-glow-primary-rgb), 0.5),
-      0 0 30px rgba(var(--neo-glow-primary-rgb), 0.2);
   }
 
   50% {
-    opacity: 0.7;
-    box-shadow:
-      0 0 5px rgba(var(--neo-glow-primary-rgb), 0.3),
-      0 0 10px rgba(var(--neo-glow-primary-rgb), 0.1);
+    opacity: 0.82;
   }
 }
 
@@ -34,26 +28,18 @@
 
   75%,
   100% {
-    transform: scale(2);
+    transform: scale(1.6);
     opacity: 0;
   }
 }
 
 @keyframes neo-topology-dash {
+  from {
+    opacity: 0.72;
+  }
+
   to {
-    stroke-dashoffset: -8;
-  }
-}
-
-@keyframes neo-terminal-cursor-blink {
-  0%,
-  49% {
     opacity: 1;
-  }
-
-  50%,
-  100% {
-    opacity: 0;
   }
 }
 
@@ -61,28 +47,10 @@
   0%,
   100% {
     opacity: 1;
-    box-shadow: 0 0 8px rgba(var(--neo-glow-primary-rgb), 0.8);
   }
 
   50% {
     opacity: 0.55;
-    box-shadow: 0 0 4px rgba(var(--neo-glow-primary-rgb), 0.35);
-  }
-}
-
-@keyframes neo-scanline {
-  0% {
-    transform: translateY(-100%);
-  }
-
-  100% {
-    transform: translateY(100vh);
-  }
-}
-
-@keyframes neo-spin-ring {
-  to {
-    transform: rotate(360deg);
   }
 }
 
@@ -101,23 +69,21 @@
   0%,
   100% {
     opacity: 1;
-    box-shadow: 0 0 8px rgba(var(--neo-glow-primary-rgb), 0.8);
   }
 
   50% {
     opacity: 0.55;
-    box-shadow: 0 0 4px rgba(var(--neo-glow-primary-rgb), 0.35);
   }
 }
 
 @keyframes neo-wizard-progress-glow {
   0%,
   100% {
-    box-shadow: 0 0 8px rgba(var(--neo-glow-primary-rgb), 0.5);
+    opacity: 1;
   }
 
   50% {
-    box-shadow: 0 0 14px rgba(var(--neo-glow-primary-rgb), 0.75);
+    opacity: 0.85;
   }
 }
 
@@ -170,49 +136,30 @@
   }
 }
 
-@keyframes neo-sidebar-shimmer {
-  from {
-    transform: translateX(-120%);
-  }
-
-  to {
-    transform: translateX(120%);
-  }
-}
-
-@keyframes neo-topology-flow-x {
-  from {
-    transform: translateX(-140%);
-  }
-
-  to {
-    transform: translateX(340%);
-  }
-}
-
 @layer base {
   :root {
-    /* Motion duration / easing — alias in tailwind.config.js extend.transition* */
-    --neo-duration-instant: 150ms;
-    --neo-duration-fast: 200ms;
-    --neo-duration-normal: 300ms;
-    --neo-duration-slow: 500ms;
-    --neo-duration-emphasis: 700ms;
-    --neo-duration-ring: 60s;
-    --neo-duration-scanline: 8s;
-    --neo-duration-topology: 2s;
-    --neo-duration-pulse-glow: 2s;
+    --neo-motion-press: 100ms;
+    --neo-motion-hover: 150ms;
+    --neo-motion-tab: 200ms;
+    --neo-motion-sheet: 260ms;
+    --neo-ease-emil: cubic-bezier(0.23, 1, 0.32, 1);
+    --neo-ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+
+    /* Additional timings for state-specific indicators. */
+    --neo-duration-instant: 120ms;
+    --neo-duration-fast: 160ms;
+    --neo-duration-normal: 220ms;
+    --neo-duration-slow: 360ms;
+    --neo-duration-emphasis: 420ms;
+    --neo-duration-topology: 240ms;
+    --neo-duration-pulse-glow: 240ms;
     --neo-duration-ping: 1.5s;
-    --neo-duration-cursor: 1s;
     --neo-duration-connecting: 1s;
-    --neo-duration-log-enter: 300ms;
-    --neo-duration-verified: 2s;
-    --neo-duration-glitch: 200ms;
-    --neo-duration-sidebar-shimmer: 1s;
-    --neo-duration-topology-flow: 1.5s;
-    --neo-ease-out: cubic-bezier(0, 0, 0.2, 1);
+    --neo-duration-log-enter: 180ms;
+    --neo-duration-verified: 240ms;
+    --neo-duration-glitch: 180ms;
+    --neo-ease-out: var(--neo-ease-emil);
     --neo-ease-in-out: cubic-bezier(0.4, 0, 0.6, 1);
-    --neo-ease-linear: linear;
 
     /* Neo-Vortex palette (hex — source of truth for glow/glass) */
     --neo-surface: #131315;
@@ -233,7 +180,7 @@
     --neo-primary: #ffffff;
     --neo-on-primary: #253600;
     --neo-primary-container: #b7f700;
-    --neo-on-primary-container: #506e00;
+    --neo-on-primary-container: #141f00;
     --neo-primary-fixed: #b7f700;
     --neo-primary-fixed-dim: #a0d800;
     --neo-on-primary-fixed: #141f00;
@@ -242,7 +189,7 @@
     --neo-secondary: #c0c1ff;
     --neo-on-secondary: #1000a9;
     --neo-secondary-container: #3131c0;
-    --neo-on-secondary-container: #b0b2ff;
+    --neo-on-secondary-container: #e1e0ff;
     --neo-secondary-fixed: #e1e0ff;
     --neo-secondary-fixed-dim: #c0c1ff;
     --neo-on-secondary-fixed: #07006c;
@@ -250,7 +197,7 @@
     --neo-tertiary: #ffffff;
     --neo-on-tertiary: #00363a;
     --neo-tertiary-container: #7df4ff;
-    --neo-on-tertiary-container: #006f77;
+    --neo-on-tertiary-container: #002022;
     --neo-tertiary-fixed: #7df4ff;
     --neo-tertiary-fixed-dim: #00dbe9;
     --neo-on-tertiary-fixed: #002022;
@@ -282,7 +229,7 @@
     --neo-outline-variant-rgb: 67 73 51;
     --neo-on-primary-rgb: 37 54 0;
     --neo-primary-container-rgb: 183 247 0;
-    --neo-on-primary-container-rgb: 80 110 0;
+    --neo-on-primary-container-rgb: 20 31 0;
     --neo-inverse-primary-rgb: 75 103 0;
     --neo-primary-fixed-rgb: 183 247 0;
     --neo-primary-fixed-dim-rgb: 160 216 0;
@@ -290,7 +237,7 @@
     --neo-on-primary-fixed-variant-rgb: 55 78 0;
     --neo-on-secondary-rgb: 16 0 169;
     --neo-secondary-container-rgb: 49 49 192;
-    --neo-on-secondary-container-rgb: 176 178 255;
+    --neo-on-secondary-container-rgb: 225 224 255;
     --neo-secondary-fixed-rgb: 225 224 255;
     --neo-secondary-fixed-dim-rgb: 192 193 255;
     --neo-on-secondary-fixed-rgb: 7 0 108;
@@ -298,7 +245,7 @@
     --neo-tertiary-rgb: 255 255 255;
     --neo-on-tertiary-rgb: 0 54 58;
     --neo-tertiary-container-rgb: 125 244 255;
-    --neo-on-tertiary-container-rgb: 0 111 119;
+    --neo-on-tertiary-container-rgb: 0 32 34;
     --neo-tertiary-fixed-rgb: 125 244 255;
     --neo-tertiary-fixed-dim-rgb: 0 219 233;
     --neo-on-tertiary-fixed-rgb: 0 32 34;
@@ -323,19 +270,11 @@
     --neo-focus-ring-offset: 2px;
     --neo-focus-glow: 0 0 12px rgb(125 244 255 / 0.35);
     --neo-tv-target: 56px;
-    --neo-tv-focus-scale: 1.04;
-
-    /* Glass panel fill / border */
-    --neo-glass-blur: 20px;
-    --neo-glass-fill: rgba(32, 31, 33, 0.4);
-    --neo-glass-fill-elevated: rgba(32, 31, 33, 0.55);
-    --neo-glass-fill-subtle: rgba(255, 255, 255, 0.03);
-    --neo-glass-fill-deep: rgba(0, 0, 0, 0.2);
-    --neo-glass-border: rgba(140, 148, 121, 0.2);
-    --neo-glass-border-gradient-start: rgba(140, 148, 121, 0.3);
-    --neo-glass-border-gradient-end: rgba(67, 73, 51, 0.1);
-    --neo-glass-highlight-start: rgba(255, 255, 255, 0.03);
-    --neo-glass-highlight-end: rgba(255, 255, 255, 0.01);
+    --tv-overscan-x: 48px;
+    --tv-overscan-y: 27px;
+    --tv-border-crisp: rgba(140, 148, 121, 0.45);
+    --tv-surface-elevated: #2a2a2c;
+    --tv-text-min: 14px;
 
     /* Grid dot background pattern */
     --neo-grid-dot-color: rgba(140, 148, 121, 0.1);
@@ -347,25 +286,25 @@
     --neo-font-body: "Geist Variable", "Geist", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     --neo-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", monospace;
 
-    /* shadcn semantic tokens — always dark Neo-Vortex (HSL components only) */
-    --background: 240 5% 8%;
-    --foreground: 300 7% 89%;
-    --card: 270 3% 13%;
-    --card-foreground: 300 7% 89%;
-    --primary: 74 100% 48%;
-    --primary-foreground: 78 100% 22%;
-    --secondary: 240 59% 47%;
-    --secondary-foreground: 238 100% 85%;
-    --muted: 240 2% 17%;
-    --muted-foreground: 74 22% 73%;
-    --accent: 185 100% 75%;
-    --accent-foreground: 184 100% 13%;
-    --destructive: 356 100% 29%;
-    --destructive-foreground: 6 100% 92%;
-    --border: 78 18% 24%;
-    --input: 78 18% 24%;
-    --ring: 74 100% 48%;
-    --radius: 0.25rem;
+    /* shadcn semantic tokens */
+    --background: var(--neo-surface);
+    --foreground: var(--neo-on-surface);
+    --card: rgba(32, 31, 33, 0.72);
+    --card-foreground: var(--neo-on-surface);
+    --primary: var(--neo-primary-fixed);
+    --primary-foreground: #141f00;
+    --secondary: var(--neo-secondary-container);
+    --secondary-foreground: var(--neo-on-secondary-container);
+    --muted: var(--neo-surface-container-high);
+    --muted-foreground: var(--neo-on-surface-variant);
+    --accent: #353437;
+    --accent-foreground: #e5e1e4;
+    --destructive: var(--neo-error-container);
+    --destructive-foreground: var(--neo-on-error-container);
+    --border: rgba(140, 148, 121, 0.22);
+    --input: #1c1b1d;
+    --ring: #7df4ff;
+    --radius: 6px;
   }
 
   * {
@@ -409,83 +348,33 @@
 @layer components {
   .neo-glass-panel,
   .glass-panel {
-    background: var(--neo-glass-fill);
-    backdrop-filter: blur(var(--neo-glass-blur));
-    -webkit-backdrop-filter: blur(var(--neo-glass-blur));
-    border: 1px solid var(--neo-glass-border);
-    background-image: linear-gradient(
-      to bottom right,
-      var(--neo-glass-highlight-start),
-      var(--neo-glass-fill-deep)
-    );
+    background: rgba(32, 31, 33, 0.78);
+    border: 1px solid var(--border);
   }
 
   .neo-glass-panel-elevated {
-    background: var(--neo-glass-fill-elevated);
-    backdrop-filter: blur(var(--neo-glass-blur));
-    -webkit-backdrop-filter: blur(var(--neo-glass-blur));
-    border: 1px solid transparent;
-    border-image-source: linear-gradient(
-      135deg,
-      var(--neo-glass-border-gradient-start) 0%,
-      var(--neo-glass-border-gradient-end) 100%
-    );
-    border-image-slice: 1;
-    background-image: linear-gradient(
-      var(--neo-glass-highlight-start),
-      var(--neo-glass-highlight-end)
-    );
+    background: rgb(var(--neo-surface-container-high-rgb) / 0.85);
+    border: 1px solid var(--border);
   }
 }
 
 @layer utilities {
-  /* Motion utility classes */
+  /* Motion utility classes (finite & compositor-only — zero per-frame repaints) */
   .neo-animate-pulse-glow {
-    animation: neo-pulse-glow var(--neo-duration-pulse-glow) var(--neo-ease-in-out) infinite;
+    animation: neo-pulse-glow var(--neo-duration-pulse-glow) var(--neo-ease-out) 1;
   }
 
   .neo-animate-ping-ring {
-    animation: neo-ping-ring var(--neo-duration-ping) var(--neo-ease-out) infinite;
+    animation: neo-ping-ring var(--neo-duration-ping) var(--neo-ease-emil) 1;
   }
 
   .neo-topology-line {
     stroke-dasharray: 4;
-    animation: neo-topology-dash var(--neo-duration-topology) var(--neo-ease-linear) infinite;
-  }
-
-  .neo-terminal-cursor {
-    animation: neo-terminal-cursor-blink var(--neo-duration-cursor) step-end infinite;
+    animation: neo-topology-dash var(--neo-duration-topology) var(--neo-ease-out) 1;
   }
 
   .neo-terminal-cursor-pulse {
-    animation: neo-terminal-cursor-pulse var(--neo-duration-pulse-glow) var(--neo-ease-in-out)
-      infinite;
-  }
-
-  .neo-scanline {
-    position: relative;
-    overflow: hidden;
-  }
-
-  .neo-scanline::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    height: 2px;
-    background: linear-gradient(
-      to right,
-      transparent,
-      rgba(var(--neo-glow-primary-rgb), 0.08),
-      transparent
-    );
-    animation: neo-scanline var(--neo-duration-scanline) var(--neo-ease-linear) infinite;
-    pointer-events: none;
-    z-index: 1;
-  }
-
-  .neo-spin-ring {
-    animation: neo-spin-ring var(--neo-duration-ring) var(--neo-ease-linear) infinite;
+    animation: neo-terminal-cursor-pulse var(--neo-duration-pulse-glow) var(--neo-ease-out) 1;
   }
 
   .neo-hover-glow {
@@ -510,23 +399,27 @@
   }
 
   .neo-active-press {
-    transition: transform var(--neo-duration-fast) var(--neo-ease-out);
+    transition: transform var(--neo-motion-press) ease-out;
   }
 
   .neo-active-press:active {
-    transform: scale(0.95);
+    transform: scale(0.97);
   }
 
   .neo-active-press-subtle:active {
-    transform: scale(0.98);
+    transform: scale(0.985);
   }
 
   .neo-nav-pop {
-    transition: all var(--neo-duration-normal) var(--neo-ease-out);
+    transition:
+      scale var(--neo-motion-press) ease-out,
+      color var(--neo-motion-hover) var(--neo-ease-emil),
+      background-color var(--neo-motion-hover) var(--neo-ease-emil),
+      border-color var(--neo-motion-hover) var(--neo-ease-emil);
   }
 
   .neo-nav-pop:active {
-    transform: scale(0.9);
+    scale: 0.97;
   }
 
   .neo-connecting-dots {
@@ -553,18 +446,17 @@
   }
 
   .neo-status-pulse {
-    animation: neo-status-pulse var(--neo-duration-pulse-glow) var(--neo-ease-in-out) infinite;
+    animation: neo-status-pulse var(--neo-duration-pulse-glow) var(--neo-ease-out) 1;
   }
 
   .neo-wizard-progress-fill {
     background-color: var(--neo-primary-fixed);
     box-shadow: 0 0 8px rgba(var(--neo-glow-primary-rgb), 0.5);
-    animation: neo-wizard-progress-glow var(--neo-duration-pulse-glow) var(--neo-ease-in-out)
-      infinite;
+    animation: neo-wizard-progress-glow var(--neo-duration-pulse-glow) var(--neo-ease-out) 1;
   }
 
   .neo-verified-pulse {
-    animation: neo-verified-pulse var(--neo-duration-verified) var(--neo-ease-in-out) infinite;
+    animation: neo-verified-pulse var(--neo-duration-verified) var(--neo-ease-out) 1;
   }
 
   .neo-fab-press {
@@ -591,32 +483,7 @@
 
   .neo-glitch-hover:hover {
     animation: neo-glitch-hover var(--neo-duration-glitch) cubic-bezier(0.25, 0.46, 0.45, 0.94)
-      infinite;
-  }
-
-  .neo-sidebar-active-shimmer {
-    position: relative;
-    overflow: hidden;
-  }
-
-  .neo-sidebar-active-shimmer::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(
-      110deg,
-      transparent 20%,
-      rgba(var(--neo-glow-primary-rgb), 0.18) 50%,
-      transparent 80%
-    );
-    opacity: 0;
-    transform: translateX(-120%);
-    pointer-events: none;
-  }
-
-  .neo-sidebar-active-shimmer:hover::after {
-    opacity: 1;
-    animation: neo-sidebar-shimmer var(--neo-duration-sidebar-shimmer) var(--neo-ease-out);
+      1;
   }
 
   .neo-card-hover {
@@ -644,6 +511,8 @@
     transition: color var(--neo-duration-normal) var(--neo-ease-out);
   }
 
+  .neo-panel-interactive:hover .neo-card-hover-title,
+  .neo-panel-interactive:focus-within .neo-card-hover-title,
   .neo-card-hover:hover .neo-card-hover-title,
   .neo-card-hover:focus-within .neo-card-hover-title {
     color: var(--neo-primary-fixed);
@@ -671,8 +540,6 @@
     height: 100%;
     width: 33%;
     border-radius: 9999px;
-    animation: neo-topology-flow-x var(--neo-duration-topology-flow) var(--neo-ease-linear)
-      infinite;
   }
 
   .neo-topology-flow-segment-primary {
@@ -731,8 +598,22 @@
     box-shadow: var(--neo-focus-glow);
   }
 
-  :root[data-nav-mode="tv"] {
-    --neo-focus-ring-width: 3px;
+  :root[data-nav-mode="tv"] .neo-app-chrome {
+    padding: var(--tv-overscan-y) var(--tv-overscan-x);
+  }
+
+  .neo-screen-rail-layout:has(> [data-nav="rail"][data-variant="tv"]) {
+    gap: 2rem;
+  }
+
+  /* D-pad focus may be programmatic without :focus-visible in Android WebView. */
+  :root[data-nav-mode="tv"] .neo-focus-ring:focus,
+  :root[data-nav-mode="tv"] .neo-focus-ring:focus-visible,
+  [data-nav="rail"][data-variant="tv"] .neo-focus-ring:focus {
+    outline: 2px solid var(--neo-tertiary-fixed);
+    outline-offset: 2px;
+    box-shadow: none;
+    transform: scale(1.03);
   }
 
   /* 56px only on real focus-ring controls; inline links/chips are excluded. */
@@ -762,11 +643,6 @@
 
   :root[data-nav-mode="tv"] .neo-switch input:checked + .neo-focus-ring-track::after {
     transform: translateX(calc(var(--neo-tv-target) * 0.8));
-  }
-
-  :root[data-nav-mode="tv"] .neo-focus-ring:focus-visible:not([role="log"]) {
-    transform: scale(var(--neo-tv-focus-scale));
-    transition: transform var(--neo-duration-normal) var(--neo-ease-out);
   }
 
   .neo-text-glow-primary {
@@ -809,27 +685,16 @@
     }
   }
 
-  /* Finish the effects that repaint the desktop dashboard on every frame. */
-  :where([data-screen="desktop-connection"])
-    :is(.neo-animate-pulse-glow, .neo-status-pulse, .neo-terminal-cursor-pulse, .neo-topology-line) {
-    animation-iteration-count: 1;
-  }
-
   @media (prefers-reduced-motion: reduce) {
     .neo-animate-pulse-glow,
     .neo-animate-ping-ring,
     .neo-topology-line,
-    .neo-spin-ring,
-    .neo-terminal-cursor,
     .neo-terminal-cursor-pulse,
-    .neo-scanline::after,
     .neo-connecting-dots > *,
     .neo-status-pulse,
     .neo-wizard-progress-fill,
     .neo-verified-pulse,
-    .neo-glitch-hover:hover,
-    .neo-sidebar-active-shimmer:hover::after,
-    .neo-topology-flow-segment {
+    .neo-glitch-hover:hover {
       animation: none !important;
     }
 
@@ -855,7 +720,6 @@
       opacity: 1;
     }
 
-    .neo-terminal-cursor,
     .neo-terminal-cursor-pulse {
       opacity: 1;
       box-shadow: 0 0 6px rgba(var(--neo-glow-primary-rgb), 0.6);
@@ -869,10 +733,11 @@
 
     .neo-active-press:active,
     .neo-active-press-subtle:active,
-    .neo-nav-pop:active,
     .neo-fab-press:active,
     .neo-interactive-press:active,
-    :root[data-nav-mode="tv"] .neo-focus-ring:focus-visible:not([role="log"]) {
+    :root[data-nav-mode="tv"] .neo-focus-ring:focus,
+    :root[data-nav-mode="tv"] .neo-focus-ring:focus-visible,
+    [data-nav="rail"][data-variant="tv"] .neo-focus-ring:focus {
       transform: none;
     }
 
@@ -882,8 +747,8 @@
       box-shadow: 0 0 12px var(--neo-glow-primary-soft);
     }
 
-    .neo-sidebar-active-shimmer::after {
-      opacity: 0 !important;
+    .neo-nav-pop:active {
+      scale: none;
     }
   }
 }
