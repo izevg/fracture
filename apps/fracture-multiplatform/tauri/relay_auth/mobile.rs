@@ -118,16 +118,19 @@ pub(crate) async fn upgrade_mobile_vk_binding_if_needed(
     binding: &BindingV1,
 ) -> Result<(BindingV1, Option<ActiveVkCall>), String> {
     let now = chrono::Utc::now().timestamp();
-    if !relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
-        return Ok((binding.clone(), None));
-    }
-    let token = load_sealed_account(app)
-        .await?
-        .map(|account| Zeroizing::new(account.access_token));
     relay_auth::adapter::prepare_vk_binding_with(
         binding,
         now,
-        || Ok(token),
+        || async move {
+            let account = load_sealed_account(app).await.map_err(|message| {
+                proxy_core::ProxyError::new(
+                    proxy_core::IpcErrorKind::Io,
+                    "vk_auth.load_failed",
+                    message,
+                )
+            })?;
+            Ok(account.map(|a| Zeroizing::new(a.access_token)))
+        },
         |token| async move {
             let client = VkCallsClient::new().map_err(relay_auth::map_vk_error)?;
             let (issued, active_call) = client

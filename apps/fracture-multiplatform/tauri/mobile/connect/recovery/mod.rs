@@ -44,6 +44,18 @@ fn load_sealed_vk_token_at(
     (!record.access_token.trim().is_empty()).then(|| Zeroizing::new(record.access_token))
 }
 
+fn load_vk_token_if_upgrade_needed(
+    binding: &BindingV1,
+    now: i64,
+    data_dir: &Path,
+    secrets: &dyn RelaySecretBox,
+) -> Option<Zeroizing<String>> {
+    if !relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
+        return None;
+    }
+    load_sealed_vk_token_at(data_dir, secrets)
+}
+
 fn prepare_recovery_binding_with_token<IssueFn, IssueFut>(
     binding: &BindingV1,
     vk_token: Option<Zeroizing<String>>,
@@ -58,7 +70,12 @@ where
     let (effective_binding, resource) = tauri::async_runtime::block_on(async {
         tokio::time::timeout(
             Duration::from_millis(budget_ms),
-            relay_auth::adapter::prepare_vk_binding_with(binding, now, || Ok(vk_token), issue),
+            relay_auth::adapter::prepare_vk_binding_with(
+                binding,
+                now,
+                || async { Ok(vk_token) },
+                issue,
+            ),
         )
         .await
         .map_err(|_| {
@@ -73,27 +90,6 @@ where
         binding: effective_binding,
         resource,
     })
-}
-
-#[cfg(test)]
-fn prepare_recovery_binding_with<IssueFn, IssueFut>(
-    data_dir: &Path,
-    secrets: &dyn RelaySecretBox,
-    binding: &BindingV1,
-    now: i64,
-    budget_ms: u64,
-    issue: IssueFn,
-) -> Result<PreparedBinding, ProxyError>
-where
-    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
-    IssueFut: Future<Output = Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError>>,
-{
-    let vk_token = if relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
-        load_sealed_vk_token_at(data_dir, secrets)
-    } else {
-        None
-    };
-    prepare_recovery_binding_with_token(binding, vk_token, now, budget_ms, issue)
 }
 
 #[cfg(target_os = "android")]

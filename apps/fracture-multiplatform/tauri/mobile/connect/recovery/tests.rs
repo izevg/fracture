@@ -196,7 +196,40 @@ fn recovery_fixture() -> (TestStorage, LoadedDiscoveryState, RelayRecoveryGrant,
 }
 
 #[test]
-fn committed_binding_stages_a_fresh_lease_without_pruning_the_current_session() {
+fn recovery_prepare_embeds_grant_binding_id_and_generation() {
+    let (_storage, snapshot, grant, now) = recovery_fixture();
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+
+    let prepare = candidate
+        .prepare_with(42, 500, pass_through_binding)
+        .unwrap()
+        .plan;
+    let request: serde_json::Value = serde_json::from_str(&prepare.request_json).unwrap();
+
+    assert_eq!(request["binding_id"], grant.binding_id.as_str());
+    assert_eq!(request["generation"], 42);
+}
+
+#[test]
+fn recovery_prepare_orders_boot_prepare_and_lease_deadlines() {
+    let (_storage, snapshot, grant, now) = recovery_fixture();
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+
+    let prepare = candidate
+        .prepare_with(42, 500, pass_through_binding)
+        .unwrap()
+        .plan;
+
+    assert!(prepare.prepare_deadline_ms > 500);
+    assert!(prepare.lease_deadline_ms > prepare.prepare_deadline_ms);
+}
+
+#[test]
+fn committed_binding_stages_fresh_spec_and_intent_without_pruning_previous() {
     let (storage, snapshot, grant, now) = recovery_fixture();
     let wall = u64::try_from(now).unwrap() * 1_000;
     let current = recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500)
@@ -206,14 +239,13 @@ fn committed_binding_stages_a_fresh_lease_without_pruning_the_current_session() 
         &current.spec,
     )
     .unwrap();
-
     let candidate =
         recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
     let prepare = candidate
         .prepare_with(42, 500, pass_through_binding)
         .unwrap()
         .plan;
-    let request: serde_json::Value = serde_json::from_str(&prepare.request_json).unwrap();
+
     let (spec, intent) = candidate
         .patch(grant.clone(), prepare.session_id, 42, 32145, 9, 21)
         .unwrap();
@@ -226,10 +258,6 @@ fn committed_binding_stages_a_fresh_lease_without_pruning_the_current_session() 
 
     assert_ne!(staged, previous);
     assert!(previous.is_file());
-    assert_eq!(request["binding_id"], grant.binding_id.as_str());
-    assert_eq!(request["generation"], 42);
-    assert!(prepare.lease_deadline_ms > prepare.prepare_deadline_ms);
-    assert!(prepare.prepare_deadline_ms > 500);
     assert_eq!(written.recovery_grant, Some(grant));
     assert_eq!(written.attempt_id, Some(21));
     assert_eq!(written.generation, Some(42));
@@ -343,7 +371,7 @@ fn discovery_can_withdraw_the_service_lease_and_stale_release_cannot_clear_the_o
 }
 
 #[test]
-fn nonblank_sealed_vk_token_upgrades_recovery_to_wire_v2_and_retains_resource_until_release() {
+fn nonblank_sealed_vk_token_is_consumed_and_emits_wire_v2_credentials() {
     let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (storage, snapshot, grant, now) = recovery_fixture();
     write_sealed_vk_token(&storage.0, "vk1.a.sealed-recovery-token");
@@ -351,20 +379,21 @@ fn nonblank_sealed_vk_token_upgrades_recovery_to_wire_v2_and_retains_resource_un
     let candidate =
         recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
     let expected_expiry = now + 900;
-    let (resource, releases, done_rx) = SignalResource::pair();
+    let (resource, _releases, _done_rx) = SignalResource::pair();
     let observed_token = Arc::new(Mutex::new(None));
     let observed_token_write = Arc::clone(&observed_token);
 
+    let vk_token =
+        load_vk_token_if_upgrade_needed(&candidate.binding, now, &storage.0, &TestSecretBox);
     let plan = plan_and_register_recovery(
         &candidate,
         42,
         grant,
         500,
         |binding, budget_ms| {
-            prepare_recovery_binding_with(
-                &storage.0,
-                &TestSecretBox,
+            prepare_recovery_binding_with_token(
                 binding,
+                vk_token,
                 now,
                 budget_ms,
                 move |token| async move {
@@ -379,12 +408,7 @@ fn nonblank_sealed_vk_token_upgrades_recovery_to_wire_v2_and_retains_resource_un
     )
     .expect("sealed VK token should upgrade recovery plan to wire 2");
     let request: serde_json::Value = serde_json::from_str(&plan.request_json).unwrap();
-    let releases_while_active = releases.load(Ordering::SeqCst);
     tracked::release(&plan.session_id);
-    done_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("resource must release when tracked session ends");
-    let releases_after_end = releases.load(Ordering::SeqCst);
     let consumed_token = observed_token
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -411,6 +435,44 @@ fn nonblank_sealed_vk_token_upgrades_recovery_to_wire_v2_and_retains_resource_un
         request["parameters"]["turn_credentials"]["expires_at"],
         expected_expiry
     );
+}
+
+#[test]
+fn authenticated_recovery_retains_session_resource_until_tracked_release() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (storage, snapshot, grant, now) = recovery_fixture();
+    write_sealed_vk_token(&storage.0, "vk1.a.sealed-recovery-token");
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+    let (resource, releases, done_rx) = SignalResource::pair();
+
+    let vk_token =
+        load_vk_token_if_upgrade_needed(&candidate.binding, now, &storage.0, &TestSecretBox);
+    let plan = plan_and_register_recovery(
+        &candidate,
+        42,
+        grant,
+        500,
+        |binding, budget_ms| {
+            prepare_recovery_binding_with_token(
+                binding,
+                vk_token,
+                now,
+                budget_ms,
+                move |_| async move { Ok((sample_turn_credentials(now + 900), resource)) },
+            )
+        },
+        |_| true,
+    )
+    .expect("authenticated recovery plan should succeed");
+    let releases_while_active = releases.load(Ordering::SeqCst);
+    tracked::release(&plan.session_id);
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("resource must release when tracked session ends");
+    let releases_after_end = releases.load(Ordering::SeqCst);
+
     assert_eq!(releases_while_active, 0);
     assert_eq!(releases_after_end, 1);
 }
@@ -425,16 +487,17 @@ fn absent_sealed_vk_account_fails_recovery_closed_before_issuer() {
     let issuer_calls = Arc::new(AtomicUsize::new(0));
     let issuer_counter = Arc::clone(&issuer_calls);
 
+    let vk_token =
+        load_vk_token_if_upgrade_needed(&candidate.binding, now, &storage.0, &TestSecretBox);
     let plan = plan_and_register_recovery(
         &candidate,
         42,
         grant,
         500,
         |binding, budget_ms| {
-            prepare_recovery_binding_with(
-                &storage.0,
-                &TestSecretBox,
+            prepare_recovery_binding_with_token(
                 binding,
+                vk_token,
                 now,
                 budget_ms,
                 move |_| async move {
@@ -465,16 +528,17 @@ fn blank_sealed_vk_token_fails_recovery_closed_before_issuer() {
     let issuer_calls = Arc::new(AtomicUsize::new(0));
     let issuer_counter = Arc::clone(&issuer_calls);
 
+    let vk_token =
+        load_vk_token_if_upgrade_needed(&candidate.binding, now, &storage.0, &TestSecretBox);
     let plan = plan_and_register_recovery(
         &candidate,
         42,
         grant,
         500,
         |binding, budget_ms| {
-            prepare_recovery_binding_with(
-                &storage.0,
-                &TestSecretBox,
+            prepare_recovery_binding_with_token(
                 binding,
+                vk_token,
                 now,
                 budget_ms,
                 move |_| async move {
@@ -509,10 +573,10 @@ fn fresh_wire_v2_vk_binding_bypasses_sealed_unseal_even_when_envelope_exists() {
     let issuer_calls = Arc::new(AtomicUsize::new(0));
     let issuer_counter = Arc::clone(&issuer_calls);
 
-    let prepared = prepare_recovery_binding_with(
-        &storage.0,
-        &secrets,
+    let vk_token = load_vk_token_if_upgrade_needed(&fresh_binding, now, &storage.0, &secrets);
+    let prepared = prepare_recovery_binding_with_token(
         &fresh_binding,
+        vk_token,
         now,
         15_000,
         move |_| async move {
@@ -544,7 +608,7 @@ async fn run_shared_mobile_upgrade_without_valid_token(token: Option<&str>) -> (
     let err = relay_auth::adapter::prepare_vk_binding_with(
         &candidate.binding,
         now,
-        move || Ok(owned_token),
+        move || async move { Ok(owned_token) },
         move |_| async move {
             issuer_counter.fetch_add(1, Ordering::SeqCst);
             Ok::<(VkTurnCredentials, ()), ProxyError>((sample_turn_credentials(now + 900), ()))

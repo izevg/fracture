@@ -6,11 +6,17 @@ mod op;
 
 pub use handle::ServiceHandle;
 
+pub(crate) async fn resolve_desktop_relay_executable_with<F>(
+    resolve: F,
+) -> Option<std::path::PathBuf>
+where
+    F: FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+{
+    tokio::task::spawn_blocking(resolve).await.ok().flatten()
+}
+
 pub(crate) async fn desktop_relay_executable() -> Option<std::path::PathBuf> {
-    tokio::task::spawn_blocking(engine_ops::relay_executable)
-        .await
-        .ok()
-        .flatten()
+    resolve_desktop_relay_executable_with(engine_ops::relay_executable).await
 }
 
 pub(crate) async fn relay_executable_available() -> bool {

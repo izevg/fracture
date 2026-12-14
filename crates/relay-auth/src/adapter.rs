@@ -45,14 +45,15 @@ pub fn vk_turn_needs_upgrade(binding: &BindingV1, now: i64) -> bool {
 /// carries fresh wire-2 TURN credentials at `now`. Fails fast with
 /// [`VkAuthError::MissingToken`] when an upgrade is needed and no non-blank
 /// token is available.
-pub async fn prepare_vk_binding_with<LoadToken, IssueFn, IssueFut, R>(
+pub async fn prepare_vk_binding_with<LoadToken, LoadFut, IssueFn, IssueFut, R>(
     binding: &BindingV1,
     now: i64,
     load_token: LoadToken,
     issue: IssueFn,
 ) -> Result<(BindingV1, Option<R>), ProxyError>
 where
-    LoadToken: FnOnce() -> Result<Option<Zeroizing<String>>, ProxyError>,
+    LoadToken: FnOnce() -> LoadFut,
+    LoadFut: Future<Output = Result<Option<Zeroizing<String>>, ProxyError>>,
     IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
     IssueFut: Future<Output = Result<(VkTurnCredentials, R), ProxyError>>,
 {
@@ -62,7 +63,7 @@ where
     let ProviderParameters::VkTurn(ref params) = binding.parameters else {
         return Ok((binding.clone(), None));
     };
-    let Some(token) = load_token()?.filter(|t| !t.trim().is_empty()) else {
+    let Some(token) = load_token().await?.filter(|t| !t.trim().is_empty()) else {
         return Err(map_vk_error(VkAuthError::MissingToken));
     };
     let (credentials, resource) = issue(token).await?;
@@ -132,7 +133,7 @@ impl VkTurnPreparer {
             let (effective_binding, resource) = prepare_vk_binding_with(
                 binding,
                 now,
-                || Ok(self.access_token.clone()),
+                || async { Ok(self.access_token.clone()) },
                 |token| async move {
                     let client = VkCallsClient::new().map_err(map_vk_error)?;
                     let (issued, active_call) = client

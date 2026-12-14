@@ -66,20 +66,31 @@ pub(super) fn plan_candidate_deadlines(
 }
 
 /// Applies the single shared `deadlines.prepare_deadline` to both binding
-/// credential issuance and sidecar startup.
-pub(super) async fn run_prepare_stage<BindFut, SidecarFn, SidecarFut, B, R>(
+/// credential issuance and sidecar startup using an injectable timeout boundary.
+pub(super) async fn run_prepare_stage_with_timeout<
+    TimeoutFn,
+    TimeoutFut,
+    BindFut,
+    SidecarFn,
+    SidecarFut,
+    B,
+    R,
+>(
     deadlines: CandidateDeadlines,
+    apply_timeout: TimeoutFn,
     prepare_binding: BindFut,
     prepare_sidecar: SidecarFn,
 ) -> Result<(B, R), PrepareStageError<B>>
 where
     BindFut: Future<Output = Option<Result<B, ProxyError>>>,
+    TimeoutFn: FnOnce(Instant, BindFut) -> TimeoutFut,
+    TimeoutFut: Future<Output = Result<Option<Result<B, ProxyError>>, ()>>,
     SidecarFn: FnOnce(B, Instant) -> SidecarFut,
     SidecarFut: Future<Output = (B, Option<Result<R, SidecarError>>)>,
 {
-    let binding_result = timeout_at(deadlines.prepare_deadline, prepare_binding)
+    let binding_result = apply_timeout(deadlines.prepare_deadline, prepare_binding)
         .await
-        .unwrap_or_else(|_| Some(Err(relay_error(SidecarError::Deadline))));
+        .unwrap_or_else(|()| Some(Err(relay_error(SidecarError::Deadline))));
     let Some(binding_result) = binding_result else {
         return Err(PrepareStageError::Cancelled(None));
     };
@@ -165,14 +176,16 @@ where
     .await
 }
 
-pub(super) async fn try_candidates_with_budgets<S, C, AttemptFn>(
+pub(super) async fn try_candidates_with_budgets_at<S, C, NowFn, AttemptFn>(
     state: &mut S,
     candidates: Vec<C>,
     global_deadline: Instant,
+    now: NowFn,
     timing_of: impl Fn(&C) -> ProviderTimingPolicy,
     mut attempt: AttemptFn,
 ) -> Result<bool, ProxyError>
 where
+    NowFn: Fn() -> Instant,
     AttemptFn: for<'a> FnMut(
         &'a mut S,
         C,
@@ -184,7 +197,7 @@ where
     for (index, candidate) in candidates.into_iter().enumerate() {
         let timing = timing_of(&candidate);
         let Some(deadlines) = plan_candidate_deadlines(
-            Instant::now(),
+            now(),
             global_deadline,
             timing,
             total_candidates.saturating_sub(index),
@@ -199,4 +212,29 @@ where
         }
     }
     last_error.map_or(Ok(false), Err)
+}
+
+pub(super) async fn try_candidates_with_budgets<S, C, AttemptFn>(
+    state: &mut S,
+    candidates: Vec<C>,
+    global_deadline: Instant,
+    timing_of: impl Fn(&C) -> ProviderTimingPolicy,
+    attempt: AttemptFn,
+) -> Result<bool, ProxyError>
+where
+    AttemptFn: for<'a> FnMut(
+        &'a mut S,
+        C,
+        CandidateDeadlines,
+    ) -> Pin<Box<dyn Future<Output = CandidateOutcome> + Send + 'a>>,
+{
+    try_candidates_with_budgets_at(
+        state,
+        candidates,
+        global_deadline,
+        Instant::now,
+        timing_of,
+        attempt,
+    )
+    .await
 }

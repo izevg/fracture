@@ -25,17 +25,6 @@ pub(crate) fn relay_executable() -> Option<PathBuf> {
     resolve_relay_executable_sync()
 }
 
-pub(super) async fn resolve_relay_executable_with<F>(resolve: F) -> Option<PathBuf>
-where
-    F: FnOnce() -> Option<PathBuf> + Send + 'static,
-{
-    tokio::task::spawn_blocking(resolve).await.ok().flatten()
-}
-
-pub(super) async fn resolve_relay_executable_async() -> Option<PathBuf> {
-    resolve_relay_executable_with(resolve_relay_executable_sync).await
-}
-
 #[cfg(target_os = "macos")]
 fn resolve_relay_executable_sync() -> Option<PathBuf> {
     relay_executable_for_macos_service(&std::env::current_exe().ok()?)
