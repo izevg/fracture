@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 pub(crate) use self::classify::{add_outcome_from_error, delete_outcome_from_error};
+#[cfg(target_os = "macos")]
+pub(crate) use self::classify::{stderr_already_exists, stderr_not_found};
 use self::plan::iface_eq;
 pub use self::plan::{
     host_prefix, is_physical_candidate, parse_ip_addr_loose, physical_gateway_for,
@@ -240,6 +242,21 @@ pub trait TunnelRouteAdapter: Send + Sync {
     fn capture_dns(&self, plan: &TunnelRoutePlan) -> Result<DnsSnapshot, OsProxyError> {
         let _ = plan;
         Ok(DnsSnapshot::Empty)
+    }
+
+    fn capture_dns_for_physical(
+        &self,
+        plan: &TunnelRoutePlan,
+        physical: &PhysicalRoute,
+    ) -> Result<DnsSnapshot, OsProxyError> {
+        let _ = physical;
+        self.capture_dns(plan)
+    }
+
+    /// True when `query_route` inspects the OS routing table rather than using the
+    /// default no-op stub.
+    fn supports_route_query(&self) -> bool {
+        false
     }
 
     /// Looks up the installed route for `entry.destination` (exact prefix match).
