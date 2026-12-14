@@ -5,15 +5,146 @@ mod android;
 #[cfg(any(target_os = "android", test))]
 pub(in crate::mobile) mod tracked;
 
+use std::future::Future;
+use std::path::Path;
+use std::time::Duration;
+
 use proxy_core::config::mobile::XraySessionSpec;
 use proxy_core::relay::{
-    subscription_digest, BindingV1, PreparedRelay, RelayPath, TransportPolicy,
+    subscription_digest, BindingV1, PreparedBinding, PreparedRelay, RelayPath, SessionResource,
+    TransportPolicy, VkTurnCredentials,
 };
+use proxy_core::{IpcErrorKind, ProxyError};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
+use crate::mobile::discovery::keystore::SealedManifestEnvelope;
 use crate::mobile::discovery::{canonical_url_digest, plan, LoadedDiscoveryState};
 use crate::mobile::persistence::{RelayRecoveryGrant, RelaySessionIntent};
 use crate::mobile::{build_android_session_spec_for, AndroidRouting};
+
+struct RecoveryPlanRequest<'a> {
+    data_dir: &'a Path,
+    candidate: &'a RecoveryCandidate,
+    generation: i64,
+    consent: RelayRecoveryGrant,
+    now: i64,
+    boot_ms: u64,
+}
+
+fn plan_and_register_recovery_with_unseal<Ctx, UnsealFn, IssueFn, IssueFut, AuthFn>(
+    ctx: &mut Ctx,
+    req: RecoveryPlanRequest<'_>,
+    unseal: UnsealFn,
+    issue: IssueFn,
+    still_authorized: AuthFn,
+) -> Option<RecoveryPlan>
+where
+    UnsealFn: FnOnce(&mut Ctx, &SealedManifestEnvelope) -> Result<String, String>,
+    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
+    IssueFut: Future<Output = Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError>>,
+    AuthFn: FnOnce(&mut Ctx, &str) -> bool,
+{
+    let sealed_path = req
+        .data_dir
+        .join(crate::relay_auth::mobile::SEALED_VK_AUTH_REL_PATH);
+    let vk_token = crate::relay_auth::mobile::read_vk_token_if_upgrade_needed(
+        &req.candidate.binding,
+        req.now,
+        &sealed_path,
+        |env| unseal(ctx, env),
+    )
+    .ok()
+    .flatten();
+    plan_and_register_recovery(
+        req.candidate,
+        req.generation,
+        req.consent,
+        req.boot_ms,
+        |binding, budget_ms| {
+            prepare_recovery_binding_with_token(binding, vk_token, req.now, budget_ms, issue)
+        },
+        |session_id| still_authorized(ctx, session_id),
+    )
+}
+
+#[cfg(target_os = "android")]
+async fn issue_live_vk_turn(
+    token: Zeroizing<String>,
+    now: i64,
+) -> Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError> {
+    let client = relay_auth::VkCallsClient::new().map_err(relay_auth::map_vk_error)?;
+    let (issued, active_call) = client
+        .start_and_acquire_turn(token.as_str())
+        .await
+        .map_err(relay_auth::map_vk_error)?;
+    let resource: Box<dyn SessionResource> = Box::new(relay_auth::VkCallResource::new(active_call));
+    Ok((issued.to_relay_credentials(now), resource))
+}
+
+fn prepare_recovery_binding_with_token<IssueFn, IssueFut>(
+    binding: &BindingV1,
+    vk_token: Option<Zeroizing<String>>,
+    now: i64,
+    budget_ms: u64,
+    issue: IssueFn,
+) -> Result<PreparedBinding, ProxyError>
+where
+    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
+    IssueFut: Future<Output = Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError>>,
+{
+    let (effective_binding, resource) = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(
+            Duration::from_millis(budget_ms),
+            relay_auth::adapter::prepare_vk_binding_with(
+                binding,
+                now,
+                || async { Ok(vk_token) },
+                issue,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ProxyError::new(
+                IpcErrorKind::EgressUnreachable,
+                "relay.deadline_exceeded",
+                "ICE signaling credential issuance timed out",
+            )
+        })?
+    })?;
+    Ok(PreparedBinding {
+        binding: effective_binding,
+        resource,
+    })
+}
+
+fn plan_and_register_recovery<PrepFn, AuthFn>(
+    candidate: &RecoveryCandidate,
+    generation: i64,
+    consent: RelayRecoveryGrant,
+    boot_ms: u64,
+    prepare_binding: PrepFn,
+    still_authorized: AuthFn,
+) -> Option<RecoveryPlan>
+where
+    PrepFn: FnOnce(&BindingV1, u64) -> Result<PreparedBinding, ProxyError>,
+    AuthFn: FnOnce(&str) -> bool,
+{
+    let prepared =
+        candidate.prepare_with(u64::try_from(generation).ok()?, boot_ms, prepare_binding)?;
+    tracked::track(
+        prepared.plan.session_id.clone(),
+        generation,
+        consent,
+        prepared.resource,
+    );
+    // A discovery commit that finished just before tracking must also veto this plan.
+    if !still_authorized(&prepared.plan.session_id) {
+        tracked::release(&prepared.plan.session_id);
+        return None;
+    }
+    Some(prepared.plan)
+}
 
 struct RecoveryCandidate {
     spec: XraySessionSpec,
@@ -29,6 +160,11 @@ struct RecoveryPlan {
     request_json: String,
     prepare_deadline_ms: u64,
     lease_deadline_ms: u64,
+}
+
+struct PreparedRecovery {
+    plan: RecoveryPlan,
+    resource: Option<Box<dyn SessionResource>>,
 }
 
 fn recovery_candidate(
@@ -111,7 +247,15 @@ fn recovery_candidate(
 }
 
 impl RecoveryCandidate {
-    fn prepare(&self, generation: u64, boot_ms: u64) -> Option<RecoveryPlan> {
+    fn prepare_with<F>(
+        &self,
+        generation: u64,
+        boot_ms: u64,
+        prepare_binding: F,
+    ) -> Option<PreparedRecovery>
+    where
+        F: FnOnce(&BindingV1, u64) -> Result<PreparedBinding, ProxyError>,
+    {
         let prepare_deadline_ms = self
             .lease_deadline_ms
             .min(boot_ms.checked_add(plan::prepare_budget_ms(self.binding.provider))?);
@@ -119,12 +263,23 @@ impl RecoveryCandidate {
         if generation == 0 || budget == 0 {
             return None;
         }
-        Some(RecoveryPlan {
-            session_id: self.spec.session_id.clone(),
-            request_json: plan::build_prepare_request_json(generation, &self.binding, budget)
-                .ok()?,
-            prepare_deadline_ms,
-            lease_deadline_ms: self.lease_deadline_ms,
+        let prepared = prepare_binding(&self.binding, budget).ok()?;
+        let request_json =
+            match plan::build_prepare_request_json(generation, &prepared.binding, budget) {
+                Ok(request_json) => request_json,
+                Err(_) => {
+                    tracked::release_resource(prepared.resource);
+                    return None;
+                }
+            };
+        Some(PreparedRecovery {
+            plan: RecoveryPlan {
+                session_id: self.spec.session_id.clone(),
+                request_json,
+                prepare_deadline_ms,
+                lease_deadline_ms: self.lease_deadline_ms,
+            },
+            resource: prepared.resource,
         })
     }
 

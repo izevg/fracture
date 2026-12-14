@@ -84,9 +84,21 @@ jobs:
       - name: Frontend unit tests
         run: ./scripts/ci/quality-stages.sh unit
 
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/fracture-multiplatform/pnpm-lock.yaml') }}
+
       - name: Install Playwright Chromium
         working-directory: apps/fracture-multiplatform
-        run: pnpm exec playwright install chromium --with-deps
+        run: |
+          if [[ "${{ steps.playwright-cache.outputs.cache-hit }}" == "true" ]]; then
+            pnpm exec playwright install-deps chromium
+          else
+            pnpm exec playwright install chromium --with-deps
+          fi
 
       - name: Storybook browser tests
         run: ./scripts/ci/quality-stages.sh unit-storybook
@@ -101,10 +113,18 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           linux-gui-deps: "true"
-          cache-key: test
+          cache-key: linux
+      - name: Cache pinned Xray (linux)
+        id: xray-cache
+        uses: actions/cache@v4
+        with:
+          path: target/xray/x86_64-unknown-linux-gnu
+          key: xray-linux-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
       - name: Go relay race tests and vet
         run: ./scripts/ci/quality-stages.sh unit-relay
       - name: Build pinned Xray
+        env:
+          FRACTURE_USE_CACHED_XRAY: ${{ steps.xray-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           ./build/xray/build.sh
           ./build/xray/generate-manifest.sh
@@ -125,22 +145,29 @@ jobs:
 
   test-macos:
     needs: lint
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: ./.github/actions/setup
         with:
-          cache-key: test
+          cache-key: macos
+      - name: Cache pinned Xray (macos)
+        id: xray-cache
+        uses: actions/cache@v4
+        with:
+          path: target/xray/aarch64-apple-darwin
+          key: xray-macos-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
       - name: Build pinned Xray + stage bundle assets
+        env:
+          FRACTURE_USE_CACHED_XRAY: ${{ steps.xray-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
-          ./build/xray/build.sh
+          ./scripts/release/stage/macos.sh
           ./build/xray/generate-manifest.sh
           XRAY_BIN="$(find target/xray -maxdepth 2 -name xray -type f | head -1)"
           test -n "$XRAY_BIN"
           "$XRAY_BIN" run -test -c ./build/xray/fixtures/minimal-config.json
-          ./scripts/release/stage/macos.sh
       - name: cargo test
         env:
           FRACTURE_REQUIRE_XRAY_TESTS: "1"
@@ -153,7 +180,7 @@ jobs:
 
   test-windows:
     needs: lint
-    runs-on: windows-latest
+    runs-on: windows-2025
     defaults:
       run:
         shell: bash
@@ -163,8 +190,16 @@ jobs:
           submodules: recursive
       - uses: ./.github/actions/setup
         with:
-          cache-key: test
+          cache-key: windows
+      - name: Cache pinned Xray (windows)
+        id: xray-cache
+        uses: actions/cache@v4
+        with:
+          path: target/xray/x86_64-pc-windows-msvc
+          key: xray-windows-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
       - name: Build pinned Xray + stage bundle assets
+        env:
+          FRACTURE_USE_CACHED_XRAY: ${{ steps.xray-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           ./scripts/release/stage/windows.sh
           ./build/xray/generate-manifest.sh
@@ -217,10 +252,34 @@ jobs:
           tauri-cli: "true"
           rust-targets: x86_64-linux-android
           cache-key: android
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('apps/fracture-multiplatform/gen/android/**/*.gradle*', 'apps/fracture-multiplatform/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
+      - name: Cache Android libXray AAR
+        id: aar-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/xray/android/libXray.aar
+            target/xray/android/manifest.json
+            apps/fracture-multiplatform/gen/android/app/libs/libXray.aar
+          key: android-libxray-aar-${{ hashFiles('build/xray/pins/**', 'build/xray/android/**', 'build/relay/**', 'adapters/relay/**') }}
       - name: Build and stage Android libXray AAR (all ABIs)
         run: |
           ./scripts/release/verify-submodule.sh
-          ./build/xray/android/build-aar.sh
+          if [[ "${{ steps.aar-cache.outputs.cache-hit }}" == "true" \
+            && -s apps/fracture-multiplatform/gen/android/app/libs/libXray.aar \
+            && -s target/xray/android/manifest.json ]]; then
+            echo "reusing cached libXray.aar"
+          else
+            ./build/xray/android/build-aar.sh
+          fi
       # The Tauri Gradle wiring (tauri.settings.gradle, app/tauri.build.gradle.kts, app/tauri.properties)
       # is gitignored: tauri-build writes it during the CLI's Rust build. A debug x86_64 APK build
       # generates it the supported way and smoke-builds the Android app before the unit tests.
@@ -232,30 +291,31 @@ jobs:
       - name: Android unit tests
         working-directory: apps/fracture-multiplatform/gen/android
         run: ./gradlew :app:testUniversalDebugUnitTest --no-daemon
-      # Gradle/AGP intermediates are not part of the rust-cache key and only cost disk before the
-      # post-job cache save.
+      # Drop transient Gradle/AGP build outputs (keeping modules-2/wrapper for cache save).
       - name: Drop Android build intermediates
         if: always()
         run: |
-          rm -rf apps/fracture-multiplatform/gen/android/app/build apps/fracture-multiplatform/gen/android/.gradle ~/.gradle/caches
+          rm -rf apps/fracture-multiplatform/gen/android/app/build apps/fracture-multiplatform/gen/android/.gradle ~/.gradle/caches/build-cache-* ~/.gradle/caches/transforms-*
           df -h /
 
-  # Unsigned smoke artifacts: main pushes and manual dispatch only. Signed builds live in release.yml.
+  # Unsigned smoke artifacts: manual workflow_dispatch only.
+  # Pushes to main proceed directly from green tests to auto-release.yml -> release.yml
+  # to avoid rebuilding all 4 platforms twice back-to-back.
   bundle:
     name: bundle (${{ matrix.target }})
     needs: [test-linux, test-macos, test-windows, android]
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: macos-arm64
-            os: macos-latest
+            os: macos-15
             platform: macos
             arch: arm64
           - target: windows-x64
-            os: windows-latest
+            os: windows-2025
             platform: windows
             arch: x64
           - target: linux-amd64
@@ -288,7 +348,16 @@ jobs:
             curl -fsSL --retry 3 -o "${RUNNER_TEMP}/wix.zip" "${WIX_URL}"
             echo "${WIX_SHA256}  ${RUNNER_TEMP}/wix.zip" | sha256sum -c -
             mkdir -p "${wix_dir}"
-            unzip -q -o "${RUNNER_TEMP}/wix.zip" -d "${wix_dir}"
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -q -o "${RUNNER_TEMP}/wix.zip" -d "${wix_dir}"
+            elif command -v tar >/dev/null 2>&1 && tar -xf "${RUNNER_TEMP}/wix.zip" -C "${wix_dir}" 2>/dev/null; then
+              :
+            else
+              win_zip="$(cygpath -w "${RUNNER_TEMP}/wix.zip")"
+              win_dir="$(cygpath -w "${wix_dir}")"
+              powershell.exe -NoLogo -NoProfile -NonInteractive -Command \
+                "Expand-Archive -LiteralPath '${win_zip}' -DestinationPath '${win_dir}' -Force"
+            fi
           fi
           "${wix_dir}/candle.exe" -nologo -arch x64 -ext "${wix_dir}/WixUtilExtension.dll" \
             -out "${RUNNER_TEMP}/fracture-production.wixobj" \

@@ -70,6 +70,10 @@ else
 fi
 
 TAG="$(tr -d '[:space:]' < "${PINNED_FILE}")"
+if [[ "${FRACTURE_USE_CACHED_XRAY:-0}" == "1" && -s "${OUT_BIN}" ]]; then
+  echo "reusing cached xray ${TAG} for ${TARGET_TRIPLE} -> ${OUT_BIN}"
+  exit 0
+fi
 echo "building xray ${TAG} for ${TARGET_TRIPLE} (GOOS=${GOOS} GOARCH=${GOARCH}) -> ${OUT_BIN}"
 
 (

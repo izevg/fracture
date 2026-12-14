@@ -100,12 +100,40 @@ pub async fn attempt_recovery(_app: &AppHandle, kind: RecoveryKind) -> Result<()
             Ok(())
         }
         RecoveryKind::DisableStaleProxy => {
-            let responses = ipc_call(IpcCommand::DisableProxy)
-                .await
-                .map_err(TrayError::into_message)?;
-            expect_ok(&responses).map_err(TrayError::into_message)?;
-            crate::commands::disable_current_user_proxy().await
+            let ipc_result = match ipc_call(IpcCommand::DisableProxy).await {
+                Ok(responses) => expect_ok(&responses),
+                Err(error) => Err(error),
+            };
+            resolve_stale_proxy_recovery(
+                ipc_result,
+                cfg!(target_os = "windows"),
+                crate::commands::disable_current_user_proxy,
+                crate::commands::disable_owned_current_user_proxy,
+            )
+            .await
         }
+    }
+}
+
+async fn resolve_stale_proxy_recovery<F, FutF, G, FutG>(
+    ipc_result: Result<(), TrayError>,
+    is_windows: bool,
+    disable_user: F,
+    disable_owned_user: G,
+) -> Result<(), String>
+where
+    F: FnOnce() -> FutF,
+    FutF: std::future::Future<Output = Result<(), String>>,
+    G: FnOnce() -> FutG,
+    FutG: std::future::Future<Output = Result<(), String>>,
+{
+    match ipc_result {
+        Ok(()) => disable_user().await,
+        // On Windows, the tray owns the HKCU proxy layer; restore Fracture's layer only when
+        // the background service is genuinely unavailable (`Io`/`ServiceBusy`), never hiding
+        // explicit rejections, permission denials, or malformed IPC responses.
+        Err(error) if is_windows && error.is_service_unavailable() => disable_owned_user().await,
+        Err(error) => Err(error.into_message()),
     }
 }
 
@@ -305,5 +333,97 @@ mod tests {
         state.record_healthy();
         assert!(!state.is_unrecoverable());
         assert!(state.should_attempt());
+    }
+
+    #[tokio::test]
+    async fn stale_proxy_recovery_on_windows_restores_owned_hkcu_when_service_is_down() {
+        let mut owned_called = false;
+        let ipc_error = TrayError::Ipc(proxy_core::ProxyError::with_kind(
+            proxy_core::IpcErrorKind::Io,
+            "io",
+            "service stopped",
+        ));
+        let result = resolve_stale_proxy_recovery(
+            Err(ipc_error),
+            true,
+            || async { panic!("must not call blind disable when IPC failed") },
+            || async {
+                owned_called = true;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(owned_called);
+        assert_eq!(result, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn stale_proxy_recovery_on_windows_retains_explicit_service_rejection() {
+        let mut owned_called = false;
+        let service_error = TrayError::Service(proxy_core::ProxyError::with_kind(
+            proxy_core::IpcErrorKind::Unauthorized,
+            "unauthorized",
+            "service denied disable",
+        ));
+        let result = resolve_stale_proxy_recovery(
+            Err(service_error),
+            true,
+            || async { panic!("must not call blind disable on service rejection") },
+            || async {
+                owned_called = true;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(!owned_called);
+        assert_eq!(result, Err("service denied disable".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stale_proxy_recovery_on_non_windows_propagates_ipc_failure() {
+        let mut owned_called = false;
+        let ipc_error = TrayError::Ipc(proxy_core::ProxyError::with_kind(
+            proxy_core::IpcErrorKind::Io,
+            "io",
+            "service stopped",
+        ));
+        let result = resolve_stale_proxy_recovery(
+            Err(ipc_error),
+            false,
+            || async { panic!("must not call user disable when IPC failed") },
+            || async {
+                owned_called = true;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(!owned_called);
+        assert_eq!(result, Err("service stopped".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stale_proxy_recovery_on_windows_does_not_fallback_on_malformed_ipc_response() {
+        let mut owned_called = false;
+        let malformed = TrayError::Ipc(proxy_core::ProxyError::with_kind(
+            proxy_core::IpcErrorKind::InvalidInput,
+            "invalid_input",
+            "invalid response",
+        ));
+        let result = resolve_stale_proxy_recovery(
+            Err(malformed),
+            true,
+            || async { panic!("must not call blind disable on malformed response") },
+            || async {
+                owned_called = true;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(!owned_called);
+        assert_eq!(result, Err("invalid response".to_string()));
     }
 }

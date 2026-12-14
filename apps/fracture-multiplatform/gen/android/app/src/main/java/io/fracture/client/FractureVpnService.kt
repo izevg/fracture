@@ -26,6 +26,7 @@ import io.fracture.client.core.ReconnectPolicy
 import io.fracture.client.core.RelaySessionIntent
 import io.fracture.client.core.XraySessionSpec
 import io.fracture.client.vpn.PendingStartTracker
+import io.fracture.client.vpn.ReconnectScheduler
 import io.fracture.client.vpn.VpnLifecycleSequencer
 import io.fracture.client.vpn.VpnServiceLifecycle
 import io.fracture.client.vpn.VpnTunBootstrap
@@ -128,8 +129,16 @@ class FractureVpnService : VpnService() {
     private var sessionDesireSeq = 0L
 
     private val reconnectHandler = Handler(Looper.getMainLooper())
-    private var reconnectRunnable: Runnable? = null
-    private var reconnectTimeoutRunnable: Runnable? = null
+    private val reconnectScheduler = ReconnectScheduler(
+        postDelayed = { runnable, delayMs -> reconnectHandler.postDelayed(runnable, delayMs) },
+        removeCallbacks = { runnable -> reconnectHandler.removeCallbacks(runnable) },
+        dispatchOnLifecycle = { block -> runOnLifecycle(block = block) },
+    )
+    private val reconnectTimeoutScheduler = ReconnectScheduler(
+        postDelayed = { runnable, delayMs -> reconnectHandler.postDelayed(runnable, delayMs) },
+        removeCallbacks = { runnable -> reconnectHandler.removeCallbacks(runnable) },
+        dispatchOnLifecycle = { block -> runOnLifecycle(block = block) },
+    )
     private var relayRecovery: RelayRecoveryAttempt? = null
     private var relayRecoveryTimeout: ScheduledFuture<*>? = null
     private var recoveredRelayOwner: Pair<Long, String>? = null
@@ -841,13 +850,22 @@ class FractureVpnService : VpnService() {
             return
         }
 
+        val state = VpnStatusStore.current().state
+        when (VpnServiceLifecycle.networkLossAction(vpnInterface != null, state)) {
+            VpnServiceLifecycle.NetworkLossAction.IGNORE -> return
+            VpnServiceLifecycle.NetworkLossAction.CANCEL_RETRY_KEEP_WATCHDOG -> {
+                // Keep sessionId intact so the armed reconnect timeout watchdog stays valid.
+                cancelScheduledReconnect()
+                if (!reconnectTimeoutScheduler.isArmed()) {
+                    armReconnectTimeout()
+                }
+                return
+            }
+            VpnServiceLifecycle.NetworkLossAction.TEARDOWN_AND_RECONNECT -> {}
+        }
+
         cancelScheduledReconnect()
         invalidateSession()
-
-        val state = VpnStatusStore.current().state
-        if (vpnInterface == null && state != VpnStatusStore.State.CONNECTED) {
-            return
-        }
 
         updateVpnStatus(
             VpnStatusStore.State.RECONNECTING,
@@ -868,36 +886,22 @@ class FractureVpnService : VpnService() {
     }
 
     private fun scheduleReconnect(delayMs: Long = ReconnectPolicy.DELAYS_MS[0]) {
-        reconnectRunnable?.let { reconnectHandler.removeCallbacks(it) }
-
         val captured = sessionId.get()
-        val runnable = object : Runnable {
-            override fun run() {
-                // Handler thread only posts; fields are touched on the lifecycle thread.
-                runOnLifecycle {
-                    if (reconnectRunnable === this) {
-                        reconnectRunnable = null
-                    }
-                    if (!isCurrentSession(captured) && captured != 0L) {
-                        return@runOnLifecycle
-                    }
-                    attemptReconnect()
-                }
+        reconnectScheduler.schedule(delayMs) {
+            if (!isCurrentSession(captured) && captured != 0L) {
+                return@schedule
             }
+            attemptReconnect()
         }
-        reconnectRunnable = runnable
-        reconnectHandler.postDelayed(runnable, delayMs)
         armReconnectTimeout()
     }
 
     private fun cancelScheduledReconnect() {
-        reconnectRunnable?.let { reconnectHandler.removeCallbacks(it) }
-        reconnectRunnable = null
+        reconnectScheduler.cancel()
     }
 
     private fun cancelReconnectTimeout() {
-        reconnectTimeoutRunnable?.let { reconnectHandler.removeCallbacks(it) }
-        reconnectTimeoutRunnable = null
+        reconnectTimeoutScheduler.cancel()
     }
 
     private fun cancelReconnectWatchdogs() {
@@ -910,29 +914,19 @@ class FractureVpnService : VpnService() {
      * Always cancels a prior callback first — never "arm once".
      */
     private fun armReconnectTimeout() {
-        cancelReconnectTimeout()
         val captured = sessionId.get()
-        val runnable = object : Runnable {
-            override fun run() {
-                runOnLifecycle {
-                    if (reconnectTimeoutRunnable === this) {
-                        reconnectTimeoutRunnable = null
-                    }
-                    if (!isCurrentSession(captured) && captured != 0L) {
-                        return@runOnLifecycle
-                    }
-                    if (VpnStatusStore.current().state == VpnStatusStore.State.RECONNECTING) {
-                        logWarn(
-                            VpnLogStore.Source.VPN,
-                            "Reconnect timeout exceeded (${ReconnectPolicy.TIMEOUT_MS}ms)",
-                        )
-                        terminateReconnectAttempts(ReconnectPolicy.GIVE_UP_MESSAGE)
-                    }
-                }
+        reconnectTimeoutScheduler.schedule(ReconnectPolicy.TIMEOUT_MS) {
+            if (!isCurrentSession(captured) && captured != 0L) {
+                return@schedule
+            }
+            if (VpnStatusStore.current().state == VpnStatusStore.State.RECONNECTING) {
+                logWarn(
+                    VpnLogStore.Source.VPN,
+                    "Reconnect timeout exceeded (${ReconnectPolicy.TIMEOUT_MS}ms)",
+                )
+                terminateReconnectAttempts(ReconnectPolicy.GIVE_UP_MESSAGE)
             }
         }
-        reconnectTimeoutRunnable = runnable
-        reconnectHandler.postDelayed(runnable, ReconnectPolicy.TIMEOUT_MS)
     }
 
     private fun terminateReconnectAttempts(message: String) {

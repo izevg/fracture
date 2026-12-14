@@ -422,14 +422,18 @@ async fn poll_and_update_status_with_wake(app: &tauri::AppHandle, reset_cooldown
 async fn fetch_status_view() -> StatusView {
     match commands::get_status().await {
         Ok(status) => status,
-        Err(message) => StatusView::from_snapshot(proxy_core::StatusSnapshot {
-            service: proxy_core::ServiceStatus {
-                state: proxy_core::ServiceState::Error,
-                last_error: Some(message),
+        Err(message) => {
+            let mut snapshot = proxy_core::StatusSnapshot {
+                service: proxy_core::ServiceStatus {
+                    state: proxy_core::ServiceState::Error,
+                    last_error: Some(message),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        }),
+            };
+            commands::enrich_offline_user_proxy_status(&mut snapshot).await;
+            StatusView::from_snapshot(snapshot)
+        }
     }
 }
 

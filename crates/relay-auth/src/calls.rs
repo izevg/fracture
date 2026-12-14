@@ -9,7 +9,7 @@
 //! 6. Parse `turn_server` (`urls`, `username`, `credential`) -> `IssuedVkTurnCredentials`
 //! 7. On cleanup: `vchat.hangupConversation` + `calls.forceFinish`
 
-use std::{collections::HashSet, fmt, net::Ipv6Addr, time::Duration};
+use std::{collections::HashSet, fmt, future::Future, net::Ipv6Addr, pin::Pin, time::Duration};
 
 use proxy_core::relay::VkTurnCredentials;
 use reqwest::{redirect::Policy, Client};
@@ -26,6 +26,7 @@ const OK_APPLICATION_KEY: &str = "CGMMEJLGDIHBABABA";
 const DEFAULT_OK_API: &str = "https://calls.okcdn.ru/fb.do";
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const DEFAULT_TURN_TTL_SECS: i64 = 3600;
+const ABANDON_FINISH_TIMEOUT: Duration = Duration::from_secs(6);
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -113,16 +114,355 @@ impl fmt::Debug for ActiveVkCall {
 impl ActiveVkCall {
     /// Best-effort cleanup: hangs up the creator on OK Calls and finishes the VK call.
     pub async fn finish(self, client: &VkCallsClient) {
-        let _ = client
-            .hangup(
-                &self.api_url,
-                &self.creator_session_key,
-                &self.conversation_id,
-            )
-            .await;
-        let _ = client
-            .force_finish_call(&self.access_token, &self.conversation_id)
-            .await;
+        finish_call_with(client, &self).await;
+    }
+}
+
+trait CallsTransport: Clone + Send + Sync + 'static {
+    fn post_vk_form<'a>(
+        &'a self,
+        url: &'a str,
+        fields: &'a [(&'a str, &'a str)],
+        stage: &'static str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, VkAuthError>> + Send + 'a>>;
+
+    fn post_ok_form<'a>(
+        &'a self,
+        api_url: &'a str,
+        fields: &'a [(&'a str, &'a str)],
+        stage: &'static str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, VkAuthError>> + Send + 'a>>;
+}
+
+impl CallsTransport for VkCallsClient {
+    fn post_vk_form<'a>(
+        &'a self,
+        url: &'a str,
+        fields: &'a [(&'a str, &'a str)],
+        stage: &'static str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, VkAuthError>> + Send + 'a>> {
+        Box::pin(VkCallsClient::post_vk_form(self, url, fields, stage))
+    }
+
+    fn post_ok_form<'a>(
+        &'a self,
+        api_url: &'a str,
+        fields: &'a [(&'a str, &'a str)],
+        stage: &'static str,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, VkAuthError>> + Send + 'a>> {
+        Box::pin(VkCallsClient::post_ok_form(self, api_url, fields, stage))
+    }
+}
+
+async fn finish_call_with<T: CallsTransport>(transport: &T, call: &ActiveVkCall) {
+    let _ = hangup_with(
+        transport,
+        &call.api_url,
+        &call.creator_session_key,
+        &call.conversation_id,
+    )
+    .await;
+    let _ = force_finish_call_with(transport, &call.access_token, &call.conversation_id).await;
+}
+
+fn spawn_finish_best_effort_with<T: CallsTransport>(transport: T, call: ActiveVkCall) {
+    spawn_bounded_cleanup(ABANDON_FINISH_TIMEOUT, async move {
+        finish_call_with(&transport, &call).await;
+    });
+}
+
+async fn start_and_acquire_turn_with<T: CallsTransport>(
+    transport: &T,
+    access_token: &str,
+) -> Result<(IssuedVkTurnCredentials, ActiveVkCall), VkAuthError> {
+    let token = access_token.trim();
+    if token.is_empty() {
+        return Err(VkAuthError::MissingToken);
+    }
+
+    let creator_device_id = Uuid::new_v4().to_string();
+    let creator = open_account_session_with(transport, token, &creator_device_id).await?;
+
+    verify_system_info_with(transport, &creator).await?;
+
+    let conversation_id = Uuid::new_v4().to_string();
+    let active_call = ActiveVkCall {
+        api_url: creator.api_url.clone(),
+        creator_session_key: creator.session_key.clone(),
+        access_token: Zeroizing::new(token.to_owned()),
+        conversation_id: conversation_id.clone(),
+    };
+
+    let cleanup_transport = transport.clone();
+    acquire_with_cancellation_guard(
+        active_call,
+        async {
+            start_conversation_with(transport, &creator, &conversation_id).await?;
+            let worker_device_id = Uuid::new_v4().to_string();
+            let worker_session =
+                open_account_session_with(transport, token, &worker_device_id).await?;
+            let params =
+                get_conversation_params_with(transport, &worker_session, &conversation_id).await?;
+            parse_turn_credentials(&params)
+        },
+        move |call| spawn_finish_best_effort_with(cleanup_transport, call),
+    )
+    .await
+}
+
+async fn open_account_session_with<T: CallsTransport>(
+    transport: &T,
+    access_token: &str,
+    device_id: &str,
+) -> Result<ApiSession, VkAuthError> {
+    let token_url = format!(
+        "https://api.vk.ru/method/messages.getCallToken?v={VK_API_VERSION}&client_id={VK_APP_ID}"
+    );
+    let token_json = transport
+        .post_vk_form(
+            &token_url,
+            &[("env", "production"), ("access_token", access_token)],
+            "messages.getCallToken",
+        )
+        .await?;
+
+    let response = token_json
+        .get("response")
+        .ok_or(VkAuthError::InvalidResponse {
+            detail: "missing_response",
+        })?;
+    let call_token = Zeroizing::new(
+        response
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(VkAuthError::InvalidResponse {
+                detail: "missing_call_token",
+            })?
+            .to_owned(),
+    );
+    let raw_api_url = response
+        .get("api_base_url")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_OK_API);
+    let api_url = normalize_ok_api_url(raw_api_url)?;
+
+    let session_data = Zeroizing::new(
+        serde_json::json!({
+            "auth_token": call_token.as_str(),
+            "version": 3,
+            "device_id": device_id,
+            "client_version": "1.0.1"
+        })
+        .to_string(),
+    );
+    let login_json = transport
+        .post_ok_form(
+            &api_url,
+            &[
+                ("session_data", session_data.as_str()),
+                ("device_id", device_id),
+                ("verification_supported", "true"),
+                ("verification_supported_v", "1"),
+                ("client", "test"),
+                ("gen_token", "true"),
+                ("method", "auth.anonymLogin"),
+                ("format", "JSON"),
+                ("application_key", OK_APPLICATION_KEY),
+            ],
+            "auth.anonymLogin",
+        )
+        .await?;
+
+    let session_key = Zeroizing::new(
+        login_json
+            .get("session_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(VkAuthError::InvalidResponse {
+                detail: "missing_session_key",
+            })?
+            .to_owned(),
+    );
+
+    Ok(ApiSession {
+        api_url,
+        session_key,
+    })
+}
+
+async fn verify_system_info_with<T: CallsTransport>(
+    transport: &T,
+    session: &ApiSession,
+) -> Result<(), VkAuthError> {
+    let info = transport
+        .post_ok_form(
+            &session.api_url,
+            &[
+                ("method", "system.getInfo"),
+                ("format", "JSON"),
+                ("application_key", OK_APPLICATION_KEY),
+                ("session_key", session.session_key.as_str()),
+            ],
+            "system.getInfo",
+        )
+        .await?;
+    if info.get("serverTime").is_none() {
+        return Err(VkAuthError::InvalidResponse {
+            detail: "missing_server_time",
+        });
+    }
+    Ok(())
+}
+
+async fn start_conversation_with<T: CallsTransport>(
+    transport: &T,
+    session: &ApiSession,
+    conversation_id: &str,
+) -> Result<(), VkAuthError> {
+    let payload = serde_json::json!({
+        "is_video": true,
+        "with_join_link": true,
+        "join_by_link": true,
+        "community_user_id": 0,
+        "caller_app_id": VK_APP_ID
+    })
+    .to_string();
+
+    let _ = transport
+        .post_ok_form(
+            &session.api_url,
+            &[
+                ("conversationId", conversation_id),
+                ("isVideo", "true"),
+                ("protocolVersion", "6"),
+                ("createJoinLink", "true"),
+                ("payload", payload.as_str()),
+                ("onlyAdminCanShareMovie", "false"),
+                ("externalIds", ""),
+                ("method", "vchat.startConversation"),
+                ("format", "JSON"),
+                ("application_key", OK_APPLICATION_KEY),
+                ("session_key", session.session_key.as_str()),
+            ],
+            "vchat.startConversation",
+        )
+        .await?;
+    Ok(())
+}
+
+async fn get_conversation_params_with<T: CallsTransport>(
+    transport: &T,
+    session: &ApiSession,
+    conversation_id: &str,
+) -> Result<Value, VkAuthError> {
+    transport
+        .post_ok_form(
+            &session.api_url,
+            &[
+                ("conversationId", conversation_id),
+                ("method", "vchat.getConversationParams"),
+                ("format", "JSON"),
+                ("application_key", OK_APPLICATION_KEY),
+                ("session_key", session.session_key.as_str()),
+            ],
+            "vchat.getConversationParams",
+        )
+        .await
+}
+
+async fn hangup_with<T: CallsTransport>(
+    transport: &T,
+    api_url: &str,
+    session_key: &str,
+    conversation_id: &str,
+) -> Result<(), VkAuthError> {
+    let _ = transport
+        .post_ok_form(
+            api_url,
+            &[
+                ("conversationId", conversation_id),
+                ("reason", "HUNGUP"),
+                ("method", "vchat.hangupConversation"),
+                ("format", "JSON"),
+                ("application_key", OK_APPLICATION_KEY),
+                ("session_key", session_key),
+            ],
+            "vchat.hangupConversation",
+        )
+        .await?;
+    Ok(())
+}
+
+async fn force_finish_call_with<T: CallsTransport>(
+    transport: &T,
+    access_token: &str,
+    conversation_id: &str,
+) -> Result<(), VkAuthError> {
+    let url = format!(
+        "https://api.vk.ru/method/calls.forceFinish?v={VK_API_VERSION}&client_id={VK_APP_ID}"
+    );
+    let _ = transport
+        .post_vk_form(
+            &url,
+            &[("call_id", conversation_id), ("access_token", access_token)],
+            "calls.forceFinish",
+        )
+        .await?;
+    Ok(())
+}
+
+struct AbandonGuard<T, F: FnOnce(T)> {
+    resource: Option<T>,
+    on_abandon: Option<F>,
+}
+
+impl<T, F: FnOnce(T)> AbandonGuard<T, F> {
+    fn new(resource: T, on_abandon: F) -> Self {
+        Self {
+            resource: Some(resource),
+            on_abandon: Some(on_abandon),
+        }
+    }
+
+    fn disarm(mut self) -> T {
+        self.on_abandon = None;
+        self.resource
+            .take()
+            .expect("resource present before disarm")
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for AbandonGuard<T, F> {
+    fn drop(&mut self) {
+        if let (Some(resource), Some(on_abandon)) = (self.resource.take(), self.on_abandon.take()) {
+            on_abandon(resource);
+        }
+    }
+}
+
+async fn acquire_with_cancellation_guard<R, C, E, Fut, OnAbandon>(
+    resource: R,
+    acquire: Fut,
+    on_abandon: OnAbandon,
+) -> Result<(C, R), E>
+where
+    Fut: std::future::Future<Output = Result<C, E>>,
+    OnAbandon: FnOnce(R),
+{
+    let guard = AbandonGuard::new(resource, on_abandon);
+    let credentials = acquire.await?;
+    Ok((credentials, guard.disarm()))
+}
+
+fn spawn_bounded_cleanup<F>(timeout: Duration, cleanup: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(timeout, cleanup).await;
+        });
     }
 }
 
@@ -160,43 +500,7 @@ impl VkCallsClient {
         &self,
         access_token: &str,
     ) -> Result<(IssuedVkTurnCredentials, ActiveVkCall), VkAuthError> {
-        let token = access_token.trim();
-        if token.is_empty() {
-            return Err(VkAuthError::MissingToken);
-        }
-
-        let creator_device_id = Uuid::new_v4().to_string();
-        let creator = self.open_account_session(token, &creator_device_id).await?;
-
-        self.verify_system_info(&creator).await?;
-
-        let conversation_id = Uuid::new_v4().to_string();
-        self.start_conversation(&creator, &conversation_id).await?;
-
-        let active_call = ActiveVkCall {
-            api_url: creator.api_url.clone(),
-            creator_session_key: creator.session_key.clone(),
-            access_token: Zeroizing::new(token.to_owned()),
-            conversation_id: conversation_id.clone(),
-        };
-
-        let creds_result = async {
-            let worker_device_id = Uuid::new_v4().to_string();
-            let worker_session = self.open_account_session(token, &worker_device_id).await?;
-            let params = self
-                .get_conversation_params(&worker_session, &conversation_id)
-                .await?;
-            parse_turn_credentials(&params)
-        }
-        .await;
-
-        match creds_result {
-            Ok(credentials) => Ok((credentials, active_call)),
-            Err(error) => {
-                active_call.finish(self).await;
-                Err(error)
-            }
-        }
+        start_and_acquire_turn_with(self, access_token).await
     }
 
     /// One-shot diagnostic check: creates a call, extracts TURN credentials, and
@@ -208,204 +512,6 @@ impl VkCallsClient {
         let (credentials, active_call) = self.start_and_acquire_turn(access_token).await?;
         active_call.finish(self).await;
         Ok(credentials)
-    }
-
-    async fn open_account_session(
-        &self,
-        access_token: &str,
-        device_id: &str,
-    ) -> Result<ApiSession, VkAuthError> {
-        let token_url = format!(
-            "https://api.vk.ru/method/messages.getCallToken?v={VK_API_VERSION}&client_id={VK_APP_ID}"
-        );
-        let token_json = self
-            .post_vk_form(
-                &token_url,
-                &[("env", "production"), ("access_token", access_token)],
-                "messages.getCallToken",
-            )
-            .await?;
-
-        let response = token_json
-            .get("response")
-            .ok_or(VkAuthError::InvalidResponse {
-                detail: "missing_response",
-            })?;
-        let call_token = Zeroizing::new(
-            response
-                .get("token")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or(VkAuthError::InvalidResponse {
-                    detail: "missing_call_token",
-                })?
-                .to_owned(),
-        );
-        let raw_api_url = response
-            .get("api_base_url")
-            .and_then(Value::as_str)
-            .unwrap_or(DEFAULT_OK_API);
-        let api_url = normalize_ok_api_url(raw_api_url)?;
-
-        let session_data = Zeroizing::new(
-            serde_json::json!({
-                "auth_token": call_token.as_str(),
-                "version": 3,
-                "device_id": device_id,
-                "client_version": "1.0.1"
-            })
-            .to_string(),
-        );
-        let login_json = self
-            .post_ok_form(
-                &api_url,
-                &[
-                    ("session_data", session_data.as_str()),
-                    ("device_id", device_id),
-                    ("verification_supported", "true"),
-                    ("verification_supported_v", "1"),
-                    ("client", "test"),
-                    ("gen_token", "true"),
-                    ("method", "auth.anonymLogin"),
-                    ("format", "JSON"),
-                    ("application_key", OK_APPLICATION_KEY),
-                ],
-                "auth.anonymLogin",
-            )
-            .await?;
-
-        let session_key = Zeroizing::new(
-            login_json
-                .get("session_key")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or(VkAuthError::InvalidResponse {
-                    detail: "missing_session_key",
-                })?
-                .to_owned(),
-        );
-
-        Ok(ApiSession {
-            api_url,
-            session_key,
-        })
-    }
-
-    async fn verify_system_info(&self, session: &ApiSession) -> Result<(), VkAuthError> {
-        let info = self
-            .post_ok_form(
-                &session.api_url,
-                &[
-                    ("method", "system.getInfo"),
-                    ("format", "JSON"),
-                    ("application_key", OK_APPLICATION_KEY),
-                    ("session_key", session.session_key.as_str()),
-                ],
-                "system.getInfo",
-            )
-            .await?;
-        if info.get("serverTime").is_none() {
-            return Err(VkAuthError::InvalidResponse {
-                detail: "missing_server_time",
-            });
-        }
-        Ok(())
-    }
-
-    async fn start_conversation(
-        &self,
-        session: &ApiSession,
-        conversation_id: &str,
-    ) -> Result<(), VkAuthError> {
-        let payload = serde_json::json!({
-            "is_video": true,
-            "with_join_link": true,
-            "join_by_link": true,
-            "community_user_id": 0,
-            "caller_app_id": VK_APP_ID
-        })
-        .to_string();
-
-        let _ = self
-            .post_ok_form(
-                &session.api_url,
-                &[
-                    ("conversationId", conversation_id),
-                    ("isVideo", "true"),
-                    ("protocolVersion", "6"),
-                    ("createJoinLink", "true"),
-                    ("payload", payload.as_str()),
-                    ("onlyAdminCanShareMovie", "false"),
-                    ("externalIds", ""),
-                    ("method", "vchat.startConversation"),
-                    ("format", "JSON"),
-                    ("application_key", OK_APPLICATION_KEY),
-                    ("session_key", session.session_key.as_str()),
-                ],
-                "vchat.startConversation",
-            )
-            .await?;
-        Ok(())
-    }
-
-    async fn get_conversation_params(
-        &self,
-        session: &ApiSession,
-        conversation_id: &str,
-    ) -> Result<Value, VkAuthError> {
-        self.post_ok_form(
-            &session.api_url,
-            &[
-                ("conversationId", conversation_id),
-                ("method", "vchat.getConversationParams"),
-                ("format", "JSON"),
-                ("application_key", OK_APPLICATION_KEY),
-                ("session_key", session.session_key.as_str()),
-            ],
-            "vchat.getConversationParams",
-        )
-        .await
-    }
-
-    async fn hangup(
-        &self,
-        api_url: &str,
-        session_key: &str,
-        conversation_id: &str,
-    ) -> Result<(), VkAuthError> {
-        let _ = self
-            .post_ok_form(
-                api_url,
-                &[
-                    ("conversationId", conversation_id),
-                    ("reason", "HUNGUP"),
-                    ("method", "vchat.hangupConversation"),
-                    ("format", "JSON"),
-                    ("application_key", OK_APPLICATION_KEY),
-                    ("session_key", session_key),
-                ],
-                "vchat.hangupConversation",
-            )
-            .await?;
-        Ok(())
-    }
-
-    async fn force_finish_call(
-        &self,
-        access_token: &str,
-        conversation_id: &str,
-    ) -> Result<(), VkAuthError> {
-        let url = format!(
-            "https://api.vk.ru/method/calls.forceFinish?v={VK_API_VERSION}&client_id={VK_APP_ID}"
-        );
-        let _ = self
-            .post_vk_form(
-                &url,
-                &[("call_id", conversation_id), ("access_token", access_token)],
-                "calls.forceFinish",
-            )
-            .await?;
-        Ok(())
     }
 
     async fn post_vk_form(
@@ -849,5 +955,289 @@ mod tests {
             extract_api_error_code(&serde_json::json!({ "error": null })),
             None
         );
+    }
+
+    type StageFuture = Pin<Box<dyn Future<Output = Result<Value, VkAuthError>> + Send>>;
+    type StageHandler = Box<dyn FnMut(Option<String>) -> StageFuture + Send>;
+
+    #[derive(Clone)]
+    struct ScriptedCallsTransport {
+        handlers:
+            std::sync::Arc<std::sync::Mutex<std::collections::HashMap<&'static str, StageHandler>>>,
+    }
+
+    impl ScriptedCallsTransport {
+        fn new(entries: Vec<(&'static str, StageHandler)>) -> Self {
+            Self {
+                handlers: std::sync::Arc::new(std::sync::Mutex::new(entries.into_iter().collect())),
+            }
+        }
+
+        fn dispatch(&self, stage: &'static str, fields: &[(&str, &str)]) -> StageFuture {
+            let call_id = fields
+                .iter()
+                .find(|(k, _)| *k == "conversationId" || *k == "call_id")
+                .map(|(_, v)| (*v).to_owned());
+            let mut guard = self.handlers.lock().unwrap_or_else(|p| p.into_inner());
+            let handler = guard
+                .get_mut(stage)
+                .unwrap_or_else(|| panic!("unexpected transport stage: {stage}"));
+            handler(call_id)
+        }
+    }
+
+    impl CallsTransport for ScriptedCallsTransport {
+        fn post_vk_form<'a>(
+            &'a self,
+            _url: &'a str,
+            fields: &'a [(&'a str, &'a str)],
+            stage: &'static str,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, VkAuthError>> + Send + 'a>> {
+            self.dispatch(stage, fields)
+        }
+
+        fn post_ok_form<'a>(
+            &'a self,
+            _api_url: &'a str,
+            fields: &'a [(&'a str, &'a str)],
+            stage: &'static str,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, VkAuthError>> + Send + 'a>> {
+            self.dispatch(stage, fields)
+        }
+    }
+
+    fn base_transport_stages() -> Vec<(&'static str, StageHandler)> {
+        vec![
+            (
+                "messages.getCallToken",
+                Box::new(|_| {
+                    Box::pin(async {
+                        Ok(serde_json::json!({
+                            "response": {
+                                "token": "call-token-1",
+                                "api_base_url": "https://calls.okcdn.ru"
+                            }
+                        }))
+                    })
+                }),
+            ),
+            (
+                "auth.anonymLogin",
+                Box::new(|_| {
+                    Box::pin(async { Ok(serde_json::json!({ "session_key": "sess-1" })) })
+                }),
+            ),
+            (
+                "system.getInfo",
+                Box::new(|_| {
+                    Box::pin(async { Ok(serde_json::json!({ "serverTime": 1_750_000 })) })
+                }),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn delayed_start_conversation_cancelled_finishes_original_conversation_once() {
+        use std::sync::{Arc, Mutex};
+
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<String>();
+        let mut start_tx = Some(start_tx);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut done_tx = Some(done_tx);
+        let hangups: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let finishes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hangups_write = Arc::clone(&hangups);
+        let finishes_write = Arc::clone(&finishes);
+
+        let mut stages = base_transport_stages();
+        stages.push((
+            "vchat.startConversation",
+            Box::new(move |conv_id| {
+                let id = conv_id.expect("conversationId");
+                let tx = start_tx.take().expect("start sent once");
+                Box::pin(async move {
+                    let _ = tx.send(id);
+                    std::future::pending::<Result<Value, VkAuthError>>().await
+                })
+            }),
+        ));
+        stages.push((
+            "vchat.hangupConversation",
+            Box::new(move |conv_id| {
+                let id = conv_id.expect("conversationId");
+                hangups_write.lock().unwrap().push(id);
+                Box::pin(async { Ok(serde_json::json!({})) })
+            }),
+        ));
+        stages.push((
+            "calls.forceFinish",
+            Box::new(move |call_id| {
+                let id = call_id.expect("call_id");
+                finishes_write.lock().unwrap().push(id);
+                let tx = done_tx.take().expect("forceFinish sent once");
+                Box::pin(async move {
+                    let _ = tx.send(());
+                    Ok(serde_json::json!({ "response": 1 }))
+                })
+            }),
+        ));
+        let transport = ScriptedCallsTransport::new(stages);
+
+        let acquire = tokio::spawn(async move {
+            start_and_acquire_turn_with(&transport, "vk1.a.test-token").await
+        });
+        let started_id = start_rx.await.expect("startConversation must be sent");
+        acquire.abort();
+        let _ = acquire.await;
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("cleanup must complete promptly")
+            .expect("forceFinish signal");
+
+        assert_eq!(*hangups.lock().unwrap(), vec![started_id.clone()]);
+        assert_eq!(*finishes.lock().unwrap(), vec![started_id]);
+    }
+
+    #[tokio::test]
+    async fn worker_failure_cleanup_finishes_both_steps_after_caller_exits() {
+        use std::sync::{Arc, Mutex};
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut release_rx = Some(release_rx);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut done_tx = Some(done_tx);
+        let started_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let started_write = Arc::clone(&started_id);
+        let hangups: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let finishes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hangups_write = Arc::clone(&hangups);
+        let finishes_write = Arc::clone(&finishes);
+
+        let mut stages = base_transport_stages();
+        stages.push((
+            "vchat.startConversation",
+            Box::new(move |conv_id| {
+                *started_write.lock().unwrap() = conv_id;
+                Box::pin(async { Ok(serde_json::json!({})) })
+            }),
+        ));
+        stages.push((
+            "vchat.getConversationParams",
+            Box::new(|_| Box::pin(async { Err(VkAuthError::Network) })),
+        ));
+        stages.push((
+            "vchat.hangupConversation",
+            Box::new(move |conv_id| {
+                let id = conv_id.expect("conversationId");
+                let gate = release_rx.take().expect("hangup called once");
+                let hangups_write = Arc::clone(&hangups_write);
+                Box::pin(async move {
+                    let _ = gate.await;
+                    hangups_write.lock().unwrap().push(id);
+                    Ok(serde_json::json!({}))
+                })
+            }),
+        ));
+        stages.push((
+            "calls.forceFinish",
+            Box::new(move |call_id| {
+                let id = call_id.expect("call_id");
+                finishes_write.lock().unwrap().push(id);
+                let tx = done_tx.take().expect("forceFinish called once");
+                Box::pin(async move {
+                    let _ = tx.send(());
+                    Ok(serde_json::json!({ "response": 1 }))
+                })
+            }),
+        ));
+        let transport = ScriptedCallsTransport::new(stages);
+
+        let outcome = start_and_acquire_turn_with(&transport, "vk1.a.test-token").await;
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("cleanup must finish after caller exits")
+            .expect("forceFinish signal");
+        let conv_id = started_id.lock().unwrap().clone().expect("started id");
+
+        assert!(matches!(outcome, Err(VkAuthError::Network)));
+        assert_eq!(*hangups.lock().unwrap(), vec![conv_id.clone()]);
+        assert_eq!(*finishes.lock().unwrap(), vec![conv_id]);
+    }
+
+    fn record_cleanup_stages(
+        stages: &mut Vec<(&'static str, StageHandler)>,
+        hangups: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        finishes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        stages.push((
+            "vchat.hangupConversation",
+            Box::new(move |conv_id| {
+                hangups
+                    .lock()
+                    .unwrap()
+                    .push(conv_id.expect("conversationId"));
+                Box::pin(async { Ok(serde_json::json!({})) })
+            }),
+        ));
+        stages.push((
+            "calls.forceFinish",
+            Box::new(move |call_id| {
+                finishes.lock().unwrap().push(call_id.expect("call_id"));
+                Box::pin(async { Ok(serde_json::json!({ "response": 1 })) })
+            }),
+        ));
+    }
+
+    #[tokio::test]
+    async fn successful_start_and_acquire_turn_transfers_active_call_without_early_finish() {
+        use std::sync::{Arc, Mutex};
+
+        let started_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let started_write = Arc::clone(&started_id);
+        let hangups: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let finishes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mut stages = base_transport_stages();
+        stages.push((
+            "vchat.startConversation",
+            Box::new(move |conv_id| {
+                *started_write.lock().unwrap() = conv_id;
+                Box::pin(async { Ok(serde_json::json!({})) })
+            }),
+        ));
+        stages.push((
+            "vchat.getConversationParams",
+            Box::new(|_| {
+                Box::pin(async {
+                    Ok(serde_json::json!({
+                        "turn_server": {
+                            "urls": ["turn:198.51.100.10:3478?transport=udp"],
+                            "username": "u1",
+                            "credential": "p1",
+                            "ttl": 900
+                        }
+                    }))
+                })
+            }),
+        ));
+        record_cleanup_stages(&mut stages, Arc::clone(&hangups), Arc::clone(&finishes));
+        let transport = ScriptedCallsTransport::new(stages);
+
+        let (creds, active_call) = start_and_acquire_turn_with(&transport, "vk1.a.test-token")
+            .await
+            .expect("acquisition should succeed");
+        tokio::task::yield_now().await;
+        let expected_id = started_id.lock().unwrap().clone().expect("started id");
+        let early_hangups = hangups.lock().unwrap().len();
+        let early_finishes = finishes.lock().unwrap().len();
+        finish_call_with(&transport, &active_call).await;
+
+        assert_eq!(creds.primary_address(), "198.51.100.10:3478");
+        assert_eq!(active_call.conversation_id, expected_id);
+        assert_eq!(early_hangups, 0);
+        assert_eq!(early_finishes, 0);
+        assert_eq!(*hangups.lock().unwrap(), vec![expected_id.clone()]);
+        assert_eq!(*finishes.lock().unwrap(), vec![expected_id]);
     }
 }

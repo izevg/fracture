@@ -40,7 +40,13 @@ for target in "${ANDROID_TARGETS[@]}"; do
 done
 
 "${SCRIPT_DIR}/../verify-submodule.sh"
-"${REPO_ROOT}/build/xray/android/build-aar.sh"
+if [[ "${FRACTURE_USE_CACHED_AAR:-0}" == "1" \
+  && -s "${APP_DIR}/gen/android/app/libs/libXray.aar" \
+  && -s "${REPO_ROOT}/target/xray/android/manifest.json" ]]; then
+  echo "reusing cached libXray.aar"
+else
+  "${REPO_ROOT}/build/xray/android/build-aar.sh"
+fi
 
 if command -v rustup >/dev/null 2>&1; then
   rustup target add "${RUST_TARGETS[@]}"

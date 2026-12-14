@@ -3,7 +3,7 @@
 //! device exists and only restores what its snapshot recorded.
 
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use ipnet::IpNet;
 use proxy_core::state::status::{TunnelDnsDegraded, TunnelStatus};
 use proxy_core::{ConnectionMode, IpcErrorKind, ProxyError, XrayInboundProfile};
 use proxy_os::route::{parse_ip_addr_loose, validate_interface_name};
-use proxy_os::{DnsSnapshot, TunnelRouteAdapter, TunnelRoutePlan};
+use proxy_os::{DnsSnapshot, PhysicalRoute, TunnelRouteAdapter, TunnelRoutePlan};
 
 use crate::error::tunnel_os_error;
 use crate::ops::connection;
@@ -54,19 +54,44 @@ impl InterfaceProbe for OsInterfaceProbe {
     }
 }
 
+/// Resolves proxy server IP addresses from subscription links.
+pub type ServerIpResolver = Arc<dyn Fn(&[String]) -> Vec<IpAddr> + Send + Sync>;
+
 /// One connect attempt's worth of facts, kept until the session ends.
 struct Session {
+    id: u64,
     plan: TunnelRoutePlan,
+    links: Vec<String>,
+    needs_server_ip_refresh: bool,
     mtu: u16,
+    physical: PhysicalRoute,
     status: TunnelStatus,
+}
+
+#[cfg(windows)]
+fn interface_eq(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+#[cfg(not(windows))]
+fn interface_eq(left: &str, right: &str) -> bool {
+    left == right
+}
+
+fn physical_route_changed(previous: &PhysicalRoute, current: &PhysicalRoute, ipv6: bool) -> bool {
+    !interface_eq(&previous.interface, &current.interface)
+        || previous.gateway_v4 != current.gateway_v4
+        || (ipv6 && previous.gateway_v6 != current.gateway_v6)
 }
 
 pub struct Tunnel {
     adapter: Arc<dyn TunnelRouteAdapter>,
     probe: Arc<dyn InterfaceProbe>,
+    resolver: ServerIpResolver,
     /// Serializes route/DNS mutation (actor vs exit guard).
     gate: Mutex<()>,
     shutting_down: AtomicBool,
+    next_session_id: AtomicU64,
     session: Mutex<Option<Session>>,
 }
 
@@ -80,11 +105,21 @@ fn invalid(code: &'static str, message: impl Into<String>) -> ProxyError {
 
 impl Tunnel {
     pub fn new(adapter: Arc<dyn TunnelRouteAdapter>, probe: Arc<dyn InterfaceProbe>) -> Self {
+        Self::with_resolver(adapter, probe, Arc::new(resolve_server_ips))
+    }
+
+    pub fn with_resolver(
+        adapter: Arc<dyn TunnelRouteAdapter>,
+        probe: Arc<dyn InterfaceProbe>,
+        resolver: ServerIpResolver,
+    ) -> Self {
         Self {
             adapter,
             probe,
+            resolver,
             gate: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
+            next_session_id: AtomicU64::new(1),
             session: Mutex::new(None),
         }
     }
@@ -151,7 +186,7 @@ impl Tunnel {
         tun: String,
         links: &[String],
     ) -> Result<TunnelRoutePlan, ProxyError> {
-        let server_ips = resolve_server_ips(links);
+        let server_ips = (self.resolver)(links);
         if server_ips.is_empty() {
             return Err(invalid(
                 "tunnel.no_server_address",
@@ -193,6 +228,93 @@ impl Tunnel {
             managed_services: env.managed_services.clone(),
         })
     }
+
+    fn commit_refreshed_server_ips(
+        &self,
+        session_id: u64,
+        plan: &mut TunnelRoutePlan,
+        refreshed_ips: Option<Vec<IpAddr>>,
+    ) -> Result<(), ConnectError> {
+        let mut guard = lock(&self.session);
+        let Some(session) = guard.as_mut() else {
+            return Err(ConnectError::Failed(ProxyError::new(
+                IpcErrorKind::Internal,
+                "tunnel.not_prepared",
+                "Tunnel connect without prepare",
+            )));
+        };
+        if session.id != session_id {
+            return Err(ConnectError::Cancelled);
+        }
+        if let Some(fresh_ips) = refreshed_ips {
+            if fresh_ips.is_empty() {
+                tracing::warn!(
+                    "rebind DNS resolution returned no server IPs; keeping previous server_ips"
+                );
+            } else {
+                plan.server_ips = fresh_ips;
+                session.plan.server_ips = plan.server_ips.clone();
+            }
+            session.needs_server_ip_refresh = false;
+        }
+        Ok(())
+    }
+
+    fn verify_uplink_unchanged(
+        &self,
+        expected: Option<&str>,
+        snapshot: &proxy_os::TunnelRouteSnapshot,
+        snapshot_path: &std::path::Path,
+    ) -> Result<(), ConnectError> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        if physical_interface_eq(expected, &snapshot.physical.interface) {
+            return Ok(());
+        }
+        tracing::warn!(
+            prepared = %expected,
+            applied = %snapshot.physical.interface,
+            "physical uplink interface changed between prepare and connect; rolling back"
+        );
+        let rollback_error =
+            proxy_os::restore_tunnel_snapshot_file(self.adapter.as_ref(), snapshot_path).err();
+        if let Some(error) = &rollback_error {
+            tracing::error!(
+                error = %error,
+                "failed to roll back tunnel routes after uplink drift"
+            );
+        }
+        *lock(&self.session) = None;
+        let drift_message = format!(
+            "Physical uplink changed from {expected} to {} during tunnel connect; retry to rebind",
+            snapshot.physical.interface
+        );
+        let error = match rollback_error {
+            Some(rollback_error) => ProxyError::with_debug(
+                IpcErrorKind::OsAdapter,
+                "tunnel.uplink_changed",
+                drift_message.clone(),
+                format!("{drift_message}; rollback failed: {rollback_error}"),
+            ),
+            None => ProxyError::new(
+                IpcErrorKind::OsAdapter,
+                "tunnel.uplink_changed",
+                drift_message,
+            ),
+        };
+        Err(ConnectError::Failed(error))
+    }
+}
+
+#[cfg(windows)]
+fn physical_interface_eq(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+#[cfg(not(windows))]
+fn physical_interface_eq(left: &str, right: &str) -> bool {
+    left == right
 }
 
 /// Why DNS queries may still leave via the physical resolver, if they may.
@@ -291,9 +413,14 @@ impl ConnectionStrategy for Tunnel {
             bind_interface: Some(physical.interface.clone()),
             connect_overlay: None,
         };
+        let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         *lock(&self.session) = Some(Session {
+            id: session_id,
             plan,
+            links: links.to_vec(),
+            needs_server_ip_refresh: false,
             mtu: env.tunnel.mtu,
+            physical: physical.clone(),
             status: TunnelStatus {
                 interface: Some(tun),
                 routes_applied: false,
@@ -307,9 +434,17 @@ impl ConnectionStrategy for Tunnel {
     }
 
     fn connect(&self, env: &StrategyEnv) -> Result<ConnectProgress, ConnectError> {
-        let Some(plan) = lock(&self.session)
-            .as_ref()
-            .map(|session| session.plan.clone())
+        let Some((session_id, mut plan, expected_physical, refresh_links)) =
+            lock(&self.session).as_ref().map(|session| {
+                (
+                    session.id,
+                    session.plan.clone(),
+                    session.status.physical_interface.clone(),
+                    session
+                        .needs_server_ip_refresh
+                        .then(|| session.links.clone()),
+                )
+            })
         else {
             return Err(ConnectError::Failed(ProxyError::new(
                 IpcErrorKind::Internal,
@@ -320,10 +455,15 @@ impl ConnectionStrategy for Tunnel {
         if !self.probe.exists(&plan.tun_interface) {
             return Ok(ConnectProgress::WaitingForInterface);
         }
+        // Resolve outside both `self.session` and `self.gate` so shutdown is never
+        // blocked by synchronous DNS lookups.
+        let refreshed_ips = refresh_links.map(|links| (self.resolver)(&links));
+
         let _gate = self.lock_gate(None);
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(ConnectError::Cancelled);
         }
+        self.commit_refreshed_server_ips(session_id, &mut plan, refreshed_ips)?;
         let snapshot_path = env.tunnel_snapshot_path();
         let applied = proxy_os::apply_tunnel_routes(self.adapter.as_ref(), &plan, &snapshot_path);
         let snapshot = match applied {
@@ -335,10 +475,12 @@ impl ConnectionStrategy for Tunnel {
                 return Err(ConnectError::Failed(tunnel_os_error(error)));
             }
         };
+        self.verify_uplink_unchanged(expected_physical.as_deref(), &snapshot, &snapshot_path)?;
         if let Some(session) = lock(&self.session).as_mut() {
             session.status.routes_applied = true;
             session.status.dns_overridden =
                 !plan.dns_servers.is_empty() && !matches!(snapshot.dns, DnsSnapshot::Empty);
+            session.physical = snapshot.physical.clone();
             session.status.physical_interface = Some(snapshot.physical.interface.clone());
             // Routes are up but DNS is not ours: connected-but-degraded, never silent.
             session.status.last_error = None;
@@ -400,43 +542,59 @@ impl ConnectionStrategy for Tunnel {
     }
 
     fn physical_change(&self) -> Option<PhysicalChange> {
-        let guard = lock(&self.session);
-        let session = guard.as_ref()?;
-        if !session.status.routes_applied {
-            return None;
-        }
-        let current = match self
-            .adapter
-            .physical_default(Some(session.plan.tun_interface.as_str()))
-        {
-            Ok(route) => route.interface,
+        let (tun_interface, mtu, ipv6, previous) = {
+            let guard = lock(&self.session);
+            let session = guard.as_ref()?;
+            if !session.status.routes_applied {
+                return None;
+            }
+            (
+                session.plan.tun_interface.clone(),
+                session.mtu,
+                session.plan.ipv6,
+                session.physical.clone(),
+            )
+        };
+        let current = match self.adapter.physical_default(Some(tun_interface.as_str())) {
+            Ok(route) => route,
             Err(error) => {
                 // A momentary gap while switching networks; the next poll decides.
                 tracing::debug!(%error, "physical default route unavailable");
                 return None;
             }
         };
-        if session.status.physical_interface.as_deref() == Some(current.as_str()) {
+        if !physical_route_changed(&previous, &current, ipv6) {
             return None;
         }
-        tracing::info!(from = ?session.status.physical_interface, to = %current, "physical default route changed");
+        tracing::info!(
+            from_interface = %previous.interface,
+            from_gw_v4 = ?previous.gateway_v4,
+            from_gw_v6 = ?previous.gateway_v6,
+            to_interface = %current.interface,
+            to_gw_v4 = ?current.gateway_v4,
+            to_gw_v6 = ?current.gateway_v6,
+            "physical default route changed"
+        );
+        let bind_interface = current.interface.clone();
         Some(PhysicalChange {
-            interface: current.clone(),
+            physical: current,
             runtime: XrayRuntime {
                 profile: XrayInboundProfile::DesktopTun {
-                    name: session.plan.tun_interface.clone(),
-                    mtu: session.mtu,
-                    ipv6: session.plan.ipv6,
+                    name: tun_interface,
+                    mtu,
+                    ipv6,
                 },
-                bind_interface: Some(current),
+                bind_interface: Some(bind_interface),
                 connect_overlay: None,
             },
         })
     }
 
-    fn commit_physical(&self, interface: &str) {
+    fn commit_physical(&self, physical: &PhysicalRoute) {
         if let Some(session) = lock(&self.session).as_mut() {
-            session.status.physical_interface = Some(interface.to_owned());
+            session.physical = physical.clone();
+            session.status.physical_interface = Some(physical.interface.clone());
+            session.needs_server_ip_refresh = true;
         }
     }
 
@@ -579,5 +737,159 @@ mod tests {
             resolved,
             ["192.0.2.1", "2001:db8::1"].map(|address| address.parse::<IpAddr>().unwrap())
         );
+    }
+
+    struct SwitchablePhysical {
+        route: Mutex<PhysicalRoute>,
+    }
+
+    impl TunnelRouteAdapter for SwitchablePhysical {
+        fn physical_default(
+            &self,
+            _exclude: Option<&str>,
+        ) -> Result<PhysicalRoute, proxy_os::OsProxyError> {
+            Ok(self.route.lock().unwrap().clone())
+        }
+
+        fn add_route(
+            &self,
+            _entry: &proxy_os::RouteEntry,
+        ) -> Result<proxy_os::route::RouteApplyResult, proxy_os::OsProxyError> {
+            Ok(proxy_os::route::RouteApplyResult::Added)
+        }
+
+        fn delete_route(
+            &self,
+            _entry: &proxy_os::RouteEntry,
+        ) -> Result<proxy_os::route::RouteDeleteResult, proxy_os::OsProxyError> {
+            Ok(proxy_os::route::RouteDeleteResult::Deleted)
+        }
+
+        fn restore_dns(&self, _dns: &DnsSnapshot) -> Result<(), proxy_os::OsProxyError> {
+            Ok(())
+        }
+    }
+
+    struct AlwaysExists;
+
+    impl InterfaceProbe for AlwaysExists {
+        fn exists(&self, _name: &str) -> bool {
+            true
+        }
+    }
+
+    fn connected_tunnel(
+        initial: PhysicalRoute,
+        ipv6: bool,
+    ) -> (Tunnel, Arc<SwitchablePhysical>, tempfile::TempDir) {
+        let adapter = Arc::new(SwitchablePhysical {
+            route: Mutex::new(initial),
+        });
+        let tunnel = Tunnel::new(adapter.clone(), Arc::new(AlwaysExists));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = proxy_core::AppConfig::default();
+        config.tunnel.ipv6 = ipv6;
+        config.tunnel.interface_name = Some("utun10".into());
+        let env = StrategyEnv::new(&config, dir.path().to_path_buf());
+
+        tunnel
+            .prepare(&env, &["vless://a@192.0.2.1:443".to_string()])
+            .expect("prepare");
+        let _ = tunnel.connect(&env).expect("connect");
+        (tunnel, adapter, dir)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn physical_change_treats_unix_interface_names_case_sensitively() {
+        let initial = PhysicalRoute {
+            interface: "eth0".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v6: None,
+        };
+        let (tunnel, adapter, _dir) = connected_tunnel(initial, false);
+        let moved = PhysicalRoute {
+            interface: "ETH0".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v6: None,
+        };
+        *adapter.route.lock().unwrap() = moved.clone();
+
+        let change = tunnel.physical_change();
+
+        assert_eq!(change.map(|c| c.physical), Some(moved));
+    }
+
+    #[test]
+    fn physical_change_is_none_when_interface_and_gateways_are_unchanged() {
+        let initial = PhysicalRoute {
+            interface: "en0".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v6: Some("fe80::1".parse().unwrap()),
+        };
+        let (tunnel, _adapter, _dir) = connected_tunnel(initial, true);
+
+        let change = tunnel.physical_change();
+
+        assert_eq!(change, None);
+    }
+
+    #[test]
+    fn physical_change_detects_same_interface_ipv4_gateway_change() {
+        let initial = PhysicalRoute {
+            interface: "en0".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v6: None,
+        };
+        let (tunnel, adapter, _dir) = connected_tunnel(initial, false);
+        let moved = PhysicalRoute {
+            interface: "en0".into(),
+            gateway_v4: Some("172.20.10.1".parse().unwrap()),
+            gateway_v6: None,
+        };
+        *adapter.route.lock().unwrap() = moved.clone();
+
+        let change = tunnel.physical_change();
+
+        assert_eq!(change.map(|c| c.physical), Some(moved));
+    }
+
+    #[test]
+    fn physical_change_detects_same_interface_ipv6_gateway_change_when_ipv6_enabled() {
+        let initial = PhysicalRoute {
+            interface: "en0".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v6: Some("fe80::1".parse().unwrap()),
+        };
+        let (tunnel, adapter, _dir) = connected_tunnel(initial, true);
+        let moved = PhysicalRoute {
+            interface: "en0".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v6: Some("fe80::2".parse().unwrap()),
+        };
+        *adapter.route.lock().unwrap() = moved.clone();
+
+        let change = tunnel.physical_change();
+
+        assert_eq!(change.map(|c| c.physical), Some(moved));
+    }
+
+    #[test]
+    fn physical_change_ignores_ipv6_gateway_change_when_ipv6_disabled() {
+        let initial = PhysicalRoute {
+            interface: "en0".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v6: Some("fe80::1".parse().unwrap()),
+        };
+        let (tunnel, adapter, _dir) = connected_tunnel(initial, false);
+        *adapter.route.lock().unwrap() = PhysicalRoute {
+            interface: "en0".into(),
+            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v6: Some("fe80::2".parse().unwrap()),
+        };
+
+        let change = tunnel.physical_change();
+
+        assert_eq!(change, None);
     }
 }

@@ -40,6 +40,12 @@ pub struct WinInetSnapshot {
     pub proxy_enable: u32,
     pub proxy_server: String,
     pub proxy_override: String,
+    /// Exact loopback endpoint committed by Fracture after OS proxy mutation succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_endpoint: Option<ProxyEndpointSnapshot>,
+    /// Exact loopback endpoint staged before an in-flight OS proxy mutation, cleared on commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_endpoint: Option<ProxyEndpointSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +112,12 @@ mod tests {
                 proxy_enable: 1,
                 proxy_server: format!("127.0.0.1:{TEST_PORT}"),
                 proxy_override: "<local>".to_string(),
+                applied_endpoint: Some(ProxyEndpointSnapshot {
+                    enabled: true,
+                    host: Some("127.0.0.1".to_string()),
+                    port: Some(TEST_PORT),
+                }),
+                pending_endpoint: None,
             }),
             winhttp: Some(WinHttpSnapshot {
                 proxy: Some(format!("127.0.0.1:{TEST_PORT}")),
@@ -116,5 +128,26 @@ mod tests {
         let json = serde_json::to_string(&snapshot).expect("serialize");
         let decoded: ProxySnapshot = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn legacy_wininet_snapshot_without_applied_endpoint_deserializes() {
+        let legacy_json = r#"{
+            "http": {"enabled": false, "host": null, "port": null},
+            "https": {"enabled": false, "host": null, "port": null},
+            "socks": {"enabled": false, "host": null, "port": null},
+            "bypass": [],
+            "wininet": {
+                "proxy_enable": 1,
+                "proxy_server": "10.0.0.2:8080",
+                "proxy_override": "<local>"
+            }
+        }"#;
+
+        let decoded: ProxySnapshot = serde_json::from_str(legacy_json).expect("deserialize");
+        let wininet = decoded.wininet.expect("wininet snapshot present");
+        assert_eq!(wininet.proxy_server, "10.0.0.2:8080");
+        assert_eq!(wininet.applied_endpoint, None);
+        assert_eq!(wininet.pending_endpoint, None);
     }
 }

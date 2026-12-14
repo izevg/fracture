@@ -46,11 +46,11 @@ impl XrayRuntime {
     }
 }
 
-/// A detected physical default-route move: the interface it moved to and the xray
+/// A detected physical default-route move (interface or gateway change) and the xray
 /// runtime that binds to it. Nothing is recorded until [`ConnectionStrategy::commit_physical`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalChange {
-    pub interface: String,
+    pub physical: proxy_os::PhysicalRoute,
     pub runtime: XrayRuntime,
 }
 
@@ -101,11 +101,20 @@ pub enum ConnectProgress {
     WaitingForInterface,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ConnectError {
     /// Shutdown began before (or while) the OS was touched.
     Cancelled,
     Failed(ProxyError),
+}
+
+impl ConnectError {
+    pub fn into_failed(self) -> Option<ProxyError> {
+        match self {
+            Self::Failed(error) => Some(error),
+            Self::Cancelled => None,
+        }
+    }
 }
 
 /// Outcome of a startup reconcile that did not fail.
@@ -159,10 +168,11 @@ pub trait ConnectionStrategy: Send + Sync {
         None
     }
 
-    /// Tunnel only: records that routes and the xray bind now sit on `interface`.
+    /// Tunnel only: records that routes and the xray bind now sit on `physical`.
     /// Called after the old routes were restored successfully; keeps
-    /// `TunnelStatus::physical_interface` equal to the interface actually bound.
-    fn commit_physical(&self, _interface: &str) {}
+    /// `TunnelStatus::physical_interface` and the tracked gateways equal to the route
+    /// actually bound.
+    fn commit_physical(&self, _physical: &proxy_os::PhysicalRoute) {}
 
     /// The user no longer wants this session (disconnect, shutdown, give-up): forget
     /// per-session state. Not called for crash backoff or a physical-route change.

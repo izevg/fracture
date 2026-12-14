@@ -72,6 +72,29 @@ internal object VpnServiceLifecycle {
     fun shouldRescheduleMetricsTick(currentGeneration: Long, capturedGeneration: Long): Boolean {
         return currentGeneration == capturedGeneration
     }
+
+    enum class NetworkLossAction {
+        /** Active TUN or CONNECTED session: tear down, invalidate session, and arm watchdog. */
+        TEARDOWN_AND_RECONNECT,
+        /** Already RECONNECTING with no TUN: cancel delayed retry without invalidating watchdog. */
+        CANCEL_RETRY_KEEP_WATCHDOG,
+        /** Idle/stopped/error state with no TUN: ignore callback. */
+        IGNORE,
+    }
+
+    /**
+     * Decides how [FractureVpnService] reacts to a network-loss callback so a duplicate
+     * `onLost` during `RECONNECTING` never invalidates the armed reconnect timeout watchdog.
+     */
+    fun networkLossAction(hasTun: Boolean, state: String): NetworkLossAction {
+        if (hasTun || state == VpnStatusStore.State.CONNECTED) {
+            return NetworkLossAction.TEARDOWN_AND_RECONNECT
+        }
+        if (state == VpnStatusStore.State.RECONNECTING) {
+            return NetworkLossAction.CANCEL_RETRY_KEEP_WATCHDOG
+        }
+        return NetworkLossAction.IGNORE
+    }
 }
 
 /**
@@ -103,4 +126,69 @@ internal class PendingStartTracker {
 
     @Synchronized
     fun latestDelivered(): Int = latestDelivered
+}
+
+/**
+ * Tracks a single active delayed callback (reconnect retry or watchdog timeout) so an
+ * already-queued callback that was cancelled or superseded before running on the
+ * lifecycle executor is deterministically ignored.
+ */
+internal class ScheduledCallbackSlot<T : Any> {
+    private var current: T? = null
+
+    fun isArmed(): Boolean = current != null
+
+    fun arm(token: T): T? {
+        val previous = current
+        current = token
+        return previous
+    }
+
+    fun cancel(): T? {
+        val previous = current
+        current = null
+        return previous
+    }
+
+    fun claim(token: T): Boolean {
+        if (current !== token) {
+            return false
+        }
+        current = null
+        return true
+    }
+}
+
+/**
+ * Schedules one cancellable delayed callback dispatched onto the lifecycle executor.
+ * Shared by both reconnect retry and reconnect timeout watchdog in [FractureVpnService]
+ * so the post-cancel / supersession race is owned and verified in one place.
+ */
+internal class ReconnectScheduler(
+    private val postDelayed: (Runnable, Long) -> Unit,
+    private val removeCallbacks: (Runnable) -> Unit,
+    private val dispatchOnLifecycle: (() -> Unit) -> Unit,
+) {
+    private val slot = ScheduledCallbackSlot<Runnable>()
+
+    fun isArmed(): Boolean = slot.isArmed()
+
+    fun schedule(delayMs: Long, action: () -> Unit) {
+        val runnable = object : Runnable {
+            override fun run() {
+                dispatchOnLifecycle {
+                    if (!slot.claim(this)) {
+                        return@dispatchOnLifecycle
+                    }
+                    action()
+                }
+            }
+        }
+        slot.arm(runnable)?.let(removeCallbacks)
+        postDelayed(runnable, delayMs)
+    }
+
+    fun cancel() {
+        slot.cancel()?.let(removeCallbacks)
+    }
 }
