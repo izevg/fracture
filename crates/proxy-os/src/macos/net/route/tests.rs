@@ -63,26 +63,138 @@ impl CommandRunner for MockRunner {
     }
 }
 
+const NETWORK_SERVICE_ORDER: &str = "\
+An asterisk (*) denotes that a network service is disabled.
+(1) USB 10/100/1000 LAN
+(Hardware Port: USB 10/100/1000 LAN, Device: en5)
+
+(2) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+
+(*) Disabled Ethernet
+(Hardware Port: Ethernet, Device: en6)
+
+(3) Corporate VPN
+(Hardware Port: L2TP, Device: )
+";
+
 struct StatefulRunner {
     calls: Mutex<Vec<OsCommand>>,
-    routes: Mutex<HashSet<Vec<String>>>,
+    routes: Mutex<HashMap<String, String>>,
     dns: Mutex<HashMap<String, Vec<String>>>,
+    default_v4: String,
+    default_interface: String,
+    service_order: String,
 }
 
 impl StatefulRunner {
     fn new() -> Arc<Self> {
+        Self::with_default(DEFAULT_V4, NETWORK_SERVICE_ORDER)
+    }
+
+    fn with_default(default_v4: &str, service_order: &str) -> Arc<Self> {
+        let (_, iface) = parse_route_get(default_v4).expect("valid default_v4 fixture");
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
-            routes: Mutex::new(HashSet::new()),
+            routes: Mutex::new(HashMap::new()),
             dns: Mutex::new(HashMap::new()),
+            default_v4: default_v4.into(),
+            default_interface: iface.unwrap_or_else(|| "en0".into()),
+            service_order: service_order.into(),
         })
     }
 
     fn state(&self) -> (HashSet<Vec<String>>, HashMap<String, Vec<String>>) {
-        (
-            self.routes.lock().unwrap().clone(),
-            self.dns.lock().unwrap().clone(),
-        )
+        let keys = self
+            .routes
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|key| vec![key.clone()])
+            .collect();
+        (keys, self.dns.lock().unwrap().clone())
+    }
+    fn handle_route(&self, program: &str, owned: &[String]) -> Result<String, OsProxyError> {
+        let subcmd = owned.get(1).map(String::as_str);
+        match subcmd {
+            Some("get") => self.handle_route_get(owned),
+            Some("add") => self.handle_route_add(program, owned),
+            Some("delete") => self.handle_route_delete(program, owned),
+            _ => Ok(String::new()),
+        }
+    }
+
+    fn handle_route_get(&self, owned: &[String]) -> Result<String, OsProxyError> {
+        if owned.last().map(String::as_str) == Some("default") {
+            if owned.iter().any(|arg| arg == "-inet6") {
+                return Err(OsProxyError::OperationFailed("no inet6 default".into()));
+            }
+            return Ok(self.default_v4.clone());
+        }
+        let key = route_destination_key(owned);
+        let routes = self.routes.lock().unwrap();
+        Ok(routes
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| self.default_v4.clone()))
+    }
+
+    fn handle_route_add(&self, program: &str, owned: &[String]) -> Result<String, OsProxyError> {
+        let key = route_destination_key(owned);
+        let mut routes = self.routes.lock().unwrap();
+        if routes.contains_key(&key) {
+            return Err(OsProxyError::command(
+                program,
+                crate::error::CommandFailureKind::Exited(1),
+                "exited",
+                "File exists",
+            ));
+        }
+        routes.insert(
+            key,
+            format_route_get_for_add(owned, &self.default_interface),
+        );
+        Ok(String::new())
+    }
+
+    fn handle_route_delete(&self, program: &str, owned: &[String]) -> Result<String, OsProxyError> {
+        let key = route_destination_key(owned);
+        let mut routes = self.routes.lock().unwrap();
+        if routes.remove(&key).is_none() {
+            return Err(OsProxyError::command(
+                program,
+                crate::error::CommandFailureKind::Exited(1),
+                "exited",
+                "not in table",
+            ));
+        }
+        Ok(String::new())
+    }
+
+    fn handle_networksetup(&self, args: &[&str]) -> Result<String, OsProxyError> {
+        match args.first().copied() {
+            Some("-listnetworkserviceorder") => Ok(self.service_order.clone()),
+            Some("-getdnsservers") => {
+                let service = args.get(1).copied().unwrap_or_default();
+                let dns = self.dns.lock().unwrap();
+                match dns.get(service) {
+                    Some(servers) if !servers.is_empty() => Ok(servers.join("\n")),
+                    _ => Ok(format!("There aren't any DNS Servers set on {service}.\n")),
+                }
+            }
+            Some("-setdnsservers") => {
+                let service = args.get(1).copied().unwrap_or_default().to_string();
+                let servers = args
+                    .iter()
+                    .skip(2)
+                    .filter(|arg| !arg.eq_ignore_ascii_case("Empty"))
+                    .map(|arg| (*arg).to_string())
+                    .collect();
+                self.dns.lock().unwrap().insert(service, servers);
+                Ok(String::new())
+            }
+            _ => Ok(String::new()),
+        }
     }
 }
 
@@ -93,57 +205,48 @@ impl CommandRunner for StatefulRunner {
             .lock()
             .unwrap()
             .push(OsCommand::new(program, owned.clone()));
-
-        if program == ROUTE && args.get(1).copied() == Some("get") {
-            return Ok(DEFAULT_V4.into());
+        match program {
+            ROUTE => self.handle_route(program, &owned),
+            NETWORKSETUP => self.handle_networksetup(args),
+            _ => Ok(String::new()),
         }
-        if program == ROUTE && args.get(1).copied() == Some("add") {
-            let key = route_destination_key(&owned);
-            let mut routes = self.routes.lock().unwrap();
-            if !routes.insert(vec![key]) {
-                return Err(OsProxyError::command(
-                    program,
-                    crate::error::CommandFailureKind::Exited(1),
-                    "exited",
-                    "File exists",
-                ));
-            }
-            return Ok(String::new());
-        }
-        if program == ROUTE && args.get(1).copied() == Some("delete") {
-            let key = route_destination_key(&owned);
-            let mut routes = self.routes.lock().unwrap();
-            if !routes.remove(&vec![key]) {
-                return Err(OsProxyError::command(
-                    program,
-                    crate::error::CommandFailureKind::Exited(1),
-                    "exited",
-                    "not in table",
-                ));
-            }
-            return Ok(String::new());
-        }
-        if program == NETWORKSETUP && args.first().copied() == Some("-getdnsservers") {
-            let service = args.get(1).copied().unwrap_or_default();
-            let dns = self.dns.lock().unwrap();
-            return match dns.get(service) {
-                Some(servers) if !servers.is_empty() => Ok(servers.join("\n")),
-                _ => Ok("There aren't any DNS Servers set on Wi-Fi.\n".into()),
-            };
-        }
-        if program == NETWORKSETUP && args.first().copied() == Some("-setdnsservers") {
-            let service = args.get(1).copied().unwrap_or_default().to_string();
-            let servers = args
-                .iter()
-                .skip(2)
-                .filter(|arg| !arg.eq_ignore_ascii_case("Empty"))
-                .map(|arg| (*arg).to_string())
-                .collect();
-            self.dns.lock().unwrap().insert(service, servers);
-            return Ok(String::new());
-        }
-        Ok(String::new())
     }
+}
+
+fn format_route_get_for_add(args: &[String], physical_iface: &str) -> String {
+    let dest_raw = route_destination_key(args);
+    let is_host = args.iter().any(|arg| arg == "-host");
+    let is_reject = args.iter().any(|arg| arg == "-reject");
+    let (destination, mask_line) = if is_host {
+        (dest_raw, String::new())
+    } else {
+        let net: ipnet::IpNet = dest_raw.parse().expect("valid net in add args");
+        (
+            net.addr().to_string(),
+            format!("       mask: {}\n", net.netmask()),
+        )
+    };
+    let (gateway, interface) = if let Some(pos) = args.iter().position(|arg| arg == "-interface") {
+        (String::new(), format!("  interface: {}\n", args[pos + 1]))
+    } else {
+        let gw = args
+            .iter()
+            .rev()
+            .find(|arg| *arg != "-reject")
+            .cloned()
+            .unwrap_or_default();
+        let iface = if is_reject { "lo0" } else { physical_iface };
+        (
+            format!("    gateway: {gw}\n"),
+            format!("  interface: {iface}\n"),
+        )
+    };
+    let flags = if is_reject {
+        "      flags: <UP,GATEWAY,REJECT,DONE,STATIC>\n"
+    } else {
+        "      flags: <UP,GATEWAY,DONE,STATIC>\n"
+    };
+    format!("destination: {destination}\n{mask_line}{gateway}{interface}{flags}")
 }
 
 fn route_destination_key(args: &[String]) -> String {
@@ -336,24 +439,13 @@ fn apply_argv_golden() {
 
 #[test]
 fn apply_and_restore_with_fake_runner() {
-    let runner = MockRunner::new(vec![
-        Ok(DEFAULT_V4.into()),
-        Err(OsProxyError::OperationFailed("no inet6 default".into())),
-        Ok("There aren't any DNS Servers set on Wi-Fi.\n".into()),
-        Ok(String::new()),
-        Ok(String::new()),
-        Ok(String::new()),
-        Ok(String::new()),
-        Ok(String::new()),
-        Ok(String::new()),
-        Ok(String::new()),
-    ]);
+    let runner = StatefulRunner::new();
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let snap = adapter.apply(&sample_plan()).unwrap();
     assert_eq!(snap.physical.interface, "en0");
     assert!(matches!(snap.dns, DnsSnapshot::Macos { .. }));
 
-    let calls = runner.calls();
+    let calls = runner.calls.lock().unwrap().clone();
     assert_eq!(
         calls
             .iter()
@@ -560,4 +652,214 @@ fn non_physical_families_are_rejected_even_without_flags() {
     for name in ["en0", "ipsec0", "utun4", "Ethernet 2", "eth0", "wlan0"] {
         assert!(is_physical_candidate(name), "{name}");
     }
+}
+
+fn sample_host_entry() -> RouteEntry {
+    RouteEntry {
+        destination: "203.0.113.5/32".parse().unwrap(),
+        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+        interface: Some("en0".into()),
+        metric: None,
+        preexisting: false,
+        blackhole: false,
+        step: crate::route::RouteStep::Pending,
+    }
+}
+
+#[test]
+fn add_route_fails_when_exit_zero_leaves_route_absent() {
+    let runner = MockRunner::new(vec![Ok(String::new()), Ok(DEFAULT_V4.into())]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = adapter.add_route(&sample_host_entry()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        OsProxyError::Route {
+            operation: RouteOperation::Apply,
+            ..
+        }
+    ));
+    assert_eq!(
+        runner.calls(),
+        vec![
+            OsCommand::new(ROUTE, ["-n", "add", "-host", "203.0.113.5", "192.168.1.1"]),
+            OsCommand::new(ROUTE, ["-n", "get", "-host", "203.0.113.5"]),
+        ]
+    );
+}
+
+#[test]
+fn add_route_fails_when_exit_zero_finds_conflicting_route() {
+    let conflicting = "destination: 203.0.113.5\n    gateway: 10.9.9.1\n  interface: en1\n";
+    let runner = MockRunner::new(vec![Ok(String::new()), Ok(conflicting.into())]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = adapter.add_route(&sample_host_entry()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        OsProxyError::Route {
+            operation: RouteOperation::Apply,
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("10.9.9.1"), "{error}");
+    assert_eq!(
+        runner.calls(),
+        vec![
+            OsCommand::new(ROUTE, ["-n", "add", "-host", "203.0.113.5", "192.168.1.1"]),
+            OsCommand::new(ROUTE, ["-n", "get", "-host", "203.0.113.5"]),
+        ]
+    );
+}
+
+#[test]
+fn add_route_succeeds_when_exit_zero_is_confirmed_by_query() {
+    let installed = "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en0\n";
+    let runner = MockRunner::new(vec![Ok(String::new()), Ok(installed.into())]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let outcome = adapter.add_route(&sample_host_entry()).unwrap();
+
+    assert_eq!(outcome, RouteApplyResult::Added);
+    assert_eq!(
+        runner.calls(),
+        vec![
+            OsCommand::new(ROUTE, ["-n", "add", "-host", "203.0.113.5", "192.168.1.1"]),
+            OsCommand::new(ROUTE, ["-n", "get", "-host", "203.0.113.5"]),
+        ]
+    );
+}
+
+#[test]
+fn delete_route_fails_when_exit_zero_leaves_matching_route_present() {
+    let still_present = "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en0\n";
+    let runner = MockRunner::new(vec![Ok(String::new()), Ok(still_present.into())]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = adapter.delete_route(&sample_host_entry()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        OsProxyError::Route {
+            operation: RouteOperation::Restore,
+            ..
+        }
+    ));
+    assert_eq!(
+        runner.calls(),
+        vec![
+            OsCommand::new(ROUTE, ["-n", "delete", "-host", "203.0.113.5"]),
+            OsCommand::new(ROUTE, ["-n", "get", "-host", "203.0.113.5"]),
+        ]
+    );
+}
+
+#[test]
+fn delete_route_succeeds_when_exit_zero_removes_route() {
+    let runner = MockRunner::new(vec![Ok(String::new()), Ok(DEFAULT_V4.into())]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let outcome = adapter.delete_route(&sample_host_entry()).unwrap();
+
+    assert_eq!(outcome, RouteDeleteResult::Deleted);
+    assert_eq!(
+        runner.calls(),
+        vec![
+            OsCommand::new(ROUTE, ["-n", "delete", "-host", "203.0.113.5"]),
+            OsCommand::new(ROUTE, ["-n", "get", "-host", "203.0.113.5"]),
+        ]
+    );
+}
+
+#[test]
+fn parse_network_service_maps_active_ethernet_device() {
+    let service = parse_network_service_for_device(NETWORK_SERVICE_ORDER, "en5");
+
+    assert_eq!(service.as_deref(), Some("USB 10/100/1000 LAN"));
+}
+
+#[test]
+fn parse_network_service_skips_disabled_entry() {
+    let service = parse_network_service_for_device(NETWORK_SERVICE_ORDER, "en6");
+
+    assert_eq!(service, None);
+}
+
+#[test]
+fn parse_network_service_ignores_empty_device_and_unmatched_interface() {
+    assert_eq!(
+        parse_network_service_for_device(NETWORK_SERVICE_ORDER, ""),
+        None
+    );
+    assert_eq!(
+        parse_network_service_for_device(NETWORK_SERVICE_ORDER, "en9"),
+        None
+    );
+}
+
+#[test]
+fn apply_plan_overrides_and_restores_active_ethernet_dns_service() {
+    let default_en5 = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en5
+";
+    let runner = StatefulRunner::with_default(default_en5, NETWORK_SERVICE_ORDER);
+    runner
+        .dns
+        .lock()
+        .unwrap()
+        .insert("USB 10/100/1000 LAN".into(), vec!["9.9.9.9".into()]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+    let mut plan = sample_plan();
+    plan.managed_services = vec!["Wi-Fi".into()];
+
+    let snap = adapter.apply(&plan).unwrap();
+
+    let DnsSnapshot::Macos { services } = &snap.dns else {
+        panic!("expected macos dns snapshot");
+    };
+    assert_eq!(services[0].name, "USB 10/100/1000 LAN");
+    assert_eq!(
+        runner.dns.lock().unwrap().get("USB 10/100/1000 LAN"),
+        Some(&vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()])
+    );
+
+    adapter.restore(&snap).unwrap();
+
+    assert_eq!(
+        runner.dns.lock().unwrap().get("USB 10/100/1000 LAN"),
+        Some(&vec!["9.9.9.9".to_string()])
+    );
+}
+
+#[test]
+fn apply_plan_leaves_dns_empty_when_active_uplink_has_no_network_service() {
+    let default_en9 = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en9
+";
+    let runner = StatefulRunner::with_default(default_en9, NETWORK_SERVICE_ORDER);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+    let mut plan = sample_plan();
+    plan.managed_services = vec!["Wi-Fi".into()];
+
+    let snap = adapter.apply(&plan).unwrap();
+
+    assert_eq!(snap.dns, DnsSnapshot::Empty);
+    let calls = runner.calls.lock().unwrap().clone();
+    assert!(!calls.iter().any(|cmd| {
+        cmd.program == NETWORKSETUP
+            && matches!(
+                cmd.args.first().map(String::as_str),
+                Some("-getdnsservers" | "-setdnsservers")
+            )
+    }));
 }

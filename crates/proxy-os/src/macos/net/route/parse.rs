@@ -125,3 +125,50 @@ pub fn parse_dnsservers(output: &str) -> Vec<IpAddr> {
         .filter_map(|line| line.parse::<IpAddr>().ok())
         .collect()
 }
+
+/// Parses `/usr/sbin/networksetup -listnetworkserviceorder` and returns the first
+/// enabled macOS Network Service bound to `device` (exact match).
+pub fn parse_network_service_for_device(output: &str, device: &str) -> Option<String> {
+    if device.is_empty() {
+        return None;
+    }
+
+    let mut current_service: Option<String> = None;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            current_service = None;
+            continue;
+        }
+        if let Some(service_name) = parse_enabled_service_header(line) {
+            current_service = Some(service_name);
+            continue;
+        }
+        if line.starts_with("(*)") {
+            current_service = None;
+            continue;
+        }
+        if let Some(service) = current_service.take() {
+            if extract_device_name(line).is_some_and(|found| found == device) {
+                return Some(service);
+            }
+        }
+    }
+    None
+}
+
+fn parse_enabled_service_header(line: &str) -> Option<String> {
+    let rest = line.strip_prefix('(')?;
+    let (index, name) = rest.split_once(')')?;
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn extract_device_name(line: &str) -> Option<&str> {
+    let (_, tail) = line.split_once("Device:")?;
+    let device = tail.split([',', ')']).next()?.trim();
+    (!device.is_empty()).then_some(device)
+}

@@ -18,7 +18,10 @@ mod plan;
 mod tests;
 
 #[allow(unused_imports)]
-pub use parse::{parse_dnsservers, parse_netstat_defaults, parse_route_get, parse_route_get_exact};
+pub use parse::{
+    parse_dnsservers, parse_netstat_defaults, parse_network_service_for_device, parse_route_get,
+    parse_route_get_exact,
+};
 use plan::{macos_add_entry, macos_delete_entry, macos_get_entry, set_dnsservers_command};
 #[allow(unused_imports)]
 pub use plan::{
@@ -95,6 +98,56 @@ impl MacOsTunnelRouteAdapter {
             return Ok(DnsSnapshot::Empty);
         }
         Ok(DnsSnapshot::Macos { services: captured })
+    }
+
+    fn verify_added_route(
+        &self,
+        entry: &RouteEntry,
+        output: &str,
+    ) -> Result<RouteApplyResult, OsProxyError> {
+        match self.query_route(entry)? {
+            Some(existing) if entry.matches_existing(&existing) => Ok(RouteApplyResult::Added),
+            Some(existing) => Err(OsProxyError::route(
+                RouteOperation::Apply,
+                format!(
+                    "route add {} exited 0, but routing table holds conflicting route ({})",
+                    entry.destination,
+                    existing.describe()
+                ),
+            )),
+            None => {
+                let detail = format_route_verification_detail(
+                    format!(
+                        "route add {} exited 0 without installing the route",
+                        entry.destination
+                    ),
+                    output,
+                );
+                Err(OsProxyError::route(RouteOperation::Apply, detail))
+            }
+        }
+    }
+
+    fn verify_deleted_route(
+        &self,
+        entry: &RouteEntry,
+        output: &str,
+    ) -> Result<RouteDeleteResult, OsProxyError> {
+        match self.query_route(entry)? {
+            None => Ok(RouteDeleteResult::Deleted),
+            Some(existing) if entry.matches_existing(&existing) => {
+                let detail = format_route_verification_detail(
+                    format!(
+                        "route delete {} exited 0, but route ({}) is still present",
+                        entry.destination,
+                        existing.describe()
+                    ),
+                    output,
+                );
+                Err(OsProxyError::route(RouteOperation::Restore, detail))
+            }
+            Some(_) => Ok(RouteDeleteResult::AlreadyGone),
+        }
     }
 }
 
@@ -181,6 +234,50 @@ impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
         self.capture_service_dns(&plan.managed_services, &plan.dns_servers)
     }
 
+    fn capture_dns_for_physical(
+        &self,
+        plan: &TunnelRoutePlan,
+        physical: &PhysicalRoute,
+    ) -> Result<DnsSnapshot, OsProxyError> {
+        if plan.dns_servers.is_empty() {
+            return Ok(DnsSnapshot::Empty);
+        }
+        let output = self
+            .run(&OsCommand::new(NETWORKSETUP, ["-listnetworkserviceorder"]))
+            .map_err(|error| OsProxyError::route(RouteOperation::Dns, error.to_string()))?;
+        let Some(active_service) = parse_network_service_for_device(&output, &physical.interface)
+        else {
+            tracing::warn!(
+                interface = %physical.interface,
+                "no enabled macOS network service matches active uplink; DNS not overridden"
+            );
+            return Ok(DnsSnapshot::Empty);
+        };
+
+        let mut target_services = vec![active_service.clone()];
+        for service in &plan.managed_services {
+            if !target_services.iter().any(|existing| existing == service) {
+                target_services.push(service.clone());
+            }
+        }
+
+        let snapshot = self.capture_service_dns(&target_services, &plan.dns_servers)?;
+        let active_captured = matches!(
+            &snapshot,
+            DnsSnapshot::Macos { services }
+                if services.iter().any(|service| service.name == active_service)
+        );
+        if !active_captured {
+            tracing::warn!(
+                interface = %physical.interface,
+                service = %active_service,
+                "active macOS network service could not be captured; DNS not overridden"
+            );
+            return Ok(DnsSnapshot::Empty);
+        }
+        Ok(snapshot)
+    }
+
     fn query_route(&self, entry: &RouteEntry) -> Result<Option<ExistingRoute>, OsProxyError> {
         match self.run(&macos_get_entry(entry)) {
             Ok(output) => Ok(parse_route_get_exact(&output, entry.destination)),
@@ -193,14 +290,14 @@ impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
 
     fn add_route(&self, entry: &RouteEntry) -> Result<RouteApplyResult, OsProxyError> {
         match self.run(&macos_add_entry(entry)) {
-            Ok(_) => Ok(RouteApplyResult::Added),
+            Ok(output) => self.verify_added_route(entry, &output),
             Err(error) => add_outcome_from_error(&error),
         }
     }
 
     fn delete_route(&self, entry: &RouteEntry) -> Result<RouteDeleteResult, OsProxyError> {
         match self.run(&macos_delete_entry(entry)) {
-            Ok(_) => Ok(RouteDeleteResult::Deleted),
+            Ok(output) => self.verify_deleted_route(entry, &output),
             Err(error) => delete_outcome_from_error(&error),
         }
     }
@@ -246,6 +343,15 @@ impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
                 failures.join("; "),
             ))
         }
+    }
+}
+
+fn format_route_verification_detail(base: String, output: &str) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        base
+    } else {
+        format!("{base}: {trimmed}")
     }
 }
 

@@ -54,9 +54,14 @@ impl InterfaceProbe for OsInterfaceProbe {
     }
 }
 
+/// Resolves proxy server IP addresses from subscription links.
+pub type ServerIpResolver = Arc<dyn Fn(&[String]) -> Vec<IpAddr> + Send + Sync>;
+
 /// One connect attempt's worth of facts, kept until the session ends.
 struct Session {
     plan: TunnelRoutePlan,
+    links: Vec<String>,
+    needs_server_ip_refresh: bool,
     mtu: u16,
     status: TunnelStatus,
 }
@@ -64,6 +69,7 @@ struct Session {
 pub struct Tunnel {
     adapter: Arc<dyn TunnelRouteAdapter>,
     probe: Arc<dyn InterfaceProbe>,
+    resolver: ServerIpResolver,
     /// Serializes route/DNS mutation (actor vs exit guard).
     gate: Mutex<()>,
     shutting_down: AtomicBool,
@@ -80,9 +86,18 @@ fn invalid(code: &'static str, message: impl Into<String>) -> ProxyError {
 
 impl Tunnel {
     pub fn new(adapter: Arc<dyn TunnelRouteAdapter>, probe: Arc<dyn InterfaceProbe>) -> Self {
+        Self::with_resolver(adapter, probe, Arc::new(resolve_server_ips))
+    }
+
+    pub fn with_resolver(
+        adapter: Arc<dyn TunnelRouteAdapter>,
+        probe: Arc<dyn InterfaceProbe>,
+        resolver: ServerIpResolver,
+    ) -> Self {
         Self {
             adapter,
             probe,
+            resolver,
             gate: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             session: Mutex::new(None),
@@ -151,7 +166,7 @@ impl Tunnel {
         tun: String,
         links: &[String],
     ) -> Result<TunnelRoutePlan, ProxyError> {
-        let server_ips = resolve_server_ips(links);
+        let server_ips = (self.resolver)(links);
         if server_ips.is_empty() {
             return Err(invalid(
                 "tunnel.no_server_address",
@@ -192,6 +207,57 @@ impl Tunnel {
             bypass_cidrs,
             managed_services: env.managed_services.clone(),
         })
+    }
+
+    fn refresh_server_ips(&self, plan: &mut TunnelRoutePlan, links: &[String]) {
+        let fresh_ips = (self.resolver)(links);
+        if fresh_ips.is_empty() {
+            tracing::warn!(
+                "rebind DNS resolution returned no server IPs; keeping previous server_ips"
+            );
+        } else {
+            plan.server_ips = fresh_ips;
+        }
+        if let Some(session) = lock(&self.session).as_mut() {
+            session.plan.server_ips = plan.server_ips.clone();
+            session.needs_server_ip_refresh = false;
+        }
+    }
+
+    fn verify_uplink_unchanged(
+        &self,
+        expected: Option<&str>,
+        snapshot: &proxy_os::TunnelRouteSnapshot,
+        snapshot_path: &std::path::Path,
+    ) -> Result<(), ConnectError> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        if expected.eq_ignore_ascii_case(&snapshot.physical.interface) {
+            return Ok(());
+        }
+        tracing::warn!(
+            prepared = %expected,
+            applied = %snapshot.physical.interface,
+            "physical uplink interface changed between prepare and connect; rolling back"
+        );
+        if let Err(rollback_error) =
+            proxy_os::restore_tunnel_snapshot_file(self.adapter.as_ref(), snapshot_path)
+        {
+            tracing::error!(
+                error = %rollback_error,
+                "failed to roll back tunnel routes after uplink drift"
+            );
+        }
+        *lock(&self.session) = None;
+        Err(ConnectError::Failed(ProxyError::new(
+            IpcErrorKind::OsAdapter,
+            "tunnel.uplink_changed",
+            format!(
+                "Physical uplink changed from {expected} to {} during tunnel connect; retry to rebind",
+                snapshot.physical.interface
+            ),
+        )))
     }
 }
 
@@ -293,6 +359,8 @@ impl ConnectionStrategy for Tunnel {
         };
         *lock(&self.session) = Some(Session {
             plan,
+            links: links.to_vec(),
+            needs_server_ip_refresh: false,
             mtu: env.tunnel.mtu,
             status: TunnelStatus {
                 interface: Some(tun),
@@ -307,9 +375,16 @@ impl ConnectionStrategy for Tunnel {
     }
 
     fn connect(&self, env: &StrategyEnv) -> Result<ConnectProgress, ConnectError> {
-        let Some(plan) = lock(&self.session)
-            .as_ref()
-            .map(|session| session.plan.clone())
+        let Some((mut plan, expected_physical, refresh_links)) =
+            lock(&self.session).as_ref().map(|session| {
+                (
+                    session.plan.clone(),
+                    session.status.physical_interface.clone(),
+                    session
+                        .needs_server_ip_refresh
+                        .then(|| session.links.clone()),
+                )
+            })
         else {
             return Err(ConnectError::Failed(ProxyError::new(
                 IpcErrorKind::Internal,
@@ -324,6 +399,9 @@ impl ConnectionStrategy for Tunnel {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(ConnectError::Cancelled);
         }
+        if let Some(links) = refresh_links {
+            self.refresh_server_ips(&mut plan, &links);
+        }
         let snapshot_path = env.tunnel_snapshot_path();
         let applied = proxy_os::apply_tunnel_routes(self.adapter.as_ref(), &plan, &snapshot_path);
         let snapshot = match applied {
@@ -335,6 +413,7 @@ impl ConnectionStrategy for Tunnel {
                 return Err(ConnectError::Failed(tunnel_os_error(error)));
             }
         };
+        self.verify_uplink_unchanged(expected_physical.as_deref(), &snapshot, &snapshot_path)?;
         if let Some(session) = lock(&self.session).as_mut() {
             session.status.routes_applied = true;
             session.status.dns_overridden =
@@ -437,6 +516,7 @@ impl ConnectionStrategy for Tunnel {
     fn commit_physical(&self, interface: &str) {
         if let Some(session) = lock(&self.session).as_mut() {
             session.status.physical_interface = Some(interface.to_owned());
+            session.needs_server_ip_refresh = true;
         }
     }
 

@@ -161,7 +161,7 @@ pub fn apply_plan<A: TunnelRouteAdapter + ?Sized>(
     validate_interface_name(&plan.tun_interface)?;
     let physical = adapter.physical_default(Some(plan.tun_interface.as_str()))?;
     adapter.validate_physical_interface(&physical.interface)?;
-    let dns = adapter.capture_dns(plan)?;
+    let dns = adapter.capture_dns_for_physical(plan, &physical)?;
     let planned = planned_route_entries(plan, &physical);
 
     let mut snapshot = TunnelRouteSnapshot {

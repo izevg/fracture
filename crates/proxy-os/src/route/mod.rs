@@ -242,6 +242,15 @@ pub trait TunnelRouteAdapter: Send + Sync {
         Ok(DnsSnapshot::Empty)
     }
 
+    fn capture_dns_for_physical(
+        &self,
+        plan: &TunnelRoutePlan,
+        physical: &PhysicalRoute,
+    ) -> Result<DnsSnapshot, OsProxyError> {
+        let _ = physical;
+        self.capture_dns(plan)
+    }
+
     /// Looks up the installed route for `entry.destination` (exact prefix match).
     /// `Ok(None)` means "no such route" (or an adapter that cannot query).
     fn query_route(&self, entry: &RouteEntry) -> Result<Option<ExistingRoute>, OsProxyError> {
