@@ -2,8 +2,8 @@
 
 use std::net::IpAddr;
 
-use crate::error::OsProxyError;
-use crate::route::{parse_ip_addr_loose, DefaultRouteCandidate, ExistingRoute};
+use crate::error::{OsProxyError, RouteErrorKind, RouteOperation};
+use crate::route::{parse_ip_addr_loose, stderr_not_found, DefaultRouteCandidate, ExistingRoute};
 
 pub fn parse_route_get(output: &str) -> Result<(Option<IpAddr>, Option<String>), OsProxyError> {
     let mut gateway = None;
@@ -27,65 +27,111 @@ pub fn parse_route_get(output: &str) -> Result<(Option<IpAddr>, Option<String>),
     Ok((gateway, interface))
 }
 
+#[derive(Default)]
+struct ParsedRouteGet {
+    destination: Option<IpAddr>,
+    prefix: Option<u8>,
+    gateway: Option<IpAddr>,
+    interface: Option<String>,
+    blackhole: bool,
+}
+
+impl ParsedRouteGet {
+    fn apply_line(&mut self, line: &str, wanted: ipnet::IpNet) -> Result<(), OsProxyError> {
+        let Some((key, raw_value)) = line.split_once(':') else {
+            return Ok(());
+        };
+        let value = raw_value.trim();
+        match key.trim() {
+            "destination" => self.destination = Some(parse_destination_value(value, wanted)?),
+            "mask" => self.prefix = Some(parse_mask_value(value)?),
+            "gateway" => self.gateway = parse_ip_addr_loose(value).ok(),
+            "interface" => self.interface = (!value.is_empty()).then(|| value.to_string()),
+            "flags" => {
+                let flags = value.to_ascii_uppercase();
+                self.blackhole = flags.contains("BLACKHOLE") || flags.contains("REJECT");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn parse_destination_value(value: &str, wanted: ipnet::IpNet) -> Result<IpAddr, OsProxyError> {
+    if value.eq_ignore_ascii_case("default") {
+        return Ok(match wanted {
+            ipnet::IpNet::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            ipnet::IpNet::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        });
+    }
+    parse_ip_addr_loose(value)
+}
+
+fn parse_mask_value(value: &str) -> Result<u8, OsProxyError> {
+    if value.eq_ignore_ascii_case("default") {
+        return Ok(0);
+    }
+    mask_prefix_len(parse_ip_addr_loose(value)?)
+}
+
 /// Parses `route -n get` output into the route for exactly `wanted` (route get does
 /// longest-prefix lookup, so a broader match such as `default` is NOT a hit).
-pub fn parse_route_get_exact(output: &str, wanted: ipnet::IpNet) -> Option<ExistingRoute> {
-    let mut destination: Option<IpAddr> = None;
-    let mut prefix: Option<u8> = None;
-    let mut gateway = None;
-    let mut interface = None;
-    let mut blackhole = false;
-
+/// Returns `Err` when the output is empty or malformed so verification never confuses
+/// unreadable output with proven absence.
+pub fn parse_route_get_exact(
+    output: &str,
+    wanted: ipnet::IpNet,
+) -> Result<Option<ExistingRoute>, OsProxyError> {
+    let mut parsed = ParsedRouteGet::default();
     for line in output.lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("destination:") {
-            let value = value.trim();
-            destination = if value.eq_ignore_ascii_case("default") {
-                Some(match wanted {
-                    ipnet::IpNet::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                    ipnet::IpNet::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-                })
-            } else {
-                parse_ip_addr_loose(value).ok()
-            };
-        } else if let Some(value) = line.strip_prefix("mask:") {
-            let value = value.trim();
-            prefix = if value.eq_ignore_ascii_case("default") {
-                Some(0)
-            } else {
-                parse_ip_addr_loose(value).ok().map(mask_prefix_len)
-            };
-        } else if let Some(value) = line.strip_prefix("gateway:") {
-            gateway = parse_ip_addr_loose(value.trim()).ok();
-        } else if let Some(value) = line.strip_prefix("interface:") {
-            interface = Some(value.trim().to_string()).filter(|name| !name.is_empty());
-        } else if let Some(value) = line.strip_prefix("flags:") {
-            let flags = value.to_ascii_uppercase();
-            blackhole = flags.contains("BLACKHOLE") || flags.contains("REJECT");
-        }
+        parsed.apply_line(line.trim(), wanted)?;
     }
 
-    let destination = destination?;
+    let Some(destination) = parsed.destination else {
+        if stderr_not_found(output) {
+            return Ok(None);
+        }
+        return Err(OsProxyError::route_kind(
+            RouteOperation::Parse,
+            RouteErrorKind::Parse,
+            format!("indeterminate route get output for {wanted}: missing destination"),
+        ));
+    };
     // Host routes print no mask line.
-    let prefix = prefix.unwrap_or(match destination {
+    let prefix = parsed.prefix.unwrap_or(match destination {
         IpAddr::V4(_) => 32,
         IpAddr::V6(_) => 128,
     });
     if destination != wanted.addr() || prefix != wanted.prefix_len() {
-        return None;
+        return Ok(None);
     }
-    Some(ExistingRoute {
-        gateway,
-        interface,
-        blackhole,
-    })
+    Ok(Some(ExistingRoute {
+        gateway: parsed.gateway,
+        interface: parsed.interface,
+        blackhole: parsed.blackhole,
+    }))
 }
 
-fn mask_prefix_len(mask: IpAddr) -> u8 {
-    match mask {
-        IpAddr::V4(addr) => u32::from(addr).leading_ones() as u8,
-        IpAddr::V6(addr) => u128::from(addr).leading_ones() as u8,
-    }
+fn mask_prefix_len(mask: IpAddr) -> Result<u8, OsProxyError> {
+    let valid = match mask {
+        IpAddr::V4(addr) => {
+            let bits = u32::from(addr);
+            let ones = bits.leading_ones();
+            (ones == 32 || (bits << ones) == 0).then_some(ones as u8)
+        }
+        IpAddr::V6(addr) => {
+            let bits = u128::from(addr);
+            let ones = bits.leading_ones();
+            (ones == 128 || (bits << ones) == 0).then_some(ones as u8)
+        }
+    };
+    valid.ok_or_else(|| {
+        OsProxyError::route_kind(
+            RouteOperation::Parse,
+            RouteErrorKind::Parse,
+            format!("non-contiguous route mask {mask}"),
+        )
+    })
 }
 
 pub fn parse_netstat_defaults(output: &str) -> Vec<DefaultRouteCandidate> {

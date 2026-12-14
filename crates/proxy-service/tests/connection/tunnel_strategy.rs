@@ -41,6 +41,7 @@ struct FakeRoutes {
     physical: Arc<Mutex<String>>,
     fail_add: Arc<AtomicBool>,
     fail_delete: Arc<AtomicBool>,
+    fail_delete_destination: Arc<Mutex<Option<String>>>,
 }
 
 impl TunnelRouteAdapter for FakeRoutes {
@@ -70,15 +71,18 @@ impl TunnelRouteAdapter for FakeRoutes {
     }
 
     fn delete_route(&self, entry: &RouteEntry) -> Result<RouteDeleteResult, OsProxyError> {
-        if self.fail_delete.load(Ordering::SeqCst) {
-            return Err(OsProxyError::OperationFailed(
-                "simulated delete failure".into(),
-            ));
+        let dest = entry.destination.to_string();
+        if self.fail_delete.load(Ordering::SeqCst)
+            || self.fail_delete_destination.lock().unwrap().as_deref() == Some(dest.as_str())
+        {
+            return Err(OsProxyError::OperationFailed(format!(
+                "simulated delete failure for {dest}"
+            )));
         }
         self.log
             .lock()
             .unwrap()
-            .push(format!("routes:delete:{}", entry.destination));
+            .push(format!("routes:delete:{dest}"));
         Ok(RouteDeleteResult::Deleted)
     }
 
@@ -307,6 +311,7 @@ async fn harness(options: Options) -> Harness {
         physical: Arc::clone(&physical),
         fail_add: Arc::clone(&fail_add),
         fail_delete: Arc::clone(&fail_delete),
+        fail_delete_destination: Arc::new(Mutex::new(None)),
     });
     let probe: Arc<dyn InterfaceProbe> = Arc::new(FakeProbe(Arc::clone(&interface_up)));
     let supported = options.supported.clone();
@@ -861,34 +866,55 @@ async fn save_config_legacy_tunnel_persists_but_connect_fails_closed() {
     h.handle.shutdown().await;
 }
 
+type ResolverFn = Arc<dyn Fn(&[String]) -> Vec<std::net::IpAddr> + Send + Sync>;
+
+const DOMAIN_LINK: &str = "vless://uuid@vpn.example.test:443#test";
+
 struct DirectTunnelHarness {
     _dir: tempfile::TempDir,
     env: proxy_service::strategy::StrategyEnv,
-    tunnel: Tunnel,
+    tunnel: Arc<Tunnel>,
     log: Log,
     physical: Arc<Mutex<String>>,
     resolved: Arc<Mutex<Vec<std::net::IpAddr>>>,
+    resolver_inputs: Arc<Mutex<Vec<Vec<String>>>>,
+    fail_delete_destination: Arc<Mutex<Option<String>>>,
 }
 
 impl DirectTunnelHarness {
     fn new(initial_ips: Vec<std::net::IpAddr>) -> Self {
+        let resolved = Arc::new(Mutex::new(initial_ips));
+        let resolver_inputs: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let resolved_cb = Arc::clone(&resolved);
+        let inputs_cb = Arc::clone(&resolver_inputs);
+        Self::with_resolver(
+            resolved,
+            resolver_inputs,
+            Arc::new(move |links| {
+                inputs_cb.lock().unwrap().push(links.to_vec());
+                resolved_cb.lock().unwrap().clone()
+            }),
+        )
+    }
+
+    fn with_resolver(
+        resolved: Arc<Mutex<Vec<std::net::IpAddr>>>,
+        resolver_inputs: Arc<Mutex<Vec<Vec<String>>>>,
+        resolver: ResolverFn,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let log: Log = Arc::default();
         let physical = Arc::new(Mutex::new("en0".to_string()));
-        let resolved = Arc::new(Mutex::new(initial_ips));
-        let resolved_cb = Arc::clone(&resolved);
+        let fail_delete_destination = Arc::new(Mutex::new(None));
         let routes: Arc<dyn TunnelRouteAdapter> = Arc::new(FakeRoutes {
             log: Arc::clone(&log),
             physical: Arc::clone(&physical),
             fail_add: Arc::new(AtomicBool::new(false)),
             fail_delete: Arc::new(AtomicBool::new(false)),
+            fail_delete_destination: Arc::clone(&fail_delete_destination),
         });
         let probe: Arc<dyn InterfaceProbe> = Arc::new(FakeProbe(Arc::new(AtomicBool::new(true))));
-        let tunnel = Tunnel::with_resolver(
-            routes,
-            probe,
-            Arc::new(move |_links| resolved_cb.lock().unwrap().clone()),
-        );
+        let tunnel = Arc::new(Tunnel::with_resolver(routes, probe, resolver));
         let config = AppConfig {
             tunnel: TunnelSettings {
                 interface_name: Some(TUN.into()),
@@ -904,6 +930,8 @@ impl DirectTunnelHarness {
             log,
             physical,
             resolved,
+            resolver_inputs,
+            fail_delete_destination,
         }
     }
 
@@ -911,83 +939,272 @@ impl DirectTunnelHarness {
         self.log.lock().unwrap().clone()
     }
 
-    fn connect_then_rebind(&self, next_iface: &str, next_ips: Vec<std::net::IpAddr>) {
-        use proxy_service::strategy::{ConnectProgress, ConnectionStrategy};
+    fn resolver_inputs(&self) -> Vec<Vec<String>> {
+        self.resolver_inputs.lock().unwrap().clone()
+    }
 
-        let domain_link = "vless://uuid@vpn.example.test:443#test".to_string();
-        self.tunnel
-            .prepare(&self.env, &[domain_link])
-            .expect("prepare");
-        assert_eq!(
-            self.tunnel.connect(&self.env).expect("initial connect"),
-            ConnectProgress::Ready
-        );
+    fn rebind(
+        &self,
+        next_iface: &str,
+        next_ips: Vec<std::net::IpAddr>,
+    ) -> Result<proxy_service::strategy::ConnectProgress, proxy_service::strategy::ConnectError>
+    {
+        use proxy_service::strategy::ConnectionStrategy;
+
         self.log.lock().unwrap().clear();
         *self.physical.lock().unwrap() = next_iface.to_string();
         *self.resolved.lock().unwrap() = next_ips;
         self.tunnel.disconnect(&self.env, None).expect("disconnect");
         self.tunnel.commit_physical(next_iface);
-        assert_eq!(
-            self.tunnel.connect(&self.env).expect("rebind connect"),
-            ConnectProgress::Ready
-        );
+        self.tunnel.connect(&self.env)
     }
 }
 
+fn route_call_destinations<'a>(calls: &'a [String], prefix: &str) -> Vec<&'a str> {
+    calls
+        .iter()
+        .filter_map(|call| call.strip_prefix(prefix))
+        .collect()
+}
+
+fn connect_after_uplink_switch(
+    next_iface: &str,
+) -> (
+    DirectTunnelHarness,
+    Result<proxy_service::strategy::ConnectProgress, proxy_service::strategy::ConnectError>,
+    Vec<String>,
+) {
+    use proxy_service::strategy::ConnectionStrategy;
+
+    let h = DirectTunnelHarness::new(vec![SERVER_IP.parse().unwrap()]);
+    h.tunnel
+        .prepare(&h.env, &[LINK.to_string()])
+        .expect("prepare on en0");
+    *h.physical.lock().unwrap() = next_iface.into();
+    let result = h.tunnel.connect(&h.env);
+    let calls = h.calls();
+    (h, result, calls)
+}
+
 #[test]
-fn connect_rolls_back_and_fails_when_uplink_drifts_between_prepare_and_connect() {
-    use proxy_service::strategy::{ConnectError, ConnectionStrategy};
+fn connect_rolls_back_in_reverse_order_when_uplink_drifts_between_prepare_and_connect() {
+    use proxy_service::strategy::ConnectionStrategy;
+
+    let (h, result, calls) = connect_after_uplink_switch("en5");
+    let added = route_call_destinations(&calls, "routes:add:");
+    let deleted = route_call_destinations(&calls, "routes:delete:");
+    let expected_reverse: Vec<&str> = added.iter().copied().rev().collect();
+    let error = result.unwrap_err().into_failed().expect("Failed error");
+
+    assert_eq!(error.kind, IpcErrorKind::OsAdapter);
+    assert_eq!(error.code, "tunnel.uplink_changed");
+    assert_eq!(error.debug_context, None);
+    assert!(!h.env.tunnel_snapshot_path().exists());
+    assert!(h.tunnel.status().is_none());
+    assert_eq!(
+        added,
+        vec![
+            "192.0.2.10/32",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "::/1",
+            "8000::/1"
+        ]
+    );
+    assert_eq!(deleted, expected_reverse);
+}
+
+#[test]
+fn connect_drift_with_failed_rollback_preserves_causes_and_only_leftover_in_snapshot() {
+    use proxy_service::strategy::ConnectionStrategy;
 
     let h = DirectTunnelHarness::new(vec![SERVER_IP.parse().unwrap()]);
     h.tunnel
         .prepare(&h.env, &[LINK.to_string()])
         .expect("prepare on en0");
     *h.physical.lock().unwrap() = "en5".into();
+    *h.fail_delete_destination.lock().unwrap() = Some("0.0.0.0/1".into());
 
-    let error = match h.tunnel.connect(&h.env) {
-        Err(ConnectError::Failed(error)) => error,
-        other => panic!("expected Failed(tunnel.uplink_changed), got {other:?}"),
-    };
+    let drift_result = h.tunnel.connect(&h.env);
+    let leftover_snapshot = proxy_os::load_tunnel_snapshot(&h.env.tunnel_snapshot_path())
+        .expect("load snapshot")
+        .expect("snapshot retained for leftover");
+
+    h.log.lock().unwrap().clear();
+    *h.fail_delete_destination.lock().unwrap() = None;
+    let retry_result = h.tunnel.disconnect(&h.env, None);
+    let retry_calls = h.calls();
+
+    let error = drift_result
+        .unwrap_err()
+        .into_failed()
+        .expect("Failed error");
+    let debug = error
+        .debug_context
+        .expect("debug context preserves both causes");
+    assert_eq!(error.kind, IpcErrorKind::OsAdapter);
+    assert_eq!(error.code, "tunnel.uplink_changed");
+    assert!(debug.contains("en0") && debug.contains("en5"), "{debug}");
+    assert!(debug.contains("rollback failed"), "{debug}");
+    assert!(debug.contains("0.0.0.0/1"), "{debug}");
+    assert_eq!(
+        leftover_snapshot
+            .added_routes
+            .iter()
+            .map(|entry| entry.destination.to_string())
+            .collect::<Vec<_>>(),
+        vec!["0.0.0.0/1"]
+    );
+    assert!(retry_result.is_ok(), "{retry_result:?}");
+    assert_eq!(
+        route_call_destinations(&retry_calls, "routes:delete:"),
+        vec!["0.0.0.0/1"]
+    );
+    assert!(!h.env.tunnel_snapshot_path().exists());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn connect_treats_case_only_interface_change_as_drift_on_unix() {
+    use proxy_service::strategy::ConnectionStrategy;
+
+    let (h, result, calls) = connect_after_uplink_switch("EN0");
+    let added = route_call_destinations(&calls, "routes:add:");
+    let deleted = route_call_destinations(&calls, "routes:delete:");
+    let error = result.unwrap_err().into_failed().expect("Failed error");
 
     assert_eq!(error.kind, IpcErrorKind::OsAdapter);
     assert_eq!(error.code, "tunnel.uplink_changed");
+    assert_eq!(deleted, added.into_iter().rev().collect::<Vec<_>>());
     assert!(!h.env.tunnel_snapshot_path().exists());
     assert!(h.tunnel.status().is_none());
-    let calls = h.calls();
-    let adds = calls
-        .iter()
-        .filter(|c| c.starts_with("routes:add:"))
-        .count();
-    let deletes = calls
-        .iter()
-        .filter(|c| c.starts_with("routes:delete:"))
-        .count();
-    assert!(adds > 0, "{calls:?}");
-    assert_eq!(deletes, adds, "{calls:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn connect_accepts_case_only_interface_change_on_windows() {
+    use proxy_service::strategy::ConnectProgress;
+
+    let (_h, result, calls) = connect_after_uplink_switch("EN0");
+
+    assert_eq!(result, Ok(ConnectProgress::Ready));
+    assert!(route_call_destinations(&calls, "routes:delete:").is_empty());
 }
 
 #[test]
-fn rebind_refreshes_server_ips_from_stored_links() {
+fn rebind_refreshes_server_ips_then_retains_refreshed_ips_when_next_resolution_is_empty() {
+    use proxy_service::strategy::{ConnectProgress, ConnectionStrategy};
+
     let h = DirectTunnelHarness::new(vec!["192.0.2.10".parse().unwrap()]);
+    h.tunnel
+        .prepare(&h.env, &[DOMAIN_LINK.to_string()])
+        .expect("prepare");
+    let initial = h.tunnel.connect(&h.env);
 
-    h.connect_then_rebind("en1", vec!["198.51.100.20".parse().unwrap()]);
+    let first_rebind = h.rebind("en1", vec!["198.51.100.20".parse().unwrap()]);
+    let first_rebind_calls = h.calls();
 
-    let calls = h.calls();
-    assert!(
-        calls.contains(&"routes:add:198.51.100.20/32".to_string()),
-        "{calls:?}"
+    let second_rebind = h.rebind("en2", Vec::new());
+    let second_rebind_calls = h.calls();
+
+    assert_eq!(initial, Ok(ConnectProgress::Ready));
+    assert_eq!(first_rebind, Ok(ConnectProgress::Ready));
+    assert_eq!(second_rebind, Ok(ConnectProgress::Ready));
+    assert_eq!(
+        h.resolver_inputs(),
+        vec![
+            vec![DOMAIN_LINK.to_string()],
+            vec![DOMAIN_LINK.to_string()],
+            vec![DOMAIN_LINK.to_string()],
+        ]
+    );
+    assert_eq!(
+        route_call_destinations(&first_rebind_calls, "routes:add:"),
+        vec![
+            "198.51.100.20/32",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "::/1",
+            "8000::/1",
+        ]
+    );
+    assert_eq!(
+        route_call_destinations(&second_rebind_calls, "routes:add:"),
+        vec![
+            "198.51.100.20/32",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "::/1",
+            "8000::/1",
+        ]
     );
 }
 
 #[test]
-fn rebind_retains_previous_server_ips_when_dns_temporarily_empty() {
-    let h = DirectTunnelHarness::new(vec!["192.0.2.10".parse().unwrap()]);
+fn rebind_shutdown_while_resolving_produces_zero_subsequent_os_mutations() {
+    use proxy_service::strategy::{ConnectError, ConnectProgress, ConnectionStrategy};
+    use std::sync::atomic::AtomicUsize;
 
-    h.connect_then_rebind("en1", Vec::new());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let call_count = AtomicUsize::new(0);
+    let resolved = Arc::new(Mutex::new(vec!["192.0.2.10".parse().unwrap()]));
+    let resolver_inputs: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let inputs_cb = Arc::clone(&resolver_inputs);
+    let h = DirectTunnelHarness::with_resolver(
+        resolved,
+        resolver_inputs,
+        Arc::new(move |links| {
+            inputs_cb.lock().unwrap().push(links.to_vec());
+            let index = call_count.fetch_add(1, Ordering::SeqCst);
+            if index == 0 {
+                return vec!["192.0.2.10".parse().unwrap()];
+            }
+            entered_tx.send(()).expect("signal resolver entry");
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release resolver");
+            vec!["198.51.100.20".parse().unwrap()]
+        }),
+    );
 
-    let calls = h.calls();
+    h.tunnel
+        .prepare(&h.env, &[DOMAIN_LINK.to_string()])
+        .expect("prepare");
+    let initial = h.tunnel.connect(&h.env);
+    h.tunnel.disconnect(&h.env, None).expect("disconnect");
+    *h.physical.lock().unwrap() = "en1".into();
+    h.tunnel.commit_physical("en1");
+
+    let tunnel_bg = Arc::clone(&h.tunnel);
+    let env_bg = h.env.clone();
+    let connect_thread = std::thread::spawn(move || tunnel_bg.connect(&env_bg));
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("rebind entered resolver");
+    h.tunnel.begin_shutdown();
+    // Must acquire the gate immediately without waiting on the blocked resolver.
+    let shutdown_disconnect = h
+        .tunnel
+        .disconnect(&h.env, Some(Duration::from_millis(200)));
+    h.log.lock().unwrap().clear();
+    release_tx.send(()).expect("unblock resolver");
+    let rebind_result = connect_thread.join().expect("connect thread panicked");
+    let post_shutdown_calls = h.calls();
+
+    assert_eq!(initial, Ok(ConnectProgress::Ready));
+    assert!(shutdown_disconnect.is_ok(), "{shutdown_disconnect:?}");
+    assert_eq!(rebind_result, Err(ConnectError::Cancelled));
     assert!(
-        calls.contains(&"routes:add:192.0.2.10/32".to_string()),
-        "{calls:?}"
+        post_shutdown_calls.is_empty(),
+        "expected zero OS mutations after shutdown, got {post_shutdown_calls:?}"
+    );
+    assert_eq!(
+        h.resolver_inputs(),
+        vec![vec![DOMAIN_LINK.to_string()], vec![DOMAIN_LINK.to_string()]]
     );
 }

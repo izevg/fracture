@@ -3,7 +3,7 @@
 //! device exists and only restores what its snapshot recorded.
 
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,7 @@ pub type ServerIpResolver = Arc<dyn Fn(&[String]) -> Vec<IpAddr> + Send + Sync>;
 
 /// One connect attempt's worth of facts, kept until the session ends.
 struct Session {
+    id: u64,
     plan: TunnelRoutePlan,
     links: Vec<String>,
     needs_server_ip_refresh: bool,
@@ -73,6 +74,7 @@ pub struct Tunnel {
     /// Serializes route/DNS mutation (actor vs exit guard).
     gate: Mutex<()>,
     shutting_down: AtomicBool,
+    next_session_id: AtomicU64,
     session: Mutex<Option<Session>>,
 }
 
@@ -100,6 +102,7 @@ impl Tunnel {
             resolver,
             gate: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
+            next_session_id: AtomicU64::new(1),
             session: Mutex::new(None),
         }
     }
@@ -209,19 +212,35 @@ impl Tunnel {
         })
     }
 
-    fn refresh_server_ips(&self, plan: &mut TunnelRoutePlan, links: &[String]) {
-        let fresh_ips = (self.resolver)(links);
-        if fresh_ips.is_empty() {
-            tracing::warn!(
-                "rebind DNS resolution returned no server IPs; keeping previous server_ips"
-            );
-        } else {
-            plan.server_ips = fresh_ips;
+    fn commit_refreshed_server_ips(
+        &self,
+        session_id: u64,
+        plan: &mut TunnelRoutePlan,
+        refreshed_ips: Option<Vec<IpAddr>>,
+    ) -> Result<(), ConnectError> {
+        let mut guard = lock(&self.session);
+        let Some(session) = guard.as_mut() else {
+            return Err(ConnectError::Failed(ProxyError::new(
+                IpcErrorKind::Internal,
+                "tunnel.not_prepared",
+                "Tunnel connect without prepare",
+            )));
+        };
+        if session.id != session_id {
+            return Err(ConnectError::Cancelled);
         }
-        if let Some(session) = lock(&self.session).as_mut() {
-            session.plan.server_ips = plan.server_ips.clone();
+        if let Some(fresh_ips) = refreshed_ips {
+            if fresh_ips.is_empty() {
+                tracing::warn!(
+                    "rebind DNS resolution returned no server IPs; keeping previous server_ips"
+                );
+            } else {
+                plan.server_ips = fresh_ips;
+                session.plan.server_ips = plan.server_ips.clone();
+            }
             session.needs_server_ip_refresh = false;
         }
+        Ok(())
     }
 
     fn verify_uplink_unchanged(
@@ -233,7 +252,7 @@ impl Tunnel {
         let Some(expected) = expected else {
             return Ok(());
         };
-        if expected.eq_ignore_ascii_case(&snapshot.physical.interface) {
+        if physical_interface_eq(expected, &snapshot.physical.interface) {
             return Ok(());
         }
         tracing::warn!(
@@ -241,24 +260,44 @@ impl Tunnel {
             applied = %snapshot.physical.interface,
             "physical uplink interface changed between prepare and connect; rolling back"
         );
-        if let Err(rollback_error) =
-            proxy_os::restore_tunnel_snapshot_file(self.adapter.as_ref(), snapshot_path)
-        {
+        let rollback_error =
+            proxy_os::restore_tunnel_snapshot_file(self.adapter.as_ref(), snapshot_path).err();
+        if let Some(error) = &rollback_error {
             tracing::error!(
-                error = %rollback_error,
+                error = %error,
                 "failed to roll back tunnel routes after uplink drift"
             );
         }
         *lock(&self.session) = None;
-        Err(ConnectError::Failed(ProxyError::new(
-            IpcErrorKind::OsAdapter,
-            "tunnel.uplink_changed",
-            format!(
-                "Physical uplink changed from {expected} to {} during tunnel connect; retry to rebind",
-                snapshot.physical.interface
+        let drift_message = format!(
+            "Physical uplink changed from {expected} to {} during tunnel connect; retry to rebind",
+            snapshot.physical.interface
+        );
+        let error = match rollback_error {
+            Some(rollback_error) => ProxyError::with_debug(
+                IpcErrorKind::OsAdapter,
+                "tunnel.uplink_changed",
+                drift_message.clone(),
+                format!("{drift_message}; rollback failed: {rollback_error}"),
             ),
-        )))
+            None => ProxyError::new(
+                IpcErrorKind::OsAdapter,
+                "tunnel.uplink_changed",
+                drift_message,
+            ),
+        };
+        Err(ConnectError::Failed(error))
     }
+}
+
+#[cfg(windows)]
+fn physical_interface_eq(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+#[cfg(not(windows))]
+fn physical_interface_eq(left: &str, right: &str) -> bool {
+    left == right
 }
 
 /// Why DNS queries may still leave via the physical resolver, if they may.
@@ -357,7 +396,9 @@ impl ConnectionStrategy for Tunnel {
             bind_interface: Some(physical.interface.clone()),
             connect_overlay: None,
         };
+        let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         *lock(&self.session) = Some(Session {
+            id: session_id,
             plan,
             links: links.to_vec(),
             needs_server_ip_refresh: false,
@@ -375,9 +416,10 @@ impl ConnectionStrategy for Tunnel {
     }
 
     fn connect(&self, env: &StrategyEnv) -> Result<ConnectProgress, ConnectError> {
-        let Some((mut plan, expected_physical, refresh_links)) =
+        let Some((session_id, mut plan, expected_physical, refresh_links)) =
             lock(&self.session).as_ref().map(|session| {
                 (
+                    session.id,
                     session.plan.clone(),
                     session.status.physical_interface.clone(),
                     session
@@ -395,13 +437,15 @@ impl ConnectionStrategy for Tunnel {
         if !self.probe.exists(&plan.tun_interface) {
             return Ok(ConnectProgress::WaitingForInterface);
         }
+        // Resolve outside both `self.session` and `self.gate` so shutdown is never
+        // blocked by synchronous DNS lookups.
+        let refreshed_ips = refresh_links.map(|links| (self.resolver)(&links));
+
         let _gate = self.lock_gate(None);
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(ConnectError::Cancelled);
         }
-        if let Some(links) = refresh_links {
-            self.refresh_server_ips(&mut plan, &links);
-        }
+        self.commit_refreshed_server_ips(session_id, &mut plan, refreshed_ips)?;
         let snapshot_path = env.tunnel_snapshot_path();
         let applied = proxy_os::apply_tunnel_routes(self.adapter.as_ref(), &plan, &snapshot_path);
         let snapshot = match applied {

@@ -4,9 +4,9 @@ use std::sync::Arc;
 use crate::error::{OsProxyError, RouteOperation};
 use crate::route::{
     add_outcome_from_error, delete_outcome_from_error, is_physical_candidate,
-    select_physical_default, DefaultRouteCandidate, DnsSnapshot, ExistingRoute,
-    MacosDnsServiceSnapshot, OsCommand, PhysicalRoute, RouteApplyResult, RouteDeleteResult,
-    RouteEntry, TunnelRouteAdapter, TunnelRoutePlan,
+    select_physical_default, stderr_already_exists, DefaultRouteCandidate, DnsSnapshot,
+    ExistingRoute, MacosDnsServiceSnapshot, OsCommand, PhysicalRoute, RouteApplyResult,
+    RouteDeleteResult, RouteEntry, TunnelRouteAdapter, TunnelRoutePlan,
 };
 
 use super::super::command::CommandRunner;
@@ -105,14 +105,22 @@ impl MacOsTunnelRouteAdapter {
         entry: &RouteEntry,
         output: &str,
     ) -> Result<RouteApplyResult, OsProxyError> {
+        let explicit_eexist = stderr_already_exists(output);
         match self.query_route(entry)? {
-            Some(existing) if entry.matches_existing(&existing) => Ok(RouteApplyResult::Added),
+            Some(existing) if entry.matches_existing(&existing) => Ok(if explicit_eexist {
+                RouteApplyResult::Preexisting
+            } else {
+                RouteApplyResult::Added
+            }),
             Some(existing) => Err(OsProxyError::route(
                 RouteOperation::Apply,
-                format!(
-                    "route add {} exited 0, but routing table holds conflicting route ({})",
-                    entry.destination,
-                    existing.describe()
+                format_route_verification_detail(
+                    format!(
+                        "route add {} exited 0, but routing table holds conflicting route ({})",
+                        entry.destination,
+                        existing.describe()
+                    ),
+                    output,
                 ),
             )),
             None => {
@@ -125,6 +133,32 @@ impl MacOsTunnelRouteAdapter {
                 );
                 Err(OsProxyError::route(RouteOperation::Apply, detail))
             }
+        }
+    }
+
+    fn verify_preexisting_route(
+        &self,
+        entry: &RouteEntry,
+        error: &OsProxyError,
+    ) -> Result<RouteApplyResult, OsProxyError> {
+        match self.query_route(entry)? {
+            Some(existing) if entry.matches_existing(&existing) => {
+                Ok(RouteApplyResult::Preexisting)
+            }
+            Some(existing) => Err(OsProxyError::RouteConflict {
+                destination: entry.destination.to_string(),
+                existing: existing.describe(),
+            }),
+            None => Err(OsProxyError::route(
+                RouteOperation::Apply,
+                format_route_verification_detail(
+                    format!(
+                        "route add {} reported already exists, but route is absent",
+                        entry.destination
+                    ),
+                    &error.to_string(),
+                ),
+            )),
         }
     }
 
@@ -278,9 +312,13 @@ impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
         Ok(snapshot)
     }
 
+    fn supports_route_query(&self) -> bool {
+        true
+    }
+
     fn query_route(&self, entry: &RouteEntry) -> Result<Option<ExistingRoute>, OsProxyError> {
         match self.run(&macos_get_entry(entry)) {
-            Ok(output) => Ok(parse_route_get_exact(&output, entry.destination)),
+            Ok(output) => parse_route_get_exact(&output, entry.destination),
             Err(error) => match delete_outcome_from_error(&error) {
                 Ok(_) => Ok(None),
                 Err(error) => Err(error),
@@ -291,7 +329,10 @@ impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
     fn add_route(&self, entry: &RouteEntry) -> Result<RouteApplyResult, OsProxyError> {
         match self.run(&macos_add_entry(entry)) {
             Ok(output) => self.verify_added_route(entry, &output),
-            Err(error) => add_outcome_from_error(&error),
+            Err(error) => match add_outcome_from_error(&error)? {
+                RouteApplyResult::Added => Ok(RouteApplyResult::Added),
+                RouteApplyResult::Preexisting => self.verify_preexisting_route(entry, &error),
+            },
         }
     }
 

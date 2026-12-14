@@ -101,11 +101,20 @@ pub enum ConnectProgress {
     WaitingForInterface,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ConnectError {
     /// Shutdown began before (or while) the OS was touched.
     Cancelled,
     Failed(ProxyError),
+}
+
+impl ConnectError {
+    pub fn into_failed(self) -> Option<ProxyError> {
+        match self {
+            Self::Failed(error) => Some(error),
+            Self::Cancelled => None,
+        }
+    }
 }
 
 /// Outcome of a startup reconcile that did not fail.

@@ -226,20 +226,39 @@ fn apply_entry<A: TunnelRouteAdapter + ?Sized>(
     match adapter.add_route(&entry)? {
         RouteApplyResult::Added => {}
         RouteApplyResult::Preexisting => {
-            // Lost a race (EEXIST) or the adapter cannot query: accept only a same-target route.
-            if let Some(found) = adapter.query_route(&entry)? {
-                if !entry.matches_existing(&found) {
-                    snapshot.added_routes[last].preexisting = true;
-                    snapshot.added_routes[last].step = RouteStep::Done;
-                    return Err(route_conflict(&entry, &found.describe()));
-                }
-            }
-            snapshot.added_routes[last].preexisting = true;
+            confirm_preexisting_entry(adapter, &entry, &mut snapshot.added_routes[last])?;
         }
     }
     snapshot.added_routes[last].step = RouteStep::Done;
     // A save failure here leaves the file at `pending`; the caller rolls the mutation back.
     persist_progress(path, snapshot)
+}
+
+fn confirm_preexisting_entry<A: TunnelRouteAdapter + ?Sized>(
+    adapter: &A,
+    entry: &RouteEntry,
+    recorded: &mut RouteEntry,
+) -> Result<(), OsProxyError> {
+    // Lost a race (EEXIST) or the adapter cannot query: accept only a same-target route.
+    recorded.preexisting = true;
+    match adapter.query_route(entry)? {
+        Some(found) if entry.matches_existing(&found) => Ok(()),
+        Some(found) => {
+            recorded.step = RouteStep::Done;
+            Err(route_conflict(entry, &found.describe()))
+        }
+        None if adapter.supports_route_query() => {
+            recorded.step = RouteStep::Done;
+            Err(OsProxyError::route(
+                RouteOperation::Apply,
+                format!(
+                    "route add {} reported already exists, but route is absent",
+                    entry.destination
+                ),
+            ))
+        }
+        None => Ok(()),
+    }
 }
 
 fn route_conflict(entry: &RouteEntry, existing: &str) -> OsProxyError {
