@@ -27,6 +27,38 @@ pub fn parse_route_get(output: &str) -> Result<(Option<IpAddr>, Option<String>),
     Ok((gateway, interface))
 }
 
+/// Complete set of BSD/macOS `route.c` flag names printed inside `flags: <...>`.
+const KNOWN_MACOS_ROUTE_FLAGS: &[&str] = &[
+    "UP",
+    "GATEWAY",
+    "HOST",
+    "REJECT",
+    "DYNAMIC",
+    "MODIFIED",
+    "DONE",
+    "DELCLONE",
+    "CLONING",
+    "XRESOLVE",
+    "LLINFO",
+    "STATIC",
+    "BLACKHOLE",
+    "PROTO1",
+    "PROTO2",
+    "PROTO3",
+    "WASCLONED",
+    "PRCLONING",
+    "LOCAL",
+    "BROADCAST",
+    "MULTICAST",
+    "IFSCOPE",
+    "CONDEMNED",
+    "IFREF",
+    "PROXY",
+    "ROUTER",
+    "DEAD",
+    "GLOBAL",
+];
+
 enum ParsedMask {
     Default,
     Addr(IpAddr),
@@ -89,15 +121,11 @@ impl ParsedRouteGet {
         };
         for raw_token in inner.split(',') {
             let token = raw_token.trim();
-            let valid = !token.is_empty()
-                && token
-                    .bytes()
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
-            if !valid {
+            if !KNOWN_MACOS_ROUTE_FLAGS.contains(&token) {
                 return Err(OsProxyError::route_kind(
                     RouteOperation::Parse,
                     RouteErrorKind::Parse,
-                    format!("malformed route flag token in {value}"),
+                    format!("unknown route flag token in {value}"),
                 ));
             }
             match token {
@@ -134,7 +162,16 @@ fn parse_mask_value(value: &str) -> Result<ParsedMask, OsProxyError> {
     if value.eq_ignore_ascii_case("default") {
         return Ok(ParsedMask::Default);
     }
-    Ok(ParsedMask::Addr(parse_ip_addr_loose(value)?))
+    value
+        .parse::<IpAddr>()
+        .map(ParsedMask::Addr)
+        .map_err(|error| {
+            OsProxyError::route_kind(
+                RouteOperation::Parse,
+                RouteErrorKind::Parse,
+                format!("invalid route mask {value}: {error}"),
+            )
+        })
 }
 
 fn parse_gateway_value(value: &str) -> Result<ParsedGateway, OsProxyError> {

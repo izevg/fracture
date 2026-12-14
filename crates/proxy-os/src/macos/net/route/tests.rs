@@ -1772,6 +1772,78 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_truncated_flags() {
 }
 
 #[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_mask_with_percent_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = sample_bypass_entry();
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+    let malformed =
+        "destination: 10.0.0.0\n       mask: 255.255.0.0%\n  interface: en0\n      flags: <UP,DONE,STATIC>\n";
+
+    let parse_error = parse_route_get_exact(malformed, "10.0.0.0/8".parse().unwrap()).unwrap_err();
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-net", "10.0.0.0/8"], ""),
+        ok_step(ROUTE, &["-n", "get", "-net", "10.0.0.0/8"], malformed),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+    let restore_error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(parse_error.route_error_kind(), Some(RouteErrorKind::Parse));
+    assert_eq!(restore_error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_numeric_flag_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = sample_bypass_entry();
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+    let malformed =
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en1\n      flags: <123>\n";
+
+    let parse_error = parse_route_get_exact(malformed, "10.0.0.0/8".parse().unwrap()).unwrap_err();
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-net", "10.0.0.0/8"], ""),
+        ok_step(ROUTE, &["-n", "get", "-net", "10.0.0.0/8"], malformed),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+    let restore_error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(parse_error.route_error_kind(), Some(RouteErrorKind::Parse));
+    assert_eq!(restore_error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_unknown_closed_flag_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = sample_bypass_entry();
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+    let malformed =
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en1\n      flags: <UP,GATE>\n";
+
+    let parse_error = parse_route_get_exact(malformed, "10.0.0.0/8".parse().unwrap()).unwrap_err();
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-net", "10.0.0.0/8"], ""),
+        ok_step(ROUTE, &["-n", "get", "-net", "10.0.0.0/8"], malformed),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+    let restore_error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(parse_error.route_error_kind(), Some(RouteErrorKind::Parse));
+    assert_eq!(restore_error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
 fn snapshot_restore_clears_file_when_post_delete_ipv6_get_returns_covering_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot.json");
