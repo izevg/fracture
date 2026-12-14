@@ -224,25 +224,29 @@ fn apply_entry<A: TunnelRouteAdapter + ?Sized>(
 
     let last = snapshot.added_routes.len() - 1;
     match adapter.add_route(&entry)? {
-        RouteApplyResult::Added => {}
+        RouteApplyResult::Added => {
+            snapshot.added_routes[last].step = RouteStep::Done;
+            // A save failure here leaves the file at `pending`; the caller rolls the mutation back.
+            persist_progress(path, snapshot)
+        }
         RouteApplyResult::Preexisting => {
-            confirm_preexisting_entry(adapter, &entry, &mut snapshot.added_routes[last])?;
+            confirm_preexisting_entry(adapter, &entry, snapshot, last, path)
         }
     }
-    snapshot.added_routes[last].step = RouteStep::Done;
-    // A save failure here leaves the file at `pending`; the caller rolls the mutation back.
-    persist_progress(path, snapshot)
 }
 
 fn confirm_preexisting_entry<A: TunnelRouteAdapter + ?Sized>(
     adapter: &A,
     entry: &RouteEntry,
-    recorded: &mut RouteEntry,
+    snapshot: &mut TunnelRouteSnapshot,
+    last: usize,
+    path: Option<&Path>,
 ) -> Result<(), OsProxyError> {
-    // Mark unowned BEFORE the fallible confirmation query so rollback can never
-    // delete or retain a competing owner's route if confirmation fails or races.
-    recorded.preexisting = true;
-    recorded.step = RouteStep::Done;
+    // Mark unowned and persist to disk BEFORE the fallible confirmation query so neither
+    // rollback nor crash recovery can ever delete a competing owner's route.
+    snapshot.added_routes[last].preexisting = true;
+    snapshot.added_routes[last].step = RouteStep::Done;
+    persist_progress(path, snapshot)?;
     match adapter.query_route(entry)? {
         Some(found) if entry.matches_existing(&found) => Ok(()),
         Some(found) => Err(route_conflict(entry, &found.describe())),

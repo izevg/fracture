@@ -924,7 +924,10 @@ fn capture_is_empty_without_dns_servers() {
     let mut plan = sample_plan();
     plan.managed_services = vec!["Wi-Fi".into()];
     plan.dns_servers = vec![];
-    assert_eq!(adapter.capture_dns(&plan).unwrap(), DnsSnapshot::Empty);
+
+    let captured = adapter.capture_dns(&plan).unwrap();
+
+    assert_eq!(captured, DnsSnapshot::Empty);
     assert!(runner.calls().is_empty());
 }
 
@@ -945,7 +948,10 @@ fn capture_is_empty_when_all_services_gone() {
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let mut plan = sample_plan();
     plan.managed_services = vec!["Ghost".into(), "Phantom".into()];
-    assert_eq!(adapter.capture_dns(&plan).unwrap(), DnsSnapshot::Empty);
+
+    let captured = adapter.capture_dns(&plan).unwrap();
+
+    assert_eq!(captured, DnsSnapshot::Empty);
     assert_eq!(runner.remaining(), 0);
 }
 
@@ -1481,7 +1487,7 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_wrong_family_mask() {
         ok_step(
             ROUTE,
             &["-n", "get", "-net", "10.0.0.0/8"],
-            "destination: 10.0.0.0\n       mask: ffff::\n  interface: en0\n",
+            "destination: 10.0.0.0\n       mask: ffff::\n    gateway: 192.168.1.1\n  interface: en0\n",
         ),
     ]);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1492,6 +1498,228 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_wrong_family_mask() {
     assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
     assert_eq!(remaining.added_routes, vec![entry]);
     assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_truncates_ipv4_network_to_destination_only()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = sample_bypass_entry();
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-net", "10.0.0.0/8"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-net", "10.0.0.0/8"],
+            "destination: 10.0.0.0\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_truncates_ipv6_network_to_destination_only()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = RouteEntry {
+        destination: "2001:db8::/32".parse().unwrap(),
+        gateway: Some("fe80::1".parse().unwrap()),
+        interface: Some("en0".into()),
+        metric: None,
+        preexisting: false,
+        blackhole: false,
+        step: RouteStep::Done,
+    };
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(
+            ROUTE,
+            &["-n", "delete", "-inet6", "-net", "2001:db8::/32"],
+            "",
+        ),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "-net", "2001:db8::/32"],
+            "destination: 2001:db8::\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_wrong_family_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let mut entry = sample_host_entry();
+    entry.step = RouteStep::Done;
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-host", "203.0.113.5"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-host", "203.0.113.5"],
+            "destination: 203.0.113.5\n    gateway: 2001:db8::1\n  interface: en0\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_invalid_link_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = RouteEntry {
+        destination: "0.0.0.0/1".parse().unwrap(),
+        gateway: None,
+        interface: Some("utun10".into()),
+        metric: Some(0),
+        preexisting: false,
+        blackhole: false,
+        step: RouteStep::Done,
+    };
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-net", "0.0.0.0/1"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-net", "0.0.0.0/1"],
+            "destination: 0.0.0.0\n       mask: 128.0.0.0\n    gateway: link#abc\n  interface: utun10\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn route_get_exact_accepts_scoped_ipv6_gateway() {
+    let host = "destination: 2001:db8::5\n    gateway: fe80::1%en0\n  interface: en0\n";
+    let found = parse_route_get_exact(host, "2001:db8::5/128".parse().unwrap())
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(found.gateway, Some("fe80::1".parse().unwrap()));
+    assert_eq!(found.interface.as_deref(), Some("en0"));
+}
+
+#[test]
+fn snapshot_restore_clears_file_when_post_delete_ipv6_get_returns_covering_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = RouteEntry {
+        destination: "2001:db8::/32".parse().unwrap(),
+        gateway: Some("fe80::1".parse().unwrap()),
+        interface: Some("en0".into()),
+        metric: None,
+        preexisting: false,
+        blackhole: false,
+        step: RouteStep::Done,
+    };
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry)).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(
+            ROUTE,
+            &["-n", "delete", "-inet6", "-net", "2001:db8::/32"],
+            "",
+        ),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "-net", "2001:db8::/32"],
+            DEFAULT_V6_SCOPED,
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let result = restore_tunnel_snapshot_file(&adapter, &path);
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!path.exists());
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn apply_eexist_interrupted_during_confirmation_recovers_only_earlier_owned_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let mut apply_steps = vec![
+        ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
+        err_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "default"],
+            no_v6_default_err(),
+        ),
+    ];
+    apply_steps.extend(host_add_steps(ROUTE_HOST_203_EN0));
+    apply_steps.extend(vec![
+        absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"]),
+        ok_streams(
+            ROUTE,
+            &["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun10"],
+            "",
+            "route: writing to routing socket: File exists\n",
+        ),
+        // Script ends before confirmation `route -n get -net 0.0.0.0/1`, simulating
+        // process interruption right at the confirmation boundary.
+    ]);
+    let apply_runner = ScriptedRunner::new(apply_steps);
+    let apply_adapter = MacOsTunnelRouteAdapter::with_runner(apply_runner);
+    let plan = minimal_v4_plan(vec![], vec![]);
+
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = apply_tunnel_routes(&apply_adapter, &plan, &path);
+    }));
+    let persisted = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    // Startup recovery must unwind ONLY the earlier owned host route and NEVER touch 0.0.0.0/1.
+    let recovery_steps = host_delete_steps().to_vec();
+    let expected_recovery_calls = step_commands(&recovery_steps);
+    let recovery_runner = ScriptedRunner::new(recovery_steps);
+    let recovery_adapter = MacOsTunnelRouteAdapter::with_runner(recovery_runner.clone());
+    let recovery = restore_tunnel_snapshot_file(&recovery_adapter, &path);
+
+    assert!(interrupted.is_err());
+    assert_eq!(persisted.added_routes.len(), 2);
+    assert!(!persisted.added_routes[0].preexisting);
+    assert_eq!(persisted.added_routes[0].step, RouteStep::Done);
+    assert!(persisted.added_routes[1].preexisting);
+    assert_eq!(persisted.added_routes[1].step, RouteStep::Done);
+    assert!(recovery.is_ok(), "{recovery:?}");
+    assert!(!path.exists());
+    assert_eq!(recovery_runner.calls(), expected_recovery_calls);
+    assert_eq!(recovery_runner.remaining(), 0);
 }
 
 #[test]

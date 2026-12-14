@@ -32,11 +32,25 @@ enum ParsedMask {
     Addr(IpAddr),
 }
 
+enum ParsedGateway {
+    Ip(IpAddr),
+    Link,
+}
+
+impl ParsedGateway {
+    fn ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::Ip(addr) => Some(*addr),
+            Self::Link => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ParsedRouteGet {
     destination: Option<IpAddr>,
     mask: Option<ParsedMask>,
-    gateway: Option<IpAddr>,
+    gateway: Option<ParsedGateway>,
     interface: Option<String>,
     blackhole: bool,
 }
@@ -50,7 +64,7 @@ impl ParsedRouteGet {
         match key.trim() {
             "destination" => self.destination = Some(parse_destination_value(value, wanted)?),
             "mask" => self.mask = Some(parse_mask_value(value)?),
-            "gateway" => self.gateway = parse_gateway_value(value)?,
+            "gateway" => self.gateway = Some(parse_gateway_value(value)?),
             "interface" => self.interface = (!value.is_empty()).then(|| value.to_string()),
             "flags" => {
                 let flags = value.to_ascii_uppercase();
@@ -79,7 +93,7 @@ fn parse_mask_value(value: &str) -> Result<ParsedMask, OsProxyError> {
     Ok(ParsedMask::Addr(parse_ip_addr_loose(value)?))
 }
 
-fn parse_gateway_value(value: &str) -> Result<Option<IpAddr>, OsProxyError> {
+fn parse_gateway_value(value: &str) -> Result<ParsedGateway, OsProxyError> {
     if value.is_empty() {
         return Err(OsProxyError::route_kind(
             RouteOperation::Parse,
@@ -87,11 +101,49 @@ fn parse_gateway_value(value: &str) -> Result<Option<IpAddr>, OsProxyError> {
             "empty route gateway",
         ));
     }
-    // Interface-only routes on macOS report a link-layer token (`link#N`).
-    if value.starts_with("link#") {
-        return Ok(None);
+    // Interface-only routes on macOS report a numeric link-layer token (`link#<u32>`).
+    if let Some(index) = value.strip_prefix("link#") {
+        let valid_index = !index.is_empty()
+            && index.bytes().all(|b| b.is_ascii_digit())
+            && index.parse::<u32>().is_ok();
+        if valid_index {
+            return Ok(ParsedGateway::Link);
+        }
+        return Err(OsProxyError::route_kind(
+            RouteOperation::Parse,
+            RouteErrorKind::Parse,
+            format!("invalid link gateway {value}"),
+        ));
     }
-    parse_ip_addr_loose(value).map(Some)
+    parse_ip_addr_loose(value).map(ParsedGateway::Ip)
+}
+
+fn validate_route_identity(
+    destination: IpAddr,
+    parsed: &ParsedRouteGet,
+    wanted: ipnet::IpNet,
+) -> Result<(), OsProxyError> {
+    if let Some(gateway) = parsed.gateway.as_ref().and_then(ParsedGateway::ip) {
+        if gateway.is_ipv4() != destination.is_ipv4() {
+            return Err(OsProxyError::route_kind(
+                RouteOperation::Parse,
+                RouteErrorKind::Parse,
+                format!("route gateway {gateway} does not match destination family {destination}"),
+            ));
+        }
+    }
+    // Every complete macOS `route -n get` record names a target: blackhole/reject flags or
+    // an interface paired with a valid gateway/link token. Validate identity BEFORE prefix
+    // comparison so truncated network lookups never masquerade as /32 or /128 misses.
+    let complete = parsed.blackhole || (parsed.interface.is_some() && parsed.gateway.is_some());
+    if !complete {
+        return Err(OsProxyError::route_kind(
+            RouteOperation::Parse,
+            RouteErrorKind::Parse,
+            format!("indeterminate route get output for {wanted}: incomplete route identity"),
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_prefix(destination: IpAddr, mask: Option<ParsedMask>) -> Result<u8, OsProxyError> {
@@ -140,19 +192,13 @@ pub fn parse_route_get_exact_streams(
             format!("indeterminate route get output for {wanted}: missing destination"),
         ));
     };
+    validate_route_identity(destination, &parsed, wanted)?;
     let prefix = resolve_prefix(destination, parsed.mask)?;
     if destination != wanted.addr() || prefix != wanted.prefix_len() {
         return Ok(None);
     }
-    if !parsed.blackhole && parsed.gateway.is_none() && parsed.interface.is_none() {
-        return Err(OsProxyError::route_kind(
-            RouteOperation::Parse,
-            RouteErrorKind::Parse,
-            format!("indeterminate route get output for {wanted}: missing gateway and interface"),
-        ));
-    }
     Ok(Some(ExistingRoute {
-        gateway: parsed.gateway,
+        gateway: parsed.gateway.as_ref().and_then(ParsedGateway::ip),
         interface: parsed.interface,
         blackhole: parsed.blackhole,
     }))
