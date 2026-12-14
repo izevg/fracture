@@ -53,13 +53,13 @@ const ROUTE_HOST_203_CONFLICT: &str =
 const ROUTE_BYPASS_10_EN0: &str =
     "destination: 10.0.0.0\n       mask: 255.0.0.0\n    gateway: 192.168.1.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
 const ROUTE_V4_LOWER_UTUN10: &str =
-    "destination: 0.0.0.0\n       mask: 128.0.0.0\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    "destination: 0.0.0.0\n       mask: 128.0.0.0\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
 const ROUTE_V4_UPPER_UTUN10: &str =
-    "destination: 128.0.0.0\n       mask: 128.0.0.0\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    "destination: 128.0.0.0\n       mask: 128.0.0.0\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
 const ROUTE_V6_LOWER_UTUN10: &str =
-    "destination: ::\n       mask: 8000::\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    "destination: ::\n       mask: 8000::\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
 const ROUTE_V6_UPPER_UTUN10: &str =
-    "destination: 8000::\n       mask: 8000::\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    "destination: 8000::\n       mask: 8000::\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
 const ROUTE_V6_LOWER_REJECT: &str =
     "destination: ::\n       mask: 8000::\n    gateway: ::1\n  interface: lo0\n      flags: <UP,GATEWAY,REJECT,DONE,STATIC>\n";
 const ROUTE_V6_UPPER_REJECT: &str =
@@ -468,13 +468,40 @@ fn route_get_exact_matches_same_prefix() {
 
 #[test]
 fn route_get_exact_accepts_link_layer_gateway_for_interface_only_route() {
-    let found = parse_route_get_exact(ROUTE_V4_LOWER_UTUN10, "0.0.0.0/1".parse().unwrap())
+    let linked = "destination: 0.0.0.0\n       mask: 128.0.0.0\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    let found = parse_route_get_exact(linked, "0.0.0.0/1".parse().unwrap())
         .unwrap()
         .unwrap();
 
     assert_eq!(found.gateway, None);
     assert_eq!(found.interface.as_deref(), Some("utun10"));
     assert!(!found.blackhole);
+}
+
+#[test]
+fn route_get_exact_accepts_direct_interface_routes_without_gateway_line() {
+    let v4 = parse_route_get_exact(ROUTE_V4_LOWER_UTUN10, "0.0.0.0/1".parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let v6 = parse_route_get_exact(ROUTE_V6_LOWER_UTUN10, "::/1".parse().unwrap())
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(v4.gateway, None);
+    assert_eq!(v4.interface.as_deref(), Some("utun10"));
+    assert!(!v4.blackhole);
+    assert_eq!(v6.gateway, None);
+    assert_eq!(v6.interface.as_deref(), Some("utun10"));
+    assert!(!v6.blackhole);
+}
+
+#[test]
+fn route_get_exact_rejects_gateway_flag_without_gateway_line() {
+    let truncated =
+        "destination: 203.0.113.5\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
+    let error = parse_route_get_exact(truncated, "203.0.113.5/32".parse().unwrap()).unwrap_err();
+
+    assert_eq!(error.route_error_kind(), Some(RouteErrorKind::Parse));
 }
 
 #[test]
@@ -2170,4 +2197,204 @@ fn apply_retains_dns_snapshot_when_second_service_set_and_dns_restore_both_fail(
     );
     assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_verifies_direct_ipv4_and_ipv6_split_routes_without_gateway_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let v4_entry = RouteEntry {
+        destination: "0.0.0.0/1".parse().unwrap(),
+        gateway: None,
+        interface: Some("utun10".into()),
+        metric: Some(0),
+        preexisting: false,
+        blackhole: false,
+        step: RouteStep::Done,
+    };
+    let v6_entry = RouteEntry {
+        destination: "::/1".parse().unwrap(),
+        gateway: None,
+        interface: Some("utun10".into()),
+        metric: Some(0),
+        preexisting: false,
+        blackhole: false,
+        step: RouteStep::Done,
+    };
+    save_tunnel_snapshot(
+        &path,
+        &TunnelRouteSnapshot {
+            version: TUNNEL_SNAPSHOT_VERSION,
+            physical: sample_physical(),
+            added_routes: vec![v4_entry.clone(), v6_entry.clone()],
+            dns: DnsSnapshot::Empty,
+            created_at_ms: 0,
+            state: TunnelSnapshotState::Applied,
+            plan: None,
+        },
+    )
+    .unwrap();
+
+    // First restore attempt: both direct routes silently remain present (no gateway: line).
+    let fail_runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-inet6", "-net", "::/1"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "-net", "::/1"],
+            ROUTE_V6_LOWER_UTUN10,
+        ),
+        ok_step(ROUTE, &["-n", "delete", "-net", "0.0.0.0/1"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-net", "0.0.0.0/1"],
+            ROUTE_V4_LOWER_UTUN10,
+        ),
+    ]);
+    let fail_adapter = MacOsTunnelRouteAdapter::with_runner(fail_runner.clone());
+    let first_error = restore_tunnel_snapshot_file(&fail_adapter, &path).unwrap_err();
+    let retained = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    // Second restore attempt: both deletes succeed and post-delete get returns stderr not-in-table.
+    let retry_runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-inet6", "-net", "::/1"], ""),
+        absent_split_get(&["-n", "get", "-inet6", "-net", "::/1"]),
+        ok_step(ROUTE, &["-n", "delete", "-net", "0.0.0.0/1"], ""),
+        absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"]),
+    ]);
+    let retry_adapter = MacOsTunnelRouteAdapter::with_runner(retry_runner.clone());
+    let retry_result = restore_tunnel_snapshot_file(&retry_adapter, &path);
+
+    assert_eq!(
+        first_error.leftover(),
+        Some(&[v4_entry.clone(), v6_entry.clone()][..])
+    );
+    assert_eq!(retained.added_routes, vec![v4_entry, v6_entry]);
+    assert!(retry_result.is_ok(), "{retry_result:?}");
+    assert!(!path.exists());
+    assert_eq!(fail_runner.remaining(), 0);
+    assert_eq!(retry_runner.remaining(), 0);
+}
+
+#[test]
+fn apply_eexist_persist_failure_and_host_delete_failure_reinstates_only_owned_host_for_restart() {
+    type ActionStep = (
+        OsCommand,
+        Box<dyn FnOnce() -> Result<CommandOutput, OsProxyError> + Send>,
+    );
+    struct ActionRunner {
+        calls: Mutex<Vec<OsCommand>>,
+        steps: Mutex<VecDeque<ActionStep>>,
+    }
+    impl CommandRunner for ActionRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, OsProxyError> {
+            self.run_with_stderr(program, args).map(|o| o.stdout)
+        }
+        fn run_with_stderr(
+            &self,
+            program: &str,
+            args: &[&str],
+        ) -> Result<CommandOutput, OsProxyError> {
+            let actual = OsCommand::new(program, args.iter().copied());
+            self.calls.lock().unwrap().push(actual.clone());
+            let (expected, action) = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected extra command: {actual:?}"));
+            assert_eq!(actual, expected, "unexpected command");
+            action()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let tmp_path = path.with_extension("json.tmp");
+    let pre_path = path.with_extension("json.pre");
+    let obstruct_tmp = tmp_path.clone();
+
+    let mut steps: Vec<ActionStep> = vec![
+        ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
+        err_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "default"],
+            no_v6_default_err(),
+        ),
+    ]
+    .into_iter()
+    .chain(host_add_steps(ROUTE_HOST_203_EN0))
+    .chain([absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"])])
+    .map(|(cmd, res)| -> ActionStep { (cmd, Box::new(move || res)) })
+    .collect();
+    steps.push((
+        OsCommand::new(
+            ROUTE,
+            ["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun10"],
+        ),
+        Box::new(move || {
+            std::fs::create_dir(&obstruct_tmp).unwrap();
+            Ok(CommandOutput {
+                stdout: String::new(),
+                stderr: "route: writing to routing socket: File exists\n".into(),
+            })
+        }),
+    ));
+    steps.push((
+        OsCommand::new(ROUTE, ["-n", "delete", "-host", "203.0.113.5"]),
+        Box::new(|| {
+            Err(OsProxyError::OperationFailed(
+                "injected host delete failure".into(),
+            ))
+        }),
+    ));
+    let expected_apply_calls: Vec<OsCommand> = steps.iter().map(|(cmd, _)| cmd.clone()).collect();
+    let apply_runner = Arc::new(ActionRunner {
+        calls: Mutex::new(Vec::new()),
+        steps: Mutex::new(steps.into()),
+    });
+    let apply_adapter = MacOsTunnelRouteAdapter::with_runner(apply_runner.clone());
+    let plan = minimal_v4_plan(vec![], vec![]);
+
+    let apply_error = apply_tunnel_routes(&apply_adapter, &plan, &path).unwrap_err();
+    let persisted = load_tunnel_snapshot(&path).unwrap().unwrap();
+    let checkpoint_exists = pre_path.exists();
+
+    std::fs::remove_dir(&tmp_path).unwrap();
+    let recovery_steps = host_delete_steps().to_vec();
+    let expected_recovery_calls = step_commands(&recovery_steps);
+    let recovery_runner = ScriptedRunner::new(recovery_steps);
+    let recovery_adapter = MacOsTunnelRouteAdapter::with_runner(recovery_runner.clone());
+    let recovery = restore_tunnel_snapshot_file(&recovery_adapter, &path);
+
+    assert!(
+        matches!(apply_error, OsProxyError::RouteLeftover { .. }),
+        "{apply_error:?}"
+    );
+    assert!(
+        apply_error
+            .to_string()
+            .contains("injected host delete failure"),
+        "{apply_error}"
+    );
+    assert!(
+        apply_error.to_string().contains("leftover snapshot save"),
+        "{apply_error}"
+    );
+    assert_eq!(persisted.added_routes.len(), 1);
+    assert_eq!(
+        persisted.added_routes[0].destination,
+        "203.0.113.5/32".parse().unwrap()
+    );
+    assert!(!persisted.added_routes[0].preexisting);
+    assert_eq!(persisted.added_routes[0].step, RouteStep::Done);
+    assert!(!checkpoint_exists);
+    assert_eq!(
+        apply_runner.calls.lock().unwrap().clone(),
+        expected_apply_calls
+    );
+    assert_eq!(apply_runner.steps.lock().unwrap().len(), 0);
+    assert!(recovery.is_ok(), "{recovery:?}");
+    assert!(!path.exists());
+    assert_eq!(recovery_runner.calls(), expected_recovery_calls);
+    assert_eq!(recovery_runner.remaining(), 0);
 }

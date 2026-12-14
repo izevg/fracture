@@ -83,7 +83,11 @@ fn write_snapshot_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), Os
     fs::rename(tmp, path).map_err(persist_err)
 }
 
-pub fn clear_tunnel_snapshot(path: &Path) -> Result<(), OsProxyError> {
+fn checkpoint_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension("json.pre")
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), OsProxyError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -93,6 +97,50 @@ pub fn clear_tunnel_snapshot(path: &Path) -> Result<(), OsProxyError> {
             format!("failed to remove {}: {error}", path.display()),
         )),
     }
+}
+
+fn save_pre_add_checkpoint(path: Option<&Path>) -> Result<(), OsProxyError> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let checkpoint = checkpoint_path(path);
+    fs::copy(path, &checkpoint).map_err(|error| {
+        OsProxyError::route_kind(
+            RouteOperation::Persist,
+            RouteErrorKind::Persist,
+            format!("failed to checkpoint {}: {error}", checkpoint.display()),
+        )
+    })?;
+    Ok(())
+}
+
+fn reinstate_pre_add_checkpoint(path: Option<&Path>) -> Result<(), OsProxyError> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let checkpoint = checkpoint_path(path);
+    fs::rename(&checkpoint, path).map_err(|error| {
+        OsProxyError::route_kind(
+            RouteOperation::Persist,
+            RouteErrorKind::Persist,
+            format!(
+                "failed to reinstate pre-add checkpoint {}: {error}",
+                checkpoint.display()
+            ),
+        )
+    })
+}
+
+fn clear_pre_add_checkpoint(path: Option<&Path>) -> Result<(), OsProxyError> {
+    match path {
+        Some(path) => remove_file_if_exists(&checkpoint_path(path)),
+        None => Ok(()),
+    }
+}
+
+pub fn clear_tunnel_snapshot(path: &Path) -> Result<(), OsProxyError> {
+    remove_file_if_exists(path)?;
+    remove_file_if_exists(&checkpoint_path(path))
 }
 
 pub fn restore_tunnel_snapshot_file(
@@ -213,12 +261,14 @@ fn apply_entry<A: TunnelRouteAdapter + ?Sized>(
         return persist_progress(path, snapshot);
     }
 
+    save_pre_add_checkpoint(path)?;
     entry.preexisting = false;
     entry.step = RouteStep::Pending;
     snapshot.added_routes.push(entry.clone());
     if let Err(error) = persist_progress(path, snapshot) {
-        // Nothing mutated yet: drop the step so rollback does not touch the OS.
+        // Nothing mutated yet: drop the step and checkpoint so rollback does not touch the OS.
         snapshot.added_routes.pop();
+        let _ = clear_pre_add_checkpoint(path);
         return Err(error);
     }
 
@@ -227,7 +277,8 @@ fn apply_entry<A: TunnelRouteAdapter + ?Sized>(
         RouteApplyResult::Added => {
             snapshot.added_routes[last].step = RouteStep::Done;
             // A save failure here leaves the file at `pending`; the caller rolls the mutation back.
-            persist_progress(path, snapshot)
+            persist_progress(path, snapshot)?;
+            clear_pre_add_checkpoint(path)
         }
         RouteApplyResult::Preexisting => {
             confirm_preexisting_entry(adapter, &entry, snapshot, last, path)
@@ -243,10 +294,22 @@ fn confirm_preexisting_entry<A: TunnelRouteAdapter + ?Sized>(
     path: Option<&Path>,
 ) -> Result<(), OsProxyError> {
     // Mark unowned and persist to disk BEFORE the fallible confirmation query so neither
-    // rollback nor crash recovery can ever delete a competing owner's route.
+    // rollback nor crash recovery can ever delete a competing owner's route. If persisting
+    // fails (e.g. `.json.tmp` obstructed), atomically reinstate the pre-add checkpoint so
+    // disk never retains the competitor as Pending + preexisting=false.
     snapshot.added_routes[last].preexisting = true;
     snapshot.added_routes[last].step = RouteStep::Done;
-    persist_progress(path, snapshot)?;
+    if let Err(persist_error) = persist_progress(path, snapshot) {
+        if let Err(reinstate_error) = reinstate_pre_add_checkpoint(path) {
+            return Err(OsProxyError::route_kind(
+                RouteOperation::Persist,
+                RouteErrorKind::Persist,
+                format!("{persist_error}; {reinstate_error}"),
+            ));
+        }
+        return Err(persist_error);
+    }
+    clear_pre_add_checkpoint(path)?;
     match adapter.query_route(entry)? {
         Some(found) if entry.matches_existing(&found) => Ok(()),
         Some(found) => Err(route_conflict(entry, &found.describe())),
@@ -277,10 +340,16 @@ fn abort_apply<A: TunnelRouteAdapter + ?Sized>(
     dns_touched: bool,
     cause: OsProxyError,
 ) -> OsProxyError {
-    let outcome = unwind(adapter, &snapshot, dns_touched);
+    let mut outcome = unwind(adapter, &snapshot, dns_touched);
     if outcome.is_clean() {
         if let Some(path) = path {
-            let _ = clear_tunnel_snapshot(path);
+            if let Err(clear_error) = clear_tunnel_snapshot(path) {
+                return OsProxyError::route_kind(
+                    RouteOperation::Persist,
+                    RouteErrorKind::Persist,
+                    format!("{cause}; snapshot cleanup failed: {clear_error}"),
+                );
+            }
         }
         return cause;
     }
@@ -289,7 +358,12 @@ fn abort_apply<A: TunnelRouteAdapter + ?Sized>(
     if !outcome.dns_failed {
         snapshot.dns = DnsSnapshot::Empty;
     }
-    let _ = persist_progress(path, &snapshot);
+    if let Err(persist_error) = persist_progress(path, &snapshot) {
+        outcome
+            .errors
+            .push(format!("leftover snapshot save: {persist_error}"));
+    }
+    let _ = clear_pre_add_checkpoint(path);
     OsProxyError::RouteLeftover {
         cause: format!("{cause}; rollback: {}", outcome.errors.join("; ")),
         leftover: outcome.leftover,

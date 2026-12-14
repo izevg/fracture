@@ -52,6 +52,8 @@ struct ParsedRouteGet {
     mask: Option<ParsedMask>,
     gateway: Option<ParsedGateway>,
     interface: Option<String>,
+    flags_seen: bool,
+    has_gateway_flag: bool,
     blackhole: bool,
 }
 
@@ -66,13 +68,31 @@ impl ParsedRouteGet {
             "mask" => self.mask = Some(parse_mask_value(value)?),
             "gateway" => self.gateway = Some(parse_gateway_value(value)?),
             "interface" => self.interface = (!value.is_empty()).then(|| value.to_string()),
-            "flags" => {
-                let flags = value.to_ascii_uppercase();
-                self.blackhole = flags.contains("BLACKHOLE") || flags.contains("REJECT");
-            }
+            "flags" => self.apply_flags(value),
             _ => {}
         }
         Ok(())
+    }
+
+    fn apply_flags(&mut self, value: &str) {
+        let upper = value.to_ascii_uppercase();
+        let inner = upper.trim_matches(|ch| ch == '<' || ch == '>');
+        if inner.is_empty() {
+            return;
+        }
+        self.flags_seen = true;
+        self.has_gateway_flag = inner.split(',').any(|flag| flag.trim() == "GATEWAY");
+        self.blackhole = inner
+            .split(',')
+            .any(|flag| matches!(flag.trim(), "BLACKHOLE" | "REJECT"));
+    }
+
+    fn has_complete_identity(&self) -> bool {
+        let direct_interface_route =
+            self.interface.is_some() && self.flags_seen && !self.has_gateway_flag;
+        self.blackhole
+            || (self.interface.is_some() && self.gateway.is_some())
+            || direct_interface_route
     }
 }
 
@@ -132,11 +152,18 @@ fn validate_route_identity(
             ));
         }
     }
-    // Every complete macOS `route -n get` record names a target: blackhole/reject flags or
-    // an interface paired with a valid gateway/link token. Validate identity BEFORE prefix
+    if parsed.has_gateway_flag && parsed.gateway.is_none() {
+        return Err(OsProxyError::route_kind(
+            RouteOperation::Parse,
+            RouteErrorKind::Parse,
+            format!("indeterminate route get output for {wanted}: GATEWAY flag without gateway"),
+        ));
+    }
+    // Every complete macOS `route -n get` record names a target: blackhole/reject flags,
+    // an interface paired with a valid gateway/link token, or a direct `-interface` record
+    // carrying an interface and valid flags without `GATEWAY`. Validate BEFORE prefix
     // comparison so truncated network lookups never masquerade as /32 or /128 misses.
-    let complete = parsed.blackhole || (parsed.interface.is_some() && parsed.gateway.is_some());
-    if !complete {
+    if !parsed.has_complete_identity() {
         return Err(OsProxyError::route_kind(
             RouteOperation::Parse,
             RouteErrorKind::Parse,
