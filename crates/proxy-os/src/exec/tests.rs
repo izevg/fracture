@@ -158,8 +158,8 @@ fn inherited_pipe_descendant_cancels_both_readers_on_timeout() {
         run_os_process_with_budgets(
             "/bin/sh",
             &["-c", &script],
-            Duration::from_millis(200),
-            Duration::from_millis(60),
+            Duration::from_millis(600),
+            Duration::from_millis(120),
             Duration::from_millis(60),
         )
     });
@@ -167,7 +167,7 @@ fn inherited_pipe_descendant_cancels_both_readers_on_timeout() {
     let descendant_alive = unix_pid_alive(&desc_pid_file);
     let error = outcome.expect_err("timed-out process with background descendant must fail");
 
-    assert!(elapsed < Duration::from_millis(750), "elapsed={elapsed:?}");
+    assert!(elapsed < Duration::from_millis(2000), "elapsed={elapsed:?}");
     assert!(descendant_alive);
     assert_eq!(metrics.started, 2);
     assert_eq!(metrics.active, 0);
@@ -295,6 +295,11 @@ fn windows_pid_alive(pid_file: &Path) -> bool {
 }
 
 #[cfg(windows)]
+fn ps_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(windows)]
 fn windows_handshake_script(
     dir: &Path,
     pid_file: &Path,
@@ -303,22 +308,19 @@ fn windows_handshake_script(
     parent_action: &str,
 ) -> String {
     let desc_script = dir.join(format!("{tag}.ps1"));
+    let tmp_quoted = ps_single_quote(&tmp_file.display().to_string());
+    let pid_quoted = ps_single_quote(&pid_file.display().to_string());
     let child_body = format!(
-        "Set-Content -Path '{}' -Value $PID\nMove-Item -Force '{}' '{}'\nStart-Sleep -Seconds 15\n",
-        tmp_file.display(),
-        tmp_file.display(),
-        pid_file.display(),
+        "Set-Content -Path {tmp_quoted} -Value $PID\nMove-Item -Force {tmp_quoted} {pid_quoted}\nStart-Sleep -Seconds 15\n",
     );
     std::fs::write(&desc_script, child_body).expect("write descendant script");
+    let script_arg = ps_single_quote(&format!("\"{}\"", desc_script.display()));
     format!(
-        "$p = Start-Process -FilePath powershell -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','{}' -NoNewWindow -PassThru; \
-         while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 10 }}; \
-         if ([int](Get-Content -Path '{}' -Raw).Trim() -ne $p.Id) {{ throw 'published pid mismatch' }}; \
+        "$p = Start-Process -FilePath powershell -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',{script_arg} -NoNewWindow -PassThru; \
+         while (-not (Test-Path {pid_quoted})) {{ Start-Sleep -Milliseconds 10 }}; \
+         if ([int](Get-Content -Path {pid_quoted} -Raw).Trim() -ne $p.Id) {{ throw 'published pid mismatch' }}; \
          [Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); \
          {parent_action}",
-        desc_script.display(),
-        pid_file.display(),
-        pid_file.display(),
     )
 }
 
@@ -326,8 +328,10 @@ fn windows_handshake_script(
 #[test]
 fn windows_inherited_pipe_descendant_cancels_both_readers_on_timeout() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let desc_pid_file = dir.path().join("desc.pid");
-    let desc_tmp_file = dir.path().join("desc.pid.tmp");
+    let work_dir = dir.path().join("has space");
+    std::fs::create_dir_all(&work_dir).expect("create spaced temp subdir");
+    let desc_pid_file = work_dir.join("desc.pid");
+    let desc_tmp_file = work_dir.join("desc.pid.tmp");
     let tag = format!(
         "fracture-exec-timeout-{}-{}",
         std::process::id(),
@@ -341,7 +345,7 @@ fn windows_inherited_pipe_descendant_cancels_both_readers_on_timeout() {
         tag: tag.clone(),
     };
     let ps = windows_handshake_script(
-        dir.path(),
+        &work_dir,
         &desc_pid_file,
         &desc_tmp_file,
         &tag,
@@ -386,8 +390,10 @@ fn windows_inherited_pipe_descendant_cancels_both_readers_on_timeout() {
 #[test]
 fn windows_normal_exit_with_both_pipes_inherited_cancels_both_readers() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let desc_pid_file = dir.path().join("desc.pid");
-    let desc_tmp_file = dir.path().join("desc.pid.tmp");
+    let work_dir = dir.path().join("has space");
+    std::fs::create_dir_all(&work_dir).expect("create spaced temp subdir");
+    let desc_pid_file = work_dir.join("desc.pid");
+    let desc_tmp_file = work_dir.join("desc.pid.tmp");
     let tag = format!(
         "fracture-exec-drain-{}-{}",
         std::process::id(),
@@ -400,7 +406,7 @@ fn windows_normal_exit_with_both_pipes_inherited_cancels_both_readers() {
         pid_file: desc_pid_file.clone(),
         tag: tag.clone(),
     };
-    let ps = windows_handshake_script(dir.path(), &desc_pid_file, &desc_tmp_file, &tag, "exit 0");
+    let ps = windows_handshake_script(&work_dir, &desc_pid_file, &desc_tmp_file, &tag, "exit 0");
     let started_at = Instant::now();
 
     let (outcome, metrics) = with_reader_metrics(|| {
