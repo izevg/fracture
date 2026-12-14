@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(attempts, 4);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn busy_retry_times_out_when_pipe_stays_busy() {
         let mut attempts = 0usize;
         let err = open_with_busy_retry(
@@ -407,17 +407,13 @@ mod tests {
         assert_eq!(attempts, 1);
     }
 
-    #[tokio::test]
-    async fn concurrent_clients_exceeding_backlog_connect_without_pipe_busy() {
-        const CLIENTS: usize = PIPE_BACKLOG * 4;
-        let pipe = format!(
-            r"\\.\pipe\Fracture-concurrent-backlog-{}",
-            std::process::id()
-        );
-        let listener = PlatformListener::bind(&pipe).expect("bind pipe pool");
-
+    async fn run_concurrent_echo_workload(
+        pipe: String,
+        listener: PlatformListener,
+        clients: usize,
+    ) -> Vec<(u8, u8)> {
         let server = tokio::spawn(async move {
-            for _ in 0..CLIENTS {
+            for _ in 0..clients {
                 let mut stream = listener.accept().await.expect("accept client");
                 tokio::spawn(async move {
                     let mut byte = [0u8; 1];
@@ -427,31 +423,47 @@ mod tests {
             }
         });
 
-        let run = async {
-            let mut handles = Vec::with_capacity(CLIENTS);
-            for i in 0..CLIENTS {
-                let endpoint = pipe.clone();
-                handles.push(tokio::spawn(async move {
-                    let mut client = PlatformStream::connect(&endpoint)
-                        .await
-                        .expect("client connect must not fail with ERROR_PIPE_BUSY");
-                    let token = [i as u8];
-                    client.write_all(&token).await.expect("write token");
-                    let mut reply = [0u8; 1];
-                    client.read_exact(&mut reply).await.expect("read reply");
-                    assert_eq!(reply, token);
-                }));
-            }
+        let mut handles = Vec::with_capacity(clients);
+        for i in 0..clients {
+            let endpoint = pipe.clone();
+            handles.push(tokio::spawn(async move {
+                let mut client = PlatformStream::connect(&endpoint)
+                    .await
+                    .expect("client connect must not fail with ERROR_PIPE_BUSY");
+                let token = [i as u8];
+                client.write_all(&token).await.expect("write token");
+                let mut reply = [0u8; 1];
+                client.read_exact(&mut reply).await.expect("read reply");
+                (token[0], reply[0])
+            }));
+        }
 
-            for handle in handles {
-                handle.await.expect("client task");
-            }
-            server.await.expect("server task");
-        };
+        let mut pairs = Vec::with_capacity(clients);
+        for handle in handles {
+            pairs.push(handle.await.expect("client task"));
+        }
+        server.await.expect("server task");
+        pairs
+    }
 
-        tokio::time::timeout(Duration::from_secs(10), run)
-            .await
-            .expect("concurrent pipe clients must complete within 10s");
+    #[tokio::test]
+    async fn concurrent_clients_exceeding_backlog_connect_without_pipe_busy() {
+        const CLIENTS: usize = PIPE_BACKLOG * 4;
+        let pipe = format!(
+            r"\\.\pipe\Fracture-concurrent-backlog-{}",
+            std::process::id()
+        );
+        let listener = PlatformListener::bind(&pipe).expect("bind pipe pool");
+
+        let pairs = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_concurrent_echo_workload(pipe, listener, CLIENTS),
+        )
+        .await
+        .expect("concurrent pipe clients must complete within 10s");
+
+        let expected: Vec<(u8, u8)> = (0..CLIENTS as u8).map(|token| (token, token)).collect();
+        assert_eq!(pairs, expected);
     }
 
     #[tokio::test]
@@ -493,22 +505,33 @@ mod tests {
         ];
         let mut cursor = 0usize;
         let mut next_id = 10usize;
-
-        let accepted = accept_from_pool(&mut servers, &mut cursor, || {
+        let mut replenish = || {
             let id = next_id;
             next_id += 1;
             Ok(FakeSlot {
                 id,
                 connect: ready_ok,
             })
-        })
-        .await
-        .expect("accept loop must recycle broken slot and return next healthy slot");
+        };
 
-        assert_eq!(accepted.id, 2);
-        assert_eq!(servers[0].id, 10);
-        assert_eq!(servers[1].id, 11);
-        assert_eq!(cursor, 0);
+        let first = accept_from_pool(&mut servers, &mut cursor, &mut replenish)
+            .await
+            .expect("first accept must recycle broken slot and return next healthy slot");
+        let second = accept_from_pool(&mut servers, &mut cursor, &mut replenish)
+            .await
+            .expect("second accept must succeed from replenished slot");
+
+        assert_eq!(first.id, 2);
+        assert_eq!(second.id, 10);
+    }
+
+    async fn drop_abrupt_clients(pipe: &str, count: usize) {
+        for _ in 0..count {
+            let dropped = PlatformStream::connect(pipe)
+                .await
+                .expect("client connect before abrupt drop");
+            drop(dropped);
+        }
     }
 
     async fn echo_first_live_client(listener: PlatformListener) {
@@ -530,14 +553,7 @@ mod tests {
         );
         let listener = PlatformListener::bind(&pipe).expect("bind pipe pool");
 
-        // Fill all pre-created pipe slots with abrupt disconnects before the server accepts.
-        for _ in 0..PIPE_BACKLOG {
-            let dropped = PlatformStream::connect(&pipe)
-                .await
-                .expect("client connect before abrupt drop");
-            drop(dropped);
-        }
-
+        drop_abrupt_clients(&pipe, PIPE_BACKLOG).await;
         let server = tokio::spawn(echo_first_live_client(listener));
         let endpoint = pipe.clone();
         let reply = tokio::time::timeout(Duration::from_secs(5), async move {

@@ -431,7 +431,7 @@ async fn fetch_status_view() -> StatusView {
                 },
                 ..Default::default()
             };
-            commands::enrich_offline_user_proxy_status(&mut snapshot);
+            commands::enrich_offline_user_proxy_status(&mut snapshot).await;
             StatusView::from_snapshot(snapshot)
         }
     }

@@ -158,3 +158,37 @@ internal class ScheduledCallbackSlot<T : Any> {
         return true
     }
 }
+
+/**
+ * Schedules one cancellable delayed callback dispatched onto the lifecycle executor.
+ * Shared by both reconnect retry and reconnect timeout watchdog in [FractureVpnService]
+ * so the post-cancel / supersession race is owned and verified in one place.
+ */
+internal class ReconnectScheduler(
+    private val postDelayed: (Runnable, Long) -> Unit,
+    private val removeCallbacks: (Runnable) -> Unit,
+    private val dispatchOnLifecycle: (() -> Unit) -> Unit,
+) {
+    private val slot = ScheduledCallbackSlot<Runnable>()
+
+    fun isArmed(): Boolean = slot.isArmed()
+
+    fun schedule(delayMs: Long, action: () -> Unit) {
+        val runnable = object : Runnable {
+            override fun run() {
+                dispatchOnLifecycle {
+                    if (!slot.claim(this)) {
+                        return@dispatchOnLifecycle
+                    }
+                    action()
+                }
+            }
+        }
+        slot.arm(runnable)?.let(removeCallbacks)
+        postDelayed(runnable, delayMs)
+    }
+
+    fun cancel() {
+        slot.cancel()?.let(removeCallbacks)
+    }
+}

@@ -621,30 +621,44 @@ pub(crate) async fn disable_current_user_proxy() -> Result<(), String> {
 
 /// Restores Windows HKCU proxy when the service is unreachable without touching foreign
 /// proxies or unrelated loopback proxies: restores a validated saved snapshot only when
-/// live HKCU still matches the exact endpoint Fracture applied.
+/// live HKCU still matches the exact endpoint Fracture applied. Runs all registry and
+/// snapshot I/O on a blocking worker thread.
 #[cfg(target_os = "windows")]
 pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
+    tokio::task::spawn_blocking(disable_owned_current_user_proxy_blocking)
+        .await
+        .map_err(|error| format!("Offline proxy cleanup task failed: {error}"))?
+}
+
+#[cfg(target_os = "windows")]
+fn disable_owned_current_user_proxy_blocking() -> Result<(), String> {
     use proxy_os::model::adapter::{plan_offline_user_proxy_cleanup, OfflineProxyCleanupPlan};
 
     let adapter = current_user_adapter();
+    let saved = adapter
+        .saved_snapshot()
+        .map_err(|error| format!("Failed to inspect saved proxy snapshot: {error}"))?;
     let report = adapter
         .status()
         .map_err(|error| format!("Failed to read current user proxy settings: {error}"))?;
     let Some(layer) = report.user_proxy.as_ref() else {
         return Ok(());
     };
-    let snapshot_json =
-        std::fs::read_to_string(current_user_state_dir().join("proxy-snapshot.json")).ok();
     match plan_offline_user_proxy_cleanup(
         layer,
-        snapshot_json.as_deref(),
+        saved.as_ref(),
         proxy_core::consts::net::LOOPBACK_HOST,
         proxy_core::consts::net::DEFAULT_MIXED_PORT,
     ) {
         OfflineProxyCleanupPlan::LeaveUntouched => Ok(()),
-        OfflineProxyCleanupPlan::RestoreSnapshot(snapshot) => adapter
-            .restore_and_forget(&snapshot)
-            .map_err(|error| format!("Failed to restore current user proxy settings: {error}")),
+        OfflineProxyCleanupPlan::RestoreSnapshot => {
+            let Some(snapshot) = saved.as_ref() else {
+                return Ok(());
+            };
+            adapter
+                .restore_and_forget(snapshot)
+                .map_err(|error| format!("Failed to restore current user proxy settings: {error}"))
+        }
         OfflineProxyCleanupPlan::ClearOwnedDefault => adapter
             .disable_owned(
                 proxy_core::consts::net::LOOPBACK_HOST,
@@ -664,33 +678,39 @@ pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
 /// Enriches an offline status snapshot (when the service is unreachable) only if Fracture owns
 /// the active Windows HKCU proxy, so stale-proxy recovery fires without touching foreign proxies.
 #[cfg(target_os = "windows")]
-pub(crate) fn enrich_offline_user_proxy_status(snapshot: &mut proxy_core::StatusSnapshot) {
-    use proxy_os::model::adapter::{plan_offline_user_proxy_cleanup, OfflineProxyCleanupPlan};
+pub(crate) async fn enrich_offline_user_proxy_status(snapshot: &mut proxy_core::StatusSnapshot) {
+    let owned = tokio::task::spawn_blocking(|| {
+        use proxy_os::model::adapter::{plan_offline_user_proxy_cleanup, OfflineProxyCleanupPlan};
 
-    let Ok(report) = current_user_adapter().status() else {
-        return;
-    };
-    let Some(layer) = report.user_proxy.as_ref() else {
-        return;
-    };
-    let snapshot_json =
-        std::fs::read_to_string(current_user_state_dir().join("proxy-snapshot.json")).ok();
-    if !matches!(
-        plan_offline_user_proxy_cleanup(
-            layer,
-            snapshot_json.as_deref(),
-            proxy_core::consts::net::LOOPBACK_HOST,
-            proxy_core::consts::net::DEFAULT_MIXED_PORT,
-        ),
-        OfflineProxyCleanupPlan::LeaveUntouched
-    ) {
+        let adapter = current_user_adapter();
+        let saved = adapter.saved_snapshot().ok().flatten();
+        let Ok(report) = adapter.status() else {
+            return false;
+        };
+        let Some(layer) = report.user_proxy.as_ref() else {
+            return false;
+        };
+        !matches!(
+            plan_offline_user_proxy_cleanup(
+                layer,
+                saved.as_ref(),
+                proxy_core::consts::net::LOOPBACK_HOST,
+                proxy_core::consts::net::DEFAULT_MIXED_PORT,
+            ),
+            OfflineProxyCleanupPlan::LeaveUntouched
+        )
+    })
+    .await
+    .unwrap_or(false);
+
+    if owned {
         snapshot.proxy.user_proxy_enabled = true;
         snapshot.proxy.enabled = true;
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn enrich_offline_user_proxy_status(_snapshot: &mut proxy_core::StatusSnapshot) {}
+pub(crate) async fn enrich_offline_user_proxy_status(_snapshot: &mut proxy_core::StatusSnapshot) {}
 
 #[cfg(target_os = "windows")]
 fn enrich_current_user_proxy_status(snapshot: &mut proxy_core::StatusSnapshot) {

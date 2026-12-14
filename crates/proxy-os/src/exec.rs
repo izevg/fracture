@@ -20,6 +20,8 @@ const PIPE_DRAIN_AFTER_TIMEOUT: Duration = Duration::from_millis(150);
 const PIPE_DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const PIPE_POLL_SLICE_MS: libc::c_int = 50;
+#[cfg(windows)]
+const WINDOWS_PIPE_POLL_SLICE: Duration = Duration::from_millis(20);
 
 pub fn run_os_process(program: &str, args: &[&str]) -> Result<String, OsProxyError> {
     run_os_process_with_timeout(program, args, OS_PROCESS_TIMEOUT)
@@ -29,6 +31,22 @@ pub fn run_os_process_with_timeout(
     program: &str,
     args: &[&str],
     timeout: Duration,
+) -> Result<String, OsProxyError> {
+    run_os_process_with_budgets(
+        program,
+        args,
+        timeout,
+        PIPE_DRAIN_AFTER_TIMEOUT,
+        PIPE_DRAIN_AFTER_EXIT,
+    )
+}
+
+fn run_os_process_with_budgets(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    timeout_drain_budget: Duration,
+    exit_drain_budget: Duration,
 ) -> Result<String, OsProxyError> {
     let mut child = Command::new(program)
         .args(args)
@@ -53,8 +71,8 @@ pub fn run_os_process_with_timeout(
         WaitOutcome::Exited(status) => status,
         WaitOutcome::TimedOut => {
             terminate_and_reap(child);
-            let stdout = drain_pipe_best_effort(stdout_reader, PIPE_DRAIN_AFTER_TIMEOUT);
-            let stderr = drain_pipe_best_effort(stderr_reader, PIPE_DRAIN_AFTER_TIMEOUT);
+            let stdout = drain_pipe_best_effort(stdout_reader, timeout_drain_budget);
+            let stderr = drain_pipe_best_effort(stderr_reader, timeout_drain_budget);
             return Err(OsProxyError::command(
                 program,
                 CommandFailureKind::Timeout,
@@ -69,8 +87,8 @@ pub fn run_os_process_with_timeout(
         }
         WaitOutcome::Error(error) => {
             terminate_and_reap(child);
-            let _ = drain_pipe_best_effort(stdout_reader, PIPE_DRAIN_AFTER_TIMEOUT);
-            let _ = drain_pipe_best_effort(stderr_reader, PIPE_DRAIN_AFTER_TIMEOUT);
+            let _ = drain_pipe_best_effort(stdout_reader, timeout_drain_budget);
+            let _ = drain_pipe_best_effort(stderr_reader, timeout_drain_budget);
             return Err(OsProxyError::command(
                 program,
                 CommandFailureKind::Spawn,
@@ -80,8 +98,10 @@ pub fn run_os_process_with_timeout(
         }
     };
 
-    let stdout = drain_pipe_checked(stdout_reader, PIPE_DRAIN_AFTER_EXIT, program, "stdout")?;
-    let stderr = drain_pipe_checked(stderr_reader, PIPE_DRAIN_AFTER_EXIT, program, "stderr")?;
+    let stdout_res = drain_pipe_checked(stdout_reader, exit_drain_budget, program, "stdout");
+    let stderr_res = drain_pipe_checked(stderr_reader, exit_drain_budget, program, "stderr");
+    let stdout = stdout_res?;
+    let stderr = stderr_res?;
 
     if !status.success() {
         let code = status.code().unwrap_or(-1);
@@ -124,25 +144,111 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> WaitOutcome {
     }
 }
 
+trait ReapableChild: Sized + Send + 'static {
+    fn try_reap(&mut self) -> std::io::Result<bool>;
+    fn wait_reap(&mut self);
+}
+
+impl ReapableChild for Child {
+    fn try_reap(&mut self) -> std::io::Result<bool> {
+        self.try_wait().map(|status| status.is_some())
+    }
+
+    fn wait_reap(&mut self) {
+        let _ = self.wait();
+    }
+}
+
+#[cfg(unix)]
+fn is_already_reaped_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidInput || error.raw_os_error() == Some(libc::ECHILD)
+}
+
+#[cfg(not(unix))]
+fn is_already_reaped_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidInput
+}
+
+fn reap_with_budget<C, Spawn>(mut child: C, budget: Duration, spawn_reaper: Spawn)
+where
+    C: ReapableChild,
+    Spawn: FnOnce(C) -> Result<(), C>,
+{
+    let deadline = Instant::now() + budget;
+    loop {
+        let collected = match child.try_reap() {
+            Ok(true) => true,
+            Err(error) if is_already_reaped_error(&error) => true,
+            Ok(false) | Err(_) => false,
+        };
+        if collected {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if let Err(mut unspawned) = spawn_reaper(child) {
+                unspawned.wait_reap();
+            }
+            return;
+        }
+        std::thread::sleep(POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+fn spawn_background_reaper<C: ReapableChild>(child: C) -> Result<(), C> {
+    let child_arc = Arc::new(std::sync::Mutex::new(Some(child)));
+    let worker_arc = Arc::clone(&child_arc);
+    let spawned = std::thread::Builder::new()
+        .name("os-child-reaper".into())
+        .spawn(move || {
+            if let Some(mut owned) = worker_arc.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                owned.wait_reap();
+            }
+        });
+    if spawned.is_ok() {
+        return Ok(());
+    }
+    let recovered = child_arc.lock().unwrap_or_else(|p| p.into_inner()).take();
+    recovered.map_or(Ok(()), Err)
+}
+
 fn terminate_and_reap(mut child: Child) {
     let _ = child.kill();
-    let deadline = Instant::now() + KILL_REAP_BUDGET;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    // Hand off to a dedicated reaper so a slow kernel teardown never leaves a zombie.
-                    let _ = std::thread::Builder::new()
-                        .name("os-child-reaper".into())
-                        .spawn(move || {
-                            let _ = child.wait();
-                        });
-                    return;
-                }
-                std::thread::sleep(POLL_INTERVAL.min(deadline - now));
-            }
+    reap_with_budget(child, KILL_REAP_BUDGET, spawn_background_reaper);
+}
+
+#[cfg(test)]
+struct ReaderMetrics {
+    started: std::sync::atomic::AtomicUsize,
+    active: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_READER_METRICS: std::cell::RefCell<Option<Arc<ReaderMetrics>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct ActiveReaderGuard(Option<Arc<ReaderMetrics>>);
+
+#[cfg(test)]
+impl ActiveReaderGuard {
+    fn capture() -> Self {
+        let metrics = TEST_READER_METRICS.with(|slot| slot.borrow().clone());
+        if let Some(ref metrics) = metrics {
+            metrics.started.fetch_add(1, Ordering::SeqCst);
+            metrics.active.fetch_add(1, Ordering::SeqCst);
+        }
+        Self(metrics)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ActiveReaderGuard {
+    fn drop(&mut self) {
+        if let Some(ref metrics) = self.0 {
+            metrics.active.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -150,49 +256,98 @@ fn terminate_and_reap(mut child: Child) {
 struct PipeReaderHandle {
     rx: mpsc::Receiver<std::io::Result<String>>,
     cancel: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
+    thread: Option<JoinHandle<()>>,
 }
 
-#[cfg(unix)]
 impl PipeReaderHandle {
-    fn cancel_and_finish(self) -> Option<std::io::Result<String>> {
+    fn stop_and_join(&mut self) {
         self.cancel.store(true, Ordering::Release);
-        let _ = self.thread.join();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn cancel_and_finish(mut self) -> Option<std::io::Result<String>> {
+        self.stop_and_join();
         self.rx.try_recv().ok()
     }
 }
 
-#[cfg(not(unix))]
-impl PipeReaderHandle {
-    fn cancel_and_finish(self) -> Option<std::io::Result<String>> {
-        self.cancel.store(true, Ordering::Release);
-        let _ = self.thread;
-        self.rx.try_recv().ok()
+impl Drop for PipeReaderHandle {
+    fn drop(&mut self) {
+        self.stop_and_join();
     }
+}
+
+enum PipePoll {
+    /// Positive byte budget to read, or `0` when the peer closed the pipe.
+    Ready(usize),
+    Wait,
+}
+
+fn spawn_pipe_worker<F>(work: F) -> PipeReaderHandle
+where
+    F: FnOnce(&AtomicBool) -> std::io::Result<String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(1);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let reader_cancel = Arc::clone(&cancel);
+    #[cfg(test)]
+    let guard = ActiveReaderGuard::capture();
+    let thread = std::thread::spawn(move || {
+        #[cfg(test)]
+        let _guard = guard;
+        let _ = tx.send(work(&reader_cancel));
+    });
+    PipeReaderHandle {
+        rx,
+        cancel,
+        thread: Some(thread),
+    }
+}
+
+fn read_non_interrupted<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
+    match reader.read(buf) {
+        Ok(n) => Ok(Some(n)),
+        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_pipe_loop<R: Read, Poll: FnMut() -> std::io::Result<PipePoll>>(
+    mut reader: R,
+    cancel: &AtomicBool,
+    mut poll_ready: Poll,
+) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !cancel.load(Ordering::Acquire) {
+        let max_bytes = match poll_ready()? {
+            PipePoll::Wait => continue,
+            PipePoll::Ready(0) => break,
+            PipePoll::Ready(limit) => limit.min(chunk.len()),
+        };
+        match read_non_interrupted(&mut reader, &mut chunk[..max_bytes])? {
+            Some(0) => break,
+            Some(n) => buf.extend_from_slice(&chunk[..n]),
+            None => {}
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(unix)]
 fn spawn_pipe_reader<R: Read + std::os::unix::io::AsRawFd + Send + 'static>(
     reader: R,
 ) -> PipeReaderHandle {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let cancel = Arc::new(AtomicBool::new(false));
-    let reader_cancel = Arc::clone(&cancel);
-    let thread = std::thread::spawn(move || {
-        let outcome = read_pipe_unix(reader, &reader_cancel);
-        let _ = tx.send(outcome);
-    });
-    PipeReaderHandle { rx, cancel, thread }
+    spawn_pipe_worker(move |cancel| {
+        let fd = reader.as_raw_fd();
+        read_pipe_loop(reader, cancel, || poll_unix_fd(fd))
+    })
 }
 
 #[cfg(unix)]
-enum PollState {
-    Ready,
-    Timeout,
-}
-
-#[cfg(unix)]
-fn poll_fd_ready(fd: libc::c_int) -> std::io::Result<PollState> {
+fn poll_unix_fd(fd: libc::c_int) -> std::io::Result<PipePoll> {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -201,69 +356,51 @@ fn poll_fd_ready(fd: libc::c_int) -> std::io::Result<PollState> {
     // SAFETY: `pfd` points to one valid `pollfd` struct for the duration of `poll`.
     let rc = unsafe { libc::poll(&mut pfd, 1, PIPE_POLL_SLICE_MS) };
     if rc == 0 {
-        return Ok(PollState::Timeout);
+        return Ok(PipePoll::Wait);
     }
     if rc < 0 {
         let err = std::io::Error::last_os_error();
         return if err.kind() == std::io::ErrorKind::Interrupted {
-            Ok(PollState::Timeout)
+            Ok(PipePoll::Wait)
         } else {
             Err(err)
         };
     }
     if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-        Ok(PollState::Ready)
+        Ok(PipePoll::Ready(4096))
     } else {
-        Ok(PollState::Timeout)
+        Ok(PipePoll::Wait)
     }
 }
 
-#[cfg(unix)]
-fn read_pipe_unix<R: Read + std::os::unix::io::AsRawFd>(
-    mut reader: R,
-    cancel: &AtomicBool,
-) -> std::io::Result<String> {
-    let fd = reader.as_raw_fd();
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
-        }
-        if matches!(poll_fd_ready(fd)?, PollState::Timeout) {
-            continue;
-        }
-        match reader.read(&mut chunk) {
-            Ok(0) => return Ok(String::from_utf8_lossy(&buf).into_owned()),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
+#[cfg(windows)]
+fn spawn_pipe_reader<R: Read + std::os::windows::io::AsRawHandle + Send + 'static>(
+    reader: R,
+) -> PipeReaderHandle {
+    spawn_pipe_worker(move |cancel| {
+        let handle = reader.as_raw_handle();
+        read_pipe_loop(reader, cancel, || poll_windows_pipe(handle))
+    })
 }
 
-#[cfg(not(unix))]
-fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R) -> PipeReaderHandle {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let cancel = Arc::new(AtomicBool::new(false));
-    let reader_cancel = Arc::clone(&cancel);
-    let thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let outcome = loop {
-            if reader_cancel.load(Ordering::Acquire) {
-                break Ok(String::from_utf8_lossy(&buf).into_owned());
-            }
-            match reader.read(&mut chunk) {
-                Ok(0) => break Ok(String::from_utf8_lossy(&buf).into_owned()),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => break Err(err),
-            }
-        };
-        let _ = tx.send(outcome);
-    });
-    PipeReaderHandle { rx, cancel, thread }
+#[cfg(windows)]
+fn poll_windows_pipe(handle: std::os::windows::io::RawHandle) -> std::io::Result<PipePoll> {
+    use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut available: u32 = 0;
+    // SAFETY: `handle` is an open pipe read handle owned by the caller for the call duration.
+    let result =
+        unsafe { PeekNamedPipe(HANDLE(handle), None, 0, None, Some(&mut available), None) };
+    match result {
+        Ok(()) if available > 0 => Ok(PipePoll::Ready(available as usize)),
+        Ok(()) => {
+            std::thread::sleep(WINDOWS_PIPE_POLL_SLICE);
+            Ok(PipePoll::Wait)
+        }
+        Err(err) if err.code() == ERROR_BROKEN_PIPE.to_hresult() => Ok(PipePoll::Ready(0)),
+        Err(err) => Err(std::io::Error::other(err)),
+    }
 }
 
 fn drain_pipe_best_effort(handle: Option<PipeReaderHandle>, budget: Duration) -> String {
@@ -271,10 +408,7 @@ fn drain_pipe_best_effort(handle: Option<PipeReaderHandle>, budget: Duration) ->
         return String::new();
     };
     match handle.rx.recv_timeout(budget) {
-        Ok(outcome) => {
-            let _ = handle.thread.join();
-            outcome.unwrap_or_default()
-        }
+        Ok(outcome) => outcome.unwrap_or_default(),
         Err(_) => handle
             .cancel_and_finish()
             .and_then(Result::ok)
@@ -292,19 +426,13 @@ fn drain_pipe_checked(
         return Ok(String::new());
     };
     match handle.rx.recv_timeout(budget) {
-        Ok(Ok(text)) => {
-            let _ = handle.thread.join();
-            Ok(text)
-        }
-        Ok(Err(error)) => {
-            let _ = handle.thread.join();
-            Err(OsProxyError::command(
-                program,
-                CommandFailureKind::Spawn,
-                format!("failed to read {stream} from {program}: {error}"),
-                String::new(),
-            ))
-        }
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(error)) => Err(OsProxyError::command(
+            program,
+            CommandFailureKind::Spawn,
+            format!("failed to read {stream} from {program}: {error}"),
+            String::new(),
+        )),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let _ = handle.cancel_and_finish();
             Err(OsProxyError::command(
@@ -314,15 +442,12 @@ fn drain_pipe_checked(
                 String::new(),
             ))
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = handle.thread.join();
-            Err(OsProxyError::command(
-                program,
-                CommandFailureKind::Spawn,
-                format!("{stream} reader for {program} terminated unexpectedly"),
-                String::new(),
-            ))
-        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(OsProxyError::command(
+            program,
+            CommandFailureKind::Spawn,
+            format!("{stream} reader for {program} terminated unexpectedly"),
+            String::new(),
+        )),
     }
 }
 
@@ -411,18 +536,39 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn inherited_pipe_descendant_cancels_reader_and_returns_promptly() {
-        let started = Instant::now();
-
-        let error = run_os_process_with_timeout(
-            "/bin/sh",
-            &["-c", "/bin/sleep 3 & /bin/sleep 30"],
-            Duration::from_millis(80),
+    fn with_reader_metrics<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+        let metrics = Arc::new(ReaderMetrics {
+            started: std::sync::atomic::AtomicUsize::new(0),
+            active: std::sync::atomic::AtomicUsize::new(0),
+        });
+        TEST_READER_METRICS.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&metrics)));
+        let result = f();
+        TEST_READER_METRICS.with(|slot| *slot.borrow_mut() = None);
+        (
+            result,
+            metrics.started.load(Ordering::SeqCst),
+            metrics.active.load(Ordering::SeqCst),
         )
-        .expect_err("timed-out process with background descendant must still return");
+    }
 
-        assert!(started.elapsed() < Duration::from_secs(2));
+    #[cfg(unix)]
+    #[test]
+    fn inherited_pipe_descendant_cancels_both_readers_on_timeout() {
+        let started_at = Instant::now();
+        let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
+            run_os_process_with_budgets(
+                "/bin/sh",
+                &["-c", "/bin/sleep 3 & /bin/sleep 30"],
+                Duration::from_millis(80),
+                Duration::from_millis(60),
+                Duration::from_millis(60),
+            )
+        });
+        let error = outcome.expect_err("timed-out process with background descendant must fail");
+
+        assert!(started_at.elapsed() < Duration::from_secs(2));
+        assert_eq!(started_readers, 2);
+        assert_eq!(active_readers, 0);
         assert!(matches!(
             error,
             OsProxyError::Command {
@@ -430,6 +576,102 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_exit_with_both_pipes_inherited_cancels_both_readers() {
+        let started_at = Instant::now();
+        let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
+            run_os_process_with_budgets(
+                "/bin/sh",
+                &["-c", "/bin/sleep 3 & exit 0"],
+                Duration::from_secs(2),
+                Duration::from_millis(60),
+                Duration::from_millis(80),
+            )
+        });
+        let error =
+            outcome.expect_err("normal exit with inherited stdout and stderr must time out");
+
+        assert!(started_at.elapsed() < Duration::from_secs(2));
+        assert_eq!(started_readers, 2);
+        assert_eq!(active_readers, 0);
+        assert!(matches!(
+            error,
+            OsProxyError::Command {
+                kind: CommandFailureKind::Timeout,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reap_with_budget_collects_child_after_delayed_exit() {
+        struct DelayedChild {
+            remaining_pending: usize,
+            waited: Arc<AtomicBool>,
+        }
+
+        impl ReapableChild for DelayedChild {
+            fn try_reap(&mut self) -> std::io::Result<bool> {
+                if self.remaining_pending == 0 {
+                    return Ok(true);
+                }
+                self.remaining_pending -= 1;
+                Ok(false)
+            }
+
+            fn wait_reap(&mut self) {
+                self.waited.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let waited = Arc::new(AtomicBool::new(false));
+        let mut spawn_called = false;
+        let child = DelayedChild {
+            remaining_pending: 2,
+            waited: Arc::clone(&waited),
+        };
+
+        reap_with_budget(child, Duration::from_millis(200), |c| {
+            spawn_called = true;
+            Err(c)
+        });
+
+        assert!(!spawn_called);
+        assert!(!waited.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reap_with_budget_falls_back_to_blocking_wait_when_reaper_spawn_fails() {
+        struct StubbornChild {
+            waited: Arc<AtomicBool>,
+        }
+
+        impl ReapableChild for StubbornChild {
+            fn try_reap(&mut self) -> std::io::Result<bool> {
+                Ok(false)
+            }
+
+            fn wait_reap(&mut self) {
+                self.waited.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let waited = Arc::new(AtomicBool::new(false));
+        let mut spawn_attempted = false;
+        let child = StubbornChild {
+            waited: Arc::clone(&waited),
+        };
+
+        reap_with_budget(child, Duration::from_millis(20), |unspawned| {
+            spawn_attempted = true;
+            Err(unspawned)
+        });
+
+        assert!(spawn_attempted);
+        assert!(waited.load(Ordering::SeqCst));
     }
 
     #[cfg(unix)]

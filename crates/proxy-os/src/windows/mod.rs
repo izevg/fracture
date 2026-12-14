@@ -122,45 +122,69 @@ impl WindowsProxyAdapter {
         })
     }
 
-    pub(crate) fn ensure_snapshot_saved(&self, host: &str, port: u16) -> Result<(), OsProxyError> {
-        let mut saved = self
+    /// Ensures the pre-Fracture baseline snapshot exists on disk before any OS mutation,
+    /// without holding the snapshot mutex across registry or filesystem I/O.
+    pub(crate) fn ensure_baseline_snapshot_saved(&self) -> Result<(), OsProxyError> {
+        let has_saved = self
             .saved_snapshot
             .lock()
-            .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
-        let applied = crate::model::snapshot::ProxyEndpointSnapshot {
-            enabled: true,
-            host: Some(host.to_string()),
-            port: Some(port),
-        };
-
-        if let Some(existing) = saved.as_mut() {
-            if let Some(wininet) = existing.wininet.as_mut() {
-                if wininet.applied_endpoint.as_ref() != Some(&applied) {
-                    wininet.applied_endpoint = Some(applied);
-                    if let Some(path) = &self.snapshot_path {
-                        write_snapshot(path, existing)?;
-                    }
-                }
-            }
+            .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?
+            .is_some();
+        if has_saved {
             return Ok(());
         }
 
-        let mut snapshot = self.capture_snapshot()?;
-        if let Some(wininet) = snapshot.wininet.as_mut() {
-            wininet.applied_endpoint = Some(applied);
-        }
-
+        let snapshot = self.capture_snapshot()?;
         if self.manage_user_proxy || self.manage_winhttp {
             if let Some(path) = &self.snapshot_path {
                 write_snapshot(path, &snapshot)?;
             }
         }
 
-        *saved = Some(snapshot);
+        let mut saved = self
+            .saved_snapshot
+            .lock()
+            .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
+        if saved.is_none() {
+            *saved = Some(snapshot);
+        }
         Ok(())
     }
 
-    pub(crate) fn saved_snapshot(&self) -> Result<Option<ProxySnapshot>, OsProxyError> {
+    /// Commits the exact applied loopback endpoint ONLY after OS proxy mutation succeeded,
+    /// writing to disk outside the mutex and updating memory only after disk write succeeds.
+    pub(crate) fn commit_applied_endpoint(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<(), OsProxyError> {
+        let Some(mut candidate) = self.saved_snapshot()? else {
+            return Ok(());
+        };
+        let applied = crate::model::snapshot::ProxyEndpointSnapshot {
+            enabled: true,
+            host: Some(host.to_string()),
+            port: Some(port),
+        };
+        let Some(wininet) = candidate.wininet.as_mut() else {
+            return Ok(());
+        };
+        if wininet.applied_endpoint.as_ref() == Some(&applied) {
+            return Ok(());
+        }
+        wininet.applied_endpoint = Some(applied);
+        if let Some(path) = &self.snapshot_path {
+            write_snapshot(path, &candidate)?;
+        }
+        let mut saved = self
+            .saved_snapshot
+            .lock()
+            .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
+        *saved = Some(candidate);
+        Ok(())
+    }
+
+    pub fn saved_snapshot(&self) -> Result<Option<ProxySnapshot>, OsProxyError> {
         self.saved_snapshot
             .lock()
             .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))

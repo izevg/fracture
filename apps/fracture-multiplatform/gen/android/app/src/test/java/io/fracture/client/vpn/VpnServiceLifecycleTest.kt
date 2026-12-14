@@ -147,16 +147,74 @@ class VpnServiceLifecycleTest {
     }
 
     @Test
-    fun scheduledCallbackSlot_rejectsSupersededCallbackAndClaimsLatestOnce() {
+    fun scheduledCallbackSlot_rejectsSupersededCallback() {
         val slot = ScheduledCallbackSlot<Any>()
         val first = Any()
         val second = Any()
         slot.arm(first)
         val replaced = slot.arm(second)
 
+        val firstClaimed = slot.claim(first)
+
         assertEquals(first, replaced)
-        assertFalse(slot.claim(first))
-        assertTrue(slot.claim(second))
-        assertFalse(slot.claim(second))
+        assertFalse(firstClaimed)
+    }
+
+    @Test
+    fun scheduledCallbackSlot_claimsLatestTokenExactlyOnce() {
+        val slot = ScheduledCallbackSlot<Any>()
+        val token = Any()
+        slot.arm(token)
+
+        val firstClaim = slot.claim(token)
+        val secondClaim = slot.claim(token)
+
+        assertTrue(firstClaim)
+        assertFalse(secondClaim)
+    }
+
+    @Test
+    fun reconnectScheduler_ignoresAlreadyQueuedLifecycleCallbackAfterCancel() {
+        val posted = ArrayList<Runnable>()
+        val lifecycleQueue = ArrayList<() -> Unit>()
+        var executed = 0
+        val scheduler = ReconnectScheduler(
+            postDelayed = { runnable, _ -> posted.add(runnable) },
+            removeCallbacks = {},
+            dispatchOnLifecycle = { block -> lifecycleQueue.add(block) },
+        )
+
+        scheduler.schedule(1_000L) { executed += 1 }
+        // Handler fired and queued the lifecycle block before cancel() ran on the lifecycle thread.
+        posted[0].run()
+        scheduler.cancel()
+        lifecycleQueue[0].invoke()
+
+        assertEquals(0, executed)
+        assertFalse(scheduler.isArmed())
+    }
+
+    @Test
+    fun reconnectScheduler_runsOnlyLatestSupersededCallback() {
+        val posted = ArrayList<Runnable>()
+        val removed = ArrayList<Runnable>()
+        val lifecycleQueue = ArrayList<() -> Unit>()
+        val fired = ArrayList<String>()
+        val scheduler = ReconnectScheduler(
+            postDelayed = { runnable, _ -> posted.add(runnable) },
+            removeCallbacks = { runnable -> removed.add(runnable) },
+            dispatchOnLifecycle = { block -> lifecycleQueue.add(block) },
+        )
+
+        scheduler.schedule(1_000L) { fired.add("first") }
+        posted[0].run()
+        scheduler.schedule(2_000L) { fired.add("second") }
+        posted[1].run()
+        lifecycleQueue[0].invoke()
+        lifecycleQueue[1].invoke()
+
+        assertEquals(listOf(posted[0]), removed)
+        assertEquals(listOf("second"), fired)
+        assertFalse(scheduler.isArmed())
     }
 }

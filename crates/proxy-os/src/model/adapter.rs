@@ -120,16 +120,54 @@ pub fn endpoint_is_owned(endpoint: &ProxyEndpointStatus, host: &str, port: u16) 
             .is_some_and(|candidate| hosts_equivalent(candidate, host))
 }
 
+fn canonical_loopback_host(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "127.0.0.1" => Some("127.0.0.1"),
+        "localhost" => Some("localhost"),
+        "::1" | "[::1]" => Some("::1"),
+        _ => None,
+    }
+}
+
 fn is_loopback_host(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "[::1]"
-    )
+    canonical_loopback_host(value).is_some()
 }
 
 fn hosts_equivalent(candidate: &str, host: &str) -> bool {
     candidate.trim().eq_ignore_ascii_case(host.trim())
         || (is_loopback_host(candidate) && is_loopback_host(host))
+}
+
+/// Strict loopback host+port match for offline restore: IPv4 (`127.0.0.1`), `localhost`,
+/// and IPv6 (`::1`/`[::1]`) are NOT treated as interchangeable because separate local
+/// listeners may bind IPv4 vs IPv6 on the same port.
+fn endpoint_matches_strict_loopback(
+    endpoint: &ProxyEndpointStatus,
+    expected_canonical_host: &str,
+    expected_port: u16,
+) -> bool {
+    endpoint.enabled
+        && endpoint.port == Some(expected_port)
+        && endpoint.host.as_deref().and_then(canonical_loopback_host)
+            == Some(expected_canonical_host)
+}
+
+fn layer_matches_strict_loopback(
+    layer: &ProxyLayerStatus,
+    expected_canonical_host: &str,
+    expected_port: u16,
+) -> bool {
+    let endpoints = [&layer.http, &layer.https, &layer.socks];
+    layer.enabled
+        && endpoints.iter().any(|endpoint| endpoint.enabled)
+        && endpoints.iter().all(|endpoint| {
+            !endpoint.enabled
+                || endpoint_matches_strict_loopback(
+                    endpoint,
+                    expected_canonical_host,
+                    expected_port,
+                )
+        })
 }
 
 /// A layer is owned only if it is enabled and EVERY enabled endpoint is ours;
@@ -147,55 +185,51 @@ pub fn layer_is_owned(layer: &ProxyLayerStatus, host: &str, port: u16) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfflineProxyCleanupPlan {
     LeaveUntouched,
-    RestoreSnapshot(Box<ProxySnapshot>),
+    RestoreSnapshot,
     ClearOwnedDefault,
 }
 
-fn verified_applied_endpoint<'a>(
-    snapshot: &'a ProxySnapshot,
-    default_host: &'a str,
+fn verified_applied_endpoint(
+    snapshot: &ProxySnapshot,
+    default_host: &str,
     default_port: u16,
-) -> Option<(&'a str, u16)> {
+) -> Option<(&'static str, u16)> {
     let wininet = snapshot.wininet.as_ref()?;
     match wininet.applied_endpoint.as_ref() {
         Some(applied) if applied.enabled => {
-            let host = applied
-                .host
-                .as_deref()
-                .map(str::trim)
-                .filter(|host| !host.is_empty())?;
+            let host = canonical_loopback_host(applied.host.as_deref()?)?;
             Some((host, applied.port?))
         }
         Some(_) => None,
-        None => Some((default_host, default_port)),
+        None => Some((canonical_loopback_host(default_host)?, default_port)),
     }
 }
 
 /// Decides how offline Windows HKCU cleanup may touch `layer` without overwriting
-/// foreign proxies or unrelated loopback proxies on other ports.
+/// foreign proxies or unrelated loopback proxies (different port or IPv4 vs IPv6).
 pub fn plan_offline_user_proxy_cleanup(
     layer: &ProxyLayerStatus,
-    snapshot_json: Option<&str>,
+    snapshot: Option<&ProxySnapshot>,
     default_host: &str,
     default_port: u16,
 ) -> OfflineProxyCleanupPlan {
-    if let Some(raw) = snapshot_json {
-        if let Ok(snapshot) = serde_json::from_str::<ProxySnapshot>(raw) {
-            if let Some((host, port)) =
-                verified_applied_endpoint(&snapshot, default_host, default_port)
-            {
-                return if layer_is_owned(layer, host, port) {
-                    OfflineProxyCleanupPlan::RestoreSnapshot(Box::new(snapshot))
-                } else {
-                    OfflineProxyCleanupPlan::LeaveUntouched
-                };
-            }
+    if let Some(snapshot) = snapshot {
+        if let Some((host, port)) = verified_applied_endpoint(snapshot, default_host, default_port)
+        {
+            return if layer_matches_strict_loopback(layer, host, port) {
+                OfflineProxyCleanupPlan::RestoreSnapshot
+            } else {
+                OfflineProxyCleanupPlan::LeaveUntouched
+            };
         }
+        // Snapshot exists with invalid ownership metadata: do not authorize blind restore.
+        return OfflineProxyCleanupPlan::LeaveUntouched;
     }
-    if layer_is_owned(layer, default_host, default_port) {
-        OfflineProxyCleanupPlan::ClearOwnedDefault
-    } else {
-        OfflineProxyCleanupPlan::LeaveUntouched
+    match canonical_loopback_host(default_host) {
+        Some(host) if layer_matches_strict_loopback(layer, host, default_port) => {
+            OfflineProxyCleanupPlan::ClearOwnedDefault
+        }
+        _ => OfflineProxyCleanupPlan::LeaveUntouched,
     }
 }
 
@@ -223,7 +257,7 @@ mod tests {
         }
     }
 
-    fn wininet_snapshot_json(applied: Option<ProxyEndpointSnapshot>) -> String {
+    fn wininet_snapshot(applied: Option<ProxyEndpointSnapshot>) -> ProxySnapshot {
         let mut snapshot = ProxySnapshot::empty();
         snapshot.wininet = Some(WinInetSnapshot {
             proxy_enable: 0,
@@ -231,7 +265,7 @@ mod tests {
             proxy_override: String::new(),
             applied_endpoint: applied,
         });
-        serde_json::to_string(&snapshot).expect("serialize snapshot")
+        snapshot
     }
 
     #[test]
@@ -270,21 +304,69 @@ mod tests {
 
     #[test]
     fn offline_cleanup_restores_validated_snapshot_for_matching_custom_port() {
-        let raw = wininet_snapshot_json(Some(ProxyEndpointSnapshot {
+        let snapshot = wininet_snapshot(Some(ProxyEndpointSnapshot {
             enabled: true,
             host: Some("127.0.0.1".into()),
             port: Some(18080),
         }));
         let layer = uniform_layer("127.0.0.1", 18080);
 
-        let plan = plan_offline_user_proxy_cleanup(&layer, Some(&raw), "127.0.0.1", TEST_PORT);
+        let plan = plan_offline_user_proxy_cleanup(&layer, Some(&snapshot), "127.0.0.1", TEST_PORT);
 
-        assert!(matches!(plan, OfflineProxyCleanupPlan::RestoreSnapshot(_)));
+        assert_eq!(plan, OfflineProxyCleanupPlan::RestoreSnapshot);
     }
 
     #[test]
-    fn offline_cleanup_ignores_unrelated_loopback_proxy_even_when_snapshot_exists() {
-        let raw = wininet_snapshot_json(Some(ProxyEndpointSnapshot {
+    fn offline_cleanup_rejects_same_port_different_loopback_family() {
+        let snapshot = wininet_snapshot(Some(ProxyEndpointSnapshot {
+            enabled: true,
+            host: Some("127.0.0.1".into()),
+            port: Some(18080),
+        }));
+        let ipv6_layer = uniform_layer("[::1]", 18080);
+
+        let plan =
+            plan_offline_user_proxy_cleanup(&ipv6_layer, Some(&snapshot), "127.0.0.1", TEST_PORT);
+
+        assert_eq!(plan, OfflineProxyCleanupPlan::LeaveUntouched);
+    }
+
+    #[test]
+    fn offline_cleanup_rejects_non_loopback_applied_host_metadata() {
+        let snapshot = wininet_snapshot(Some(ProxyEndpointSnapshot {
+            enabled: true,
+            host: Some("10.0.0.5".into()),
+            port: Some(18080),
+        }));
+        let corporate_layer = uniform_layer("10.0.0.5", 18080);
+
+        let plan = plan_offline_user_proxy_cleanup(
+            &corporate_layer,
+            Some(&snapshot),
+            "127.0.0.1",
+            TEST_PORT,
+        );
+
+        assert_eq!(plan, OfflineProxyCleanupPlan::LeaveUntouched);
+    }
+
+    #[test]
+    fn offline_cleanup_rejects_disabled_applied_endpoint_metadata() {
+        let snapshot = wininet_snapshot(Some(ProxyEndpointSnapshot {
+            enabled: false,
+            host: Some("127.0.0.1".into()),
+            port: Some(TEST_PORT),
+        }));
+        let layer = uniform_layer("127.0.0.1", TEST_PORT);
+
+        let plan = plan_offline_user_proxy_cleanup(&layer, Some(&snapshot), "127.0.0.1", TEST_PORT);
+
+        assert_eq!(plan, OfflineProxyCleanupPlan::LeaveUntouched);
+    }
+
+    #[test]
+    fn offline_cleanup_ignores_unrelated_loopback_port_even_when_snapshot_exists() {
+        let snapshot = wininet_snapshot(Some(ProxyEndpointSnapshot {
             enabled: true,
             host: Some("127.0.0.1".into()),
             port: Some(TEST_PORT),
@@ -293,7 +375,7 @@ mod tests {
 
         let plan = plan_offline_user_proxy_cleanup(
             &unrelated_loopback,
-            Some(&raw),
+            Some(&snapshot),
             "127.0.0.1",
             TEST_PORT,
         );
@@ -302,21 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_cleanup_ignores_foreign_proxy_with_corrupt_snapshot() {
-        let unrelated_loopback = uniform_layer("127.0.0.1", 7890);
-
-        let plan = plan_offline_user_proxy_cleanup(
-            &unrelated_loopback,
-            Some("{corrupt json"),
-            "127.0.0.1",
-            TEST_PORT,
-        );
-
-        assert_eq!(plan, OfflineProxyCleanupPlan::LeaveUntouched);
-    }
-
-    #[test]
-    fn offline_cleanup_clears_owned_default_when_snapshot_is_missing() {
+    fn offline_cleanup_clears_owned_default_when_snapshot_is_absent() {
         let owned = uniform_layer("127.0.0.1", TEST_PORT);
 
         let plan = plan_offline_user_proxy_cleanup(&owned, None, "127.0.0.1", TEST_PORT);
@@ -325,13 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn offline_cleanup_restores_legacy_snapshot_only_when_default_endpoint_matches() {
-        let legacy = wininet_snapshot_json(None);
+    fn offline_cleanup_restores_legacy_snapshot_when_default_endpoint_matches() {
+        let legacy = wininet_snapshot(None);
         let owned_default = uniform_layer("127.0.0.1", TEST_PORT);
 
         let plan =
             plan_offline_user_proxy_cleanup(&owned_default, Some(&legacy), "127.0.0.1", TEST_PORT);
 
-        assert!(matches!(plan, OfflineProxyCleanupPlan::RestoreSnapshot(_)));
+        assert_eq!(plan, OfflineProxyCleanupPlan::RestoreSnapshot);
     }
 }

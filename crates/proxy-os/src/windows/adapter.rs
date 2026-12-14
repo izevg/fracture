@@ -10,9 +10,10 @@ use super::WindowsProxyAdapter;
 
 impl SystemProxyAdapter for WindowsProxyAdapter {
     fn enable(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), OsProxyError> {
-        self.ensure_snapshot_saved(host, port)?;
+        self.ensure_baseline_snapshot_saved()?;
         if self.manage_user_proxy {
             self.wininet.enable(host, port, bypass)?;
+            self.commit_applied_endpoint(host, port)?;
         }
 
         if self.manage_winhttp {
@@ -402,6 +403,163 @@ mod tests {
                 "netsh".to_string(),
                 vec!["winhttp".into(), "show".into(), "proxy".into()]
             )]
+        );
+    }
+
+    struct FailingEnableWinInetStore {
+        inner: Arc<MockWinInetStore>,
+    }
+
+    impl WinInetStore for FailingEnableWinInetStore {
+        fn read(&self) -> Result<WinInetSnapshot, OsProxyError> {
+            self.inner.read()
+        }
+
+        fn enable(&self, _host: &str, _port: u16, _bypass: &[String]) -> Result<(), OsProxyError> {
+            Err(OsProxyError::OperationFailed(
+                "simulated registry failure".into(),
+            ))
+        }
+
+        fn restore(&self, snapshot: &WinInetSnapshot) -> Result<(), OsProxyError> {
+            self.inner.restore(snapshot)
+        }
+
+        fn disable(&self) -> Result<(), OsProxyError> {
+            self.inner.disable()
+        }
+    }
+
+    #[test]
+    fn failed_reenable_preserves_original_baseline_and_prior_applied_endpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let snapshot_path = dir.path().join("proxy-snapshot.json");
+        let store = Arc::new(MockWinInetStore::disabled());
+        let runner = Arc::new(MockRunner::new(vec![]));
+        let initial_adapter = WindowsProxyAdapter::with_deps(
+            vec![],
+            true,
+            false,
+            Some(snapshot_path.clone()),
+            store.clone(),
+            runner.clone(),
+        );
+        initial_adapter
+            .enable("127.0.0.1", TEST_PORT, &["<local>".into()])
+            .expect("initial enable");
+
+        let failing_adapter = WindowsProxyAdapter::with_deps(
+            vec![],
+            true,
+            false,
+            Some(snapshot_path.clone()),
+            Arc::new(FailingEnableWinInetStore {
+                inner: store.clone(),
+            }),
+            runner,
+        );
+        let result = failing_adapter.enable("127.0.0.1", 18080, &["<local>".into()]);
+
+        let persisted: ProxySnapshot =
+            serde_json::from_str(&std::fs::read_to_string(&snapshot_path).expect("read snapshot"))
+                .expect("parse snapshot");
+        let applied = persisted
+            .wininet
+            .expect("wininet snapshot")
+            .applied_endpoint
+            .expect("applied endpoint");
+        assert!(result.is_err());
+        assert_eq!(applied.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(applied.port, Some(TEST_PORT));
+    }
+
+    #[test]
+    fn snapshot_commit_disk_failure_does_not_poison_cached_applied_endpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unwritable_path = dir.path().join("existing-dir");
+        std::fs::create_dir_all(&unwritable_path).expect("create blocking directory");
+        let store = Arc::new(MockWinInetStore::disabled());
+        let runner = Arc::new(MockRunner::new(vec![]));
+        let adapter = WindowsProxyAdapter::with_deps(
+            vec![],
+            true,
+            false,
+            Some(unwritable_path),
+            store,
+            runner,
+        );
+        adapter
+            .saved_snapshot
+            .lock()
+            .unwrap()
+            .replace(ProxySnapshot {
+                http: ProxyEndpointSnapshot::disabled(),
+                https: ProxyEndpointSnapshot::disabled(),
+                socks: ProxyEndpointSnapshot::disabled(),
+                bypass: Vec::new(),
+                managed_services: None,
+                wininet: Some(WinInetSnapshot {
+                    proxy_enable: 0,
+                    proxy_server: String::new(),
+                    proxy_override: String::new(),
+                    applied_endpoint: Some(ProxyEndpointSnapshot {
+                        enabled: true,
+                        host: Some("127.0.0.1".into()),
+                        port: Some(TEST_PORT),
+                    }),
+                }),
+                winhttp: None,
+            });
+
+        let result = adapter.enable("127.0.0.1", 18080, &["<local>".into()]);
+
+        let cached_port = adapter
+            .saved_snapshot()
+            .expect("read cached snapshot")
+            .expect("snapshot cached")
+            .wininet
+            .expect("wininet snapshot")
+            .applied_endpoint
+            .expect("applied endpoint")
+            .port;
+        assert!(result.is_err());
+        assert_eq!(cached_port, Some(TEST_PORT));
+    }
+
+    #[test]
+    fn reloaded_adapter_preserves_applied_endpoint_and_original_baseline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let snapshot_path = dir.path().join("proxy-snapshot.json");
+        let store = Arc::new(MockWinInetStore::disabled());
+        let runner = Arc::new(MockRunner::new(vec![]));
+        let adapter = WindowsProxyAdapter::with_deps(
+            vec![],
+            true,
+            false,
+            Some(snapshot_path.clone()),
+            store.clone(),
+            runner.clone(),
+        );
+        adapter
+            .enable("127.0.0.1", 18080, &["<local>".into()])
+            .expect("enable");
+
+        let reloaded =
+            WindowsProxyAdapter::with_deps(vec![], true, false, Some(snapshot_path), store, runner);
+        let saved = reloaded
+            .saved_snapshot()
+            .expect("saved snapshot")
+            .expect("reloaded from disk");
+        let wininet = saved.wininet.expect("wininet baseline");
+
+        assert_eq!(wininet.proxy_enable, 0);
+        assert_eq!(
+            wininet.applied_endpoint,
+            Some(ProxyEndpointSnapshot {
+                enabled: true,
+                host: Some("127.0.0.1".into()),
+                port: Some(18080),
+            })
         );
     }
 }
