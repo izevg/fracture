@@ -32,7 +32,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 log = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 minisign-verify = "0.3"
 semver = "1"
 sha2 = "0.11"
