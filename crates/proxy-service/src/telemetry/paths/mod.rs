@@ -603,22 +603,26 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use crate::actor::resolve_desktop_relay_executable_with;
+    use crate::actor::{
+        desktop_relay_executable, set_test_relay_resolver, TEST_RELAY_RESOLVER_LOCK,
+    };
 
     #[tokio::test(flavor = "current_thread")]
     async fn slow_telemetry_relay_lookup_does_not_stall_current_thread_executor() {
+        let _guard = TEST_RELAY_RESOLVER_LOCK.lock().await;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let expected = PathBuf::from("/usr/lib/fracture/fracture-relay");
         let returned = expected.clone();
-
-        let lookup = tokio::spawn(resolve_desktop_relay_executable_with(move || {
+        set_test_relay_resolver(move || {
             let _ = started_tx.send(());
             release_rx
                 .recv_timeout(Duration::from_millis(200))
                 .ok()
                 .map(|()| returned)
-        }));
+        });
+
+        let lookup = tokio::spawn(desktop_relay_executable());
         let release = tokio::spawn(async move {
             let _ = started_rx.await;
             let _ = release_tx.send(());
@@ -632,20 +636,17 @@ mod tests {
 
     #[tokio::test]
     async fn cold_telemetry_relay_lookup_reflects_sidecar_installed_later() {
+        let _guard = TEST_RELAY_RESOLVER_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let relay_path = dir.path().join("fracture-relay");
         let check_before = relay_path.clone();
         let check_after = relay_path.clone();
 
-        let before = resolve_desktop_relay_executable_with(move || {
-            check_before.is_file().then_some(check_before)
-        })
-        .await;
+        set_test_relay_resolver(move || check_before.is_file().then_some(check_before));
+        let before = desktop_relay_executable().await;
         std::fs::write(&relay_path, b"relay-binary").expect("write relay placeholder");
-        let after = resolve_desktop_relay_executable_with(move || {
-            check_after.is_file().then_some(check_after)
-        })
-        .await;
+        set_test_relay_resolver(move || check_after.is_file().then_some(check_after));
+        let after = desktop_relay_executable().await;
 
         assert_eq!(before, None);
         assert_eq!(after, Some(relay_path));

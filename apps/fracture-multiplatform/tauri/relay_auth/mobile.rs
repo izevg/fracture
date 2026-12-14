@@ -118,18 +118,37 @@ pub(crate) async fn upgrade_mobile_vk_binding_if_needed(
     binding: &BindingV1,
 ) -> Result<(BindingV1, Option<ActiveVkCall>), String> {
     let now = chrono::Utc::now().timestamp();
-    relay_auth::adapter::prepare_vk_binding_with(
+    let path = sealed_vk_path(app)?;
+    let unseal_app = app.clone();
+    relay_auth::adapter::upgrade_sealed_vk_binding(
         binding,
         now,
-        || async move {
-            let account = load_sealed_account(app).await.map_err(|message| {
+        &path,
+        move |format, iv_b64, ciphertext_b64| async move {
+            let envelope = SealedManifestEnvelope {
+                format,
+                iv_b64,
+                ciphertext_b64,
+            };
+            tokio::task::spawn_blocking(move || {
+                AppRelaySecretBox::new(&unseal_app).unseal(&envelope)
+            })
+            .await
+            .map_err(|error| {
+                proxy_core::ProxyError::with_debug(
+                    proxy_core::IpcErrorKind::Io,
+                    "vk_auth.unseal_join_failed",
+                    "Could not unseal saved relay authorization",
+                    error.to_string(),
+                )
+            })?
+            .map_err(|message| {
                 proxy_core::ProxyError::new(
                     proxy_core::IpcErrorKind::Io,
-                    "vk_auth.load_failed",
+                    "vk_auth.unseal_failed",
                     message,
                 )
-            })?;
-            Ok(account.map(|a| Zeroizing::new(a.access_token)))
+            })
         },
         |token| async move {
             let client = VkCallsClient::new().map_err(relay_auth::map_vk_error)?;

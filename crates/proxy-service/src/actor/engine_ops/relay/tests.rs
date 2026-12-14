@@ -15,18 +15,19 @@ use proxy_core::relay::{
 use proxy_core::ProxyError;
 use tokio::time::Instant;
 
-use crate::actor::resolve_desktop_relay_executable_with;
-use crate::runtime::relay::SidecarError;
+use crate::actor::{desktop_relay_executable, set_test_relay_resolver, TEST_RELAY_RESOLVER_LOCK};
+use crate::runtime::relay::{SessionKey, SidecarError};
 
 use super::budget::{
-    plan_candidate_deadlines, try_candidates_with_budgets_at, verify_relay_egress_with_clock,
-    CandidateOutcome,
+    finalize_verify_outcome, plan_candidate_deadlines, run_verify_with_cancel,
+    try_candidates_with_budgets_at, verify_relay_egress_with_clock, CandidateOutcome,
+    VerifyAttachTiming,
 };
 use super::executable::{
     filter_existing_relay_file, relay_executable_for_linux_service,
     relay_executable_for_macos_service, relay_executable_for_windows_service,
 };
-use super::prepare_candidate_stage;
+use super::{prepare_candidate_stage, PrepareStageContext};
 
 #[test]
 fn macos_unsigned_service_resolves_privileged_relay_helper() {
@@ -158,18 +159,20 @@ fn filter_existing_relay_file_refreshes_when_sidecar_is_installed_later() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn slow_blocking_relay_lookup_does_not_stall_independent_executor_task() {
+    let _guard = TEST_RELAY_RESOLVER_LOCK.lock().await;
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let expected = PathBuf::from("/usr/lib/fracture/fracture-relay");
     let returned = expected.clone();
-
-    let lookup = tokio::spawn(resolve_desktop_relay_executable_with(move || {
+    set_test_relay_resolver(move || {
         let _ = started_tx.send(());
         release_rx
             .recv_timeout(Duration::from_millis(200))
             .ok()
             .map(|()| returned)
-    }));
+    });
+
+    let lookup = tokio::spawn(desktop_relay_executable());
     let release = tokio::spawn(async move {
         let _ = started_rx.await;
         let _ = release_tx.send(());
@@ -371,57 +374,93 @@ async fn relay_loss_during_egress_probe_aborts_verification() {
     assert_eq!(err.code, "relay.expired");
 }
 
-#[tokio::test]
-async fn caller_cancellation_during_listener_wait_aborts_before_probe() {
+async fn run_disconnect_verify<ListenFut, VerifyFn, VerifyFut>(
+    entered_rx: tokio::sync::oneshot::Receiver<()>,
+    wait_listener: ListenFut,
+    verify: VerifyFn,
+) -> (CandidateOutcome, bool, bool, bool)
+where
+    ListenFut: Future<Output = bool>,
+    VerifyFn: FnOnce(Instant) -> VerifyFut,
+    VerifyFut: Future<Output = Result<(), ProxyError>>,
+{
     let start = Instant::now();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let verify_task = run_verify_with_cancel(
+        VerifyAttachTiming {
+            listen_deadline: start + Duration::from_secs(5),
+            candidate_deadline: start + Duration::from_secs(30),
+            egress_probe_timeout: Duration::from_secs(20),
+            now: Instant::now,
+        },
+        async move {
+            let _ = cancel_rx.await;
+        },
+        std::future::pending::<SidecarError>(),
+        wait_listener,
+        verify,
+    );
+    let disconnect = async move {
+        let _ = entered_rx.await;
+        let _ = cancel_tx.send(());
+    };
+    let (raw_outcome, ()) = tokio::join!(verify_task, disconnect);
+    let (mut attached, mut torn_down, mut xray_stopped) = (false, false, false);
+    let final_outcome = finalize_verify_outcome(
+        raw_outcome,
+        (),
+        |()| attached = true,
+        |()| async { torn_down = true },
+        || async {
+            xray_stopped = true;
+            Ok(())
+        },
+    )
+    .await;
+    (final_outcome, attached, torn_down, xray_stopped)
+}
+
+#[tokio::test]
+async fn disconnect_during_listener_wait_cancels_tears_down_and_does_not_attach() {
     let verify_called = Arc::new(AtomicBool::new(false));
     let verify_flag = Arc::clone(&verify_called);
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    let _ = cancel_tx.send(());
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let cancelled = tokio::select! {
-        biased;
-        _ = cancel_rx => true,
-        _ = verify_relay_egress_with_clock(
-            start + Duration::from_secs(5),
-            start + Duration::from_secs(30),
-            Duration::from_secs(20),
-            Instant::now,
-            std::future::pending::<SidecarError>(),
-            std::future::pending::<bool>(),
-            move |_deadline| {
-                verify_flag.store(true, Ordering::SeqCst);
-                async { Ok::<_, ProxyError>(()) }
-            },
-        ) => false,
-    };
+    let (outcome, attached, torn_down, xray_stopped) = run_disconnect_verify(
+        entered_rx,
+        async move {
+            let _ = entered_tx.send(());
+            std::future::pending::<bool>().await
+        },
+        move |_deadline| {
+            verify_flag.store(true, Ordering::SeqCst);
+            async { Ok::<_, ProxyError>(()) }
+        },
+    )
+    .await;
 
-    assert!(cancelled);
+    assert!(matches!(outcome, CandidateOutcome::Fatal(_)));
+    assert!(!attached);
+    assert!(torn_down);
+    assert!(xray_stopped);
     assert!(!verify_called.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
-async fn caller_cancellation_during_egress_probe_aborts_verification() {
-    let start = Instant::now();
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+async fn disconnect_during_egress_probe_cancels_tears_down_and_does_not_attach() {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let cancelled = tokio::select! {
-        _ = cancel_rx => true,
-        _ = verify_relay_egress_with_clock(
-            start + Duration::from_secs(5),
-            start + Duration::from_secs(30),
-            Duration::from_secs(20),
-            Instant::now,
-            std::future::pending::<SidecarError>(),
-            async { true },
-            move |_deadline| {
-                let _ = cancel_tx.send(());
-                std::future::pending::<Result<(), ProxyError>>()
-            },
-        ) => false,
-    };
+    let (outcome, attached, torn_down, xray_stopped) =
+        run_disconnect_verify(entered_rx, async { true }, move |_deadline| async move {
+            let _ = entered_tx.send(());
+            std::future::pending::<Result<(), ProxyError>>().await
+        })
+        .await;
 
-    assert!(cancelled);
+    assert!(matches!(outcome, CandidateOutcome::Fatal(_)));
+    assert!(!attached);
+    assert!(torn_down);
+    assert!(xray_stopped);
 }
 
 fn sample_prepared_binding(id: &str) -> PreparedBinding {
@@ -457,17 +496,24 @@ type ScriptedTimeout = Box<
 
 fn scripted_prepare_candidates(
     clock: &Arc<Mutex<Instant>>,
+    recorded_timeouts: &Arc<Mutex<HashMap<&'static str, Instant>>>,
 ) -> (
     HashMap<&'static str, ScriptedTimeout>,
     HashMap<&'static str, ScriptedBindFuture>,
 ) {
     let clock_cand1 = Arc::clone(clock);
     let clock_cand2 = Arc::clone(clock);
+    let timeouts_cand1 = Arc::clone(recorded_timeouts);
+    let timeouts_cand2 = Arc::clone(recorded_timeouts);
     let timeouts: HashMap<&'static str, ScriptedTimeout> = HashMap::from([
         (
             "cand-1",
             Box::new(move |deadline: Instant, _fut: ScriptedBindFuture| {
                 Box::pin(async move {
+                    timeouts_cand1
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert("cand-1", deadline);
                     *clock_cand1.lock().unwrap_or_else(|p| p.into_inner()) = deadline;
                     Err(())
                 }) as Pin<Box<dyn Future<Output = _> + Send>>
@@ -475,8 +521,12 @@ fn scripted_prepare_candidates(
         ),
         (
             "cand-2",
-            Box::new(move |_deadline: Instant, fut: ScriptedBindFuture| {
+            Box::new(move |deadline: Instant, fut: ScriptedBindFuture| {
                 Box::pin(async move {
+                    timeouts_cand2
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert("cand-2", deadline);
                     let out = fut.await;
                     let mut now = clock_cand2.lock().unwrap_or_else(|p| p.into_inner());
                     *now += Duration::from_secs(6);
@@ -507,62 +557,59 @@ async fn prepare_stage_forwards_remaining_prepare_deadline_to_sidecar_and_advanc
     let clock = Arc::new(Mutex::new(start));
     let clock_read = Arc::clone(&clock);
     let clock_sidecar = Arc::clone(&clock);
-    let global_deadline = start + Duration::from_secs(75);
+    let recorded_timeouts: Arc<Mutex<HashMap<&'static str, Instant>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let vk_timing = ProviderTimingPolicy {
         connect_budget_secs: 35,
         prepare_budget_ms: 15_000,
         egress_probe_timeout_ms: 20_000,
         use_serial_bulk_probe: true,
     };
-    let (mut timeout_scripts, mut binding_scripts) = scripted_prepare_candidates(&clock);
-    let mut attempted_ids: Vec<&'static str> = Vec::new();
-    let mut observed_sidecar_deadline = None;
-    let mut observed_sidecar_remaining = None;
-    let mut observed_cand2_deadlines = None;
+    let (mut timeout_scripts, mut binding_scripts) =
+        scripted_prepare_candidates(&clock, &recorded_timeouts);
+    let (mut attempted_ids, mut sidecar_dl, mut sidecar_rem) = (Vec::new(), None, None);
+    let session = SessionKey {
+        generation: 1,
+        network_epoch: 0,
+    };
 
     let connected = try_candidates_with_budgets_at(
-        &mut (
-            &mut attempted_ids,
-            &mut observed_sidecar_deadline,
-            &mut observed_sidecar_remaining,
-            &mut observed_cand2_deadlines,
-        ),
+        &mut (&mut attempted_ids, &mut sidecar_dl, &mut sidecar_rem),
         vec!["cand-1", "cand-2"],
-        global_deadline,
+        start + Duration::from_secs(75),
         move || *clock_read.lock().unwrap_or_else(|p| p.into_inner()),
         |_| vk_timing,
-        |(attempted, sidecar_dl, sidecar_rem, cand_dl), candidate_id, deadlines| {
-            let timeout_fn = timeout_scripts
-                .remove(candidate_id)
-                .expect("scripted timeout for candidate");
-            let bind_fut = binding_scripts
-                .remove(candidate_id)
-                .expect("scripted binding future for candidate");
+        |(attempted, dl_slot, rem_slot), candidate_id, deadlines| {
+            let timeout_fn = timeout_scripts.remove(candidate_id).expect("timeout");
+            let bind_fut = binding_scripts.remove(candidate_id).expect("binding");
             let clock_sidecar = Arc::clone(&clock_sidecar);
             Box::pin(async move {
                 attempted.push(candidate_id);
-                let mut captured_dl = None;
-                let mut captured_rem = None;
-                let stage = prepare_candidate_stage(
-                    candidate_id,
+                let (mut captured_dl, mut captured_rem) = (None, None);
+                let ctx = PrepareStageContext {
+                    executable: Path::new("/usr/lib/fracture/fracture-relay"),
+                    session,
+                    binding_id: candidate_id,
                     deadlines,
-                    start,
+                    started_at: start,
+                };
+                let stage = prepare_candidate_stage(
+                    ctx,
                     timeout_fn,
                     bind_fut,
-                    |bound, prepare_deadline| {
+                    |_exe, _binding, _sess, prepare_deadline| {
                         let now = *clock_sidecar.lock().unwrap_or_else(|p| p.into_inner());
                         captured_dl = Some(prepare_deadline);
                         captured_rem = Some(prepare_deadline.saturating_duration_since(now));
-                        async move { (bound, Some(Ok::<_, SidecarError>("sidecar-ready"))) }
+                        async { Some(Ok::<_, SidecarError>("sidecar-ready")) }
                     },
                 )
                 .await;
                 stage.map_or_else(
                     |outcome| outcome,
-                    |(_relay, _resource)| {
-                        **sidecar_dl = captured_dl;
-                        **sidecar_rem = captured_rem;
-                        **cand_dl = Some(deadlines);
+                    |_| {
+                        **dl_slot = captured_dl;
+                        **rem_slot = captured_rem;
                         CandidateOutcome::Connected
                     },
                 )
@@ -572,13 +619,17 @@ async fn prepare_stage_forwards_remaining_prepare_deadline_to_sidecar_and_advanc
     .await
     .expect("second candidate should connect after cand-1 prepare times out");
 
-    let cand2_deadlines = observed_cand2_deadlines.expect("cand-2 deadlines recorded");
+    let timeouts = recorded_timeouts.lock().unwrap_or_else(|p| p.into_inner());
     assert!(connected);
     assert_eq!(attempted_ids, vec!["cand-1", "cand-2"]);
     assert_eq!(
-        observed_sidecar_deadline,
-        Some(cand2_deadlines.prepare_deadline)
+        timeouts.get("cand-1"),
+        Some(&(start + Duration::from_secs(15)))
     );
-    assert_eq!(observed_sidecar_remaining, Some(Duration::from_secs(9)));
-    assert!(cand2_deadlines.prepare_deadline < cand2_deadlines.candidate_deadline);
+    assert_eq!(
+        timeouts.get("cand-2"),
+        Some(&(start + Duration::from_secs(30)))
+    );
+    assert_eq!(sidecar_dl, Some(start + Duration::from_secs(30)));
+    assert_eq!(sidecar_rem, Some(Duration::from_secs(9)));
 }

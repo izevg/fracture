@@ -5,6 +5,7 @@
 //! duplicated across platforms.
 
 use std::future::Future;
+use std::path::Path;
 use std::time::Duration;
 
 use proxy_core::relay::{
@@ -12,6 +13,7 @@ use proxy_core::relay::{
     SessionResource, VkTurnCredentials, VkTurnParameters, VK_TURN_CREDENTIALS_WIRE_VERSION,
 };
 use proxy_core::{IpcErrorKind, ProxyError};
+use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{ActiveVkCall, VkAuthError, VkCallsClient};
@@ -19,6 +21,90 @@ use crate::{ActiveVkCall, VkAuthError, VkCallsClient};
 /// Margin before TURN credential expiry at which we mint fresh credentials.
 pub const REFRESH_MARGIN_SECS: i64 = 120;
 const CALL_FINISH_TIMEOUT: Duration = Duration::from_secs(6);
+const SEALED_FORMAT_V1: &str = "android_keystore_aes256gcm_v1";
+
+#[derive(Deserialize)]
+struct SealedEnvelopeWire {
+    format: String,
+    iv_b64: String,
+    ciphertext_b64: String,
+}
+
+#[derive(Deserialize)]
+struct SealedAccountWire {
+    access_token: String,
+}
+
+/// Shared sealed-account upgrade entry point used by both Android initial
+/// mobile connect and host tests.
+///
+/// Bypasses reading and unsealing `sealed_path` when `binding` is not `VkTurn`
+/// or already carries fresh wire-2 credentials at `now`. Fails fast with
+/// [`VkAuthError::MissingToken`] when `sealed_path` is missing or holds a blank
+/// token.
+pub async fn upgrade_sealed_vk_binding<UnsealFn, UnsealFut, IssueFn, IssueFut, R>(
+    binding: &BindingV1,
+    now: i64,
+    sealed_path: &Path,
+    unseal: UnsealFn,
+    issue: IssueFn,
+) -> Result<(BindingV1, Option<R>), ProxyError>
+where
+    UnsealFn: FnOnce(String, String, String) -> UnsealFut,
+    UnsealFut: Future<Output = Result<String, ProxyError>>,
+    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
+    IssueFut: Future<Output = Result<(VkTurnCredentials, R), ProxyError>>,
+{
+    prepare_vk_binding_with(
+        binding,
+        now,
+        || async move {
+            let bytes = match std::fs::read(sealed_path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(ProxyError::with_debug(
+                        IpcErrorKind::Io,
+                        "vk_auth.load_failed",
+                        "Could not read saved relay authorization",
+                        error.to_string(),
+                    ));
+                }
+            };
+            let envelope: SealedEnvelopeWire = serde_json::from_slice(&bytes).map_err(|_| {
+                ProxyError::with_kind(
+                    IpcErrorKind::Io,
+                    "vk_auth.corrupted_envelope",
+                    "Saved relay authorization container is corrupted",
+                )
+            })?;
+            if envelope.format != SEALED_FORMAT_V1
+                || envelope.iv_b64.is_empty()
+                || envelope.ciphertext_b64.is_empty()
+            {
+                return Err(ProxyError::with_kind(
+                    IpcErrorKind::Io,
+                    "vk_auth.unsupported_envelope",
+                    "Saved relay authorization container format is unsupported",
+                ));
+            }
+            let plaintext = Zeroizing::new(
+                unseal(envelope.format, envelope.iv_b64, envelope.ciphertext_b64).await?,
+            );
+            let record: SealedAccountWire = serde_json::from_str(&plaintext).map_err(|_| {
+                ProxyError::with_kind(
+                    IpcErrorKind::Io,
+                    "vk_auth.corrupted_record",
+                    "Could not decode saved relay authorization",
+                )
+            })?;
+            Ok((!record.access_token.trim().is_empty())
+                .then(|| Zeroizing::new(record.access_token)))
+        },
+        issue,
+    )
+    .await
+}
 
 /// Returns `true` when `binding` is a `VkTurn` binding whose wire-2 TURN
 /// credentials are absent or within [`REFRESH_MARGIN_SECS`] of expiry at `now`.

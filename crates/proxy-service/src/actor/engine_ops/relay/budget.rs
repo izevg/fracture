@@ -4,11 +4,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use proxy_core::relay::ProviderTimingPolicy;
-use proxy_core::ProxyError;
+use proxy_core::relay::{ProviderTimingPolicy, RelayProvider};
+use proxy_core::{IpcErrorKind, ProxyError};
 use tokio::time::{timeout_at, Instant};
 
-use crate::runtime::relay::SidecarError;
+use crate::runtime::relay::{probe, SidecarError};
 
 use super::relay_error;
 
@@ -150,30 +150,90 @@ where
     }
 }
 
-pub(super) async fn verify_relay_egress<LossFut, ListenFut, VerifyFut, VerifyFn, V>(
-    listen_deadline: Instant,
-    candidate_deadline: Instant,
-    egress_probe_timeout: Duration,
+pub(super) struct VerifyAttachTiming<NowFn> {
+    pub(super) listen_deadline: Instant,
+    pub(super) candidate_deadline: Instant,
+    pub(super) egress_probe_timeout: Duration,
+    pub(super) now: NowFn,
+}
+
+pub(super) async fn run_verify_with_cancel<
+    NowFn,
+    CancelFut,
+    LossFut,
+    ListenFut,
+    VerifyFn,
+    VerifyFut,
+>(
+    timing: VerifyAttachTiming<NowFn>,
+    cancel: CancelFut,
     relay_loss: LossFut,
     wait_listener: ListenFut,
     verify: VerifyFn,
-) -> Result<V, ProxyError>
+) -> Option<Result<(), ProxyError>>
 where
+    NowFn: Fn() -> Instant,
+    CancelFut: Future<Output = ()>,
     LossFut: Future<Output = SidecarError>,
     ListenFut: Future<Output = bool>,
     VerifyFn: FnOnce(Instant) -> VerifyFut,
-    VerifyFut: Future<Output = Result<V, ProxyError>>,
+    VerifyFut: Future<Output = Result<(), ProxyError>>,
 {
-    verify_relay_egress_with_clock(
-        listen_deadline,
-        candidate_deadline,
-        egress_probe_timeout,
-        Instant::now,
+    let proof = verify_relay_egress_with_clock(
+        timing.listen_deadline,
+        timing.candidate_deadline,
+        timing.egress_probe_timeout,
+        timing.now,
         relay_loss,
         wait_listener,
         verify,
-    )
-    .await
+    );
+    tokio::select! {
+        biased;
+        () = cancel => None,
+        result = proof => Some(result),
+    }
+}
+
+pub(super) async fn finalize_verify_outcome<
+    R,
+    OnAttach,
+    OnTeardown,
+    OnTeardownFut,
+    OnStopXray,
+    OnStopXrayFut,
+>(
+    outcome: Option<Result<(), ProxyError>>,
+    relay_state: R,
+    on_attach: OnAttach,
+    on_teardown: OnTeardown,
+    on_stop_xray: OnStopXray,
+) -> CandidateOutcome
+where
+    OnAttach: FnOnce(R),
+    OnTeardown: FnOnce(R) -> OnTeardownFut,
+    OnTeardownFut: Future<Output = ()>,
+    OnStopXray: FnOnce() -> OnStopXrayFut,
+    OnStopXrayFut: Future<Output = Result<(), ProxyError>>,
+{
+    match outcome {
+        Some(Ok(())) => {
+            on_attach(relay_state);
+            CandidateOutcome::Connected
+        }
+        Some(Err(error)) => {
+            on_teardown(relay_state).await;
+            if let Err(stop_err) = on_stop_xray().await {
+                return CandidateOutcome::Fatal(stop_err);
+            }
+            CandidateOutcome::Failed(error)
+        }
+        None => {
+            on_teardown(relay_state).await;
+            let _ = on_stop_xray().await;
+            CandidateOutcome::Fatal(crate::subscription::fetch::cancelled_error())
+        }
+    }
 }
 
 pub(super) async fn try_candidates_with_budgets_at<S, C, NowFn, AttemptFn>(
@@ -212,6 +272,29 @@ where
         }
     }
     last_error.map_or(Ok(false), Err)
+}
+
+pub(super) async fn run_relay_egress_probe(
+    engine: &crate::runtime::engine::XrayEngine,
+    port: u16,
+    provider: RelayProvider,
+    binding_id: &str,
+    prepare_ms: Option<u32>,
+    egress_deadline: Instant,
+) -> Result<(), ProxyError> {
+    let (passed, maybe_result) = probe::verify(port, provider, egress_deadline).await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Some(ref probe_result) = maybe_result {
+        crate::telemetry::paths::record_probe_result(binding_id, probe_result, prepare_ms, now_ms);
+    }
+    if passed && engine.is_running() {
+        return Ok(());
+    }
+    Err(ProxyError::new(
+        IpcErrorKind::EgressUnreachable,
+        "relay.egress_unverified",
+        "The relay could not complete the Xray traffic check",
+    ))
 }
 
 pub(super) async fn try_candidates_with_budgets<S, C, AttemptFn>(

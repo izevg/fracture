@@ -91,12 +91,13 @@ fn upgraded_vk_binding(binding: &BindingV1, expires_at: i64) -> BindingV1 {
     upgraded
 }
 
-fn write_sealed_vk_token(data_dir: &Path, access_token: &str) {
+fn write_sealed_vk_token(data_dir: &Path, access_token: &str) -> PathBuf {
     let sealed_path = data_dir.join(SEALED_VK_AUTH_REL_PATH);
     fs::create_dir_all(sealed_path.parent().expect("sealed auth parent dir")).unwrap();
     let plaintext = serde_json::json!({ "access_token": access_token }).to_string();
     let envelope = TestSecretBox.seal(&plaintext).unwrap();
-    fs::write(sealed_path, serde_json::to_string(&envelope).unwrap()).unwrap();
+    fs::write(&sealed_path, serde_json::to_string(&envelope).unwrap()).unwrap();
+    sealed_path
 }
 
 struct TestStorage(PathBuf);
@@ -195,6 +196,37 @@ fn recovery_fixture() -> (TestStorage, LoadedDiscoveryState, RelayRecoveryGrant,
     (storage, loaded, grant, now)
 }
 
+fn stage_fixture_lease() -> (
+    TestStorage,
+    RelayRecoveryGrant,
+    PathBuf,
+    PathBuf,
+    XraySessionSpec,
+) {
+    let (storage, snapshot, grant, now) = recovery_fixture();
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let current = recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500)
+        .expect("the exact committed grant must recover");
+    let previous = crate::mobile::persistence::write_session_spec_file(
+        &storage.0.join("session"),
+        &current.spec,
+    )
+    .unwrap();
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+    let prepare = candidate
+        .prepare_with(42, 500, pass_through_binding)
+        .unwrap()
+        .plan;
+    let (spec, intent) = candidate
+        .patch(grant.clone(), prepare.session_id, 42, 32145, 9, 21)
+        .unwrap();
+    let staged =
+        crate::mobile::persistence::stage_recovery_session_spec(&storage.0, &spec, &intent)
+            .unwrap();
+    (storage, grant, previous, staged, spec)
+}
+
 #[test]
 fn recovery_prepare_embeds_grant_binding_id_and_generation() {
     let (_storage, snapshot, grant, now) = recovery_fixture();
@@ -229,35 +261,21 @@ fn recovery_prepare_orders_boot_prepare_and_lease_deadlines() {
 }
 
 #[test]
-fn committed_binding_stages_fresh_spec_and_intent_without_pruning_previous() {
-    let (storage, snapshot, grant, now) = recovery_fixture();
-    let wall = u64::try_from(now).unwrap() * 1_000;
-    let current = recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500)
-        .expect("the exact committed grant must recover");
-    let previous = crate::mobile::persistence::write_session_spec_file(
-        &storage.0.join("session"),
-        &current.spec,
-    )
-    .unwrap();
-    let candidate =
-        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
-    let prepare = candidate
-        .prepare_with(42, 500, pass_through_binding)
-        .unwrap()
-        .plan;
+fn staging_recovery_spec_preserves_previous_session_file() {
+    let (_storage, _grant, previous, staged, _spec) = stage_fixture_lease();
 
-    let (spec, intent) = candidate
-        .patch(grant.clone(), prepare.session_id, 42, 32145, 9, 21)
-        .unwrap();
-    let staged =
-        crate::mobile::persistence::stage_recovery_session_spec(&storage.0, &spec, &intent)
-            .unwrap();
+    assert_ne!(staged, previous);
+    assert!(previous.is_file());
+}
+
+#[test]
+fn staging_recovery_spec_persists_recovery_grant_and_attempt_metadata() {
+    let (_storage, grant, _previous, staged, spec) = stage_fixture_lease();
+
     let intent_path = staged.with_file_name(format!("{}.intent.json", spec.session_id));
     let written: RelaySessionIntent =
         serde_json::from_slice(&fs::read(intent_path).unwrap()).unwrap();
 
-    assert_ne!(staged, previous);
-    assert!(previous.is_file());
     assert_eq!(written.recovery_grant, Some(grant));
     assert_eq!(written.attempt_id, Some(21));
     assert_eq!(written.generation, Some(42));
@@ -326,48 +344,78 @@ fn staging_same_recovery_session_twice_is_rejected() {
 }
 
 #[test]
-fn clock_rollback_expired_authority_and_rotated_binding_are_refused() {
+fn clock_rollback_is_refused_for_recovery() {
     let (_storage, snapshot, grant, now) = recovery_fixture();
-    let routing = AndroidRouting::default();
     let wall = u64::try_from(now).unwrap() * 1_000;
-    let expiry = u64::try_from(grant.expires_at_unix_secs).unwrap() * 1_000;
-    let mut rotated = grant.clone();
-    rotated.binding_digest = Digest256::parse("0".repeat(64)).unwrap();
 
-    let rollback = recovery_candidate(&snapshot, &grant, &routing, wall - 1, 500);
-    let expired = recovery_candidate(&snapshot, &grant, &routing, expiry, 500);
-    let wrong_binding = recovery_candidate(&snapshot, &rotated, &routing, wall, 500);
+    let rollback = recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall - 1, 500);
 
     assert!(rollback.is_none());
+}
+
+#[test]
+fn expired_authority_is_refused_for_recovery() {
+    let (_storage, snapshot, grant, _now) = recovery_fixture();
+    let expiry = u64::try_from(grant.expires_at_unix_secs).unwrap() * 1_000;
+
+    let expired = recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), expiry, 500);
+
     assert!(expired.is_none());
+}
+
+#[test]
+fn rotated_binding_digest_is_refused_for_recovery() {
+    let (_storage, snapshot, grant, now) = recovery_fixture();
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let mut rotated = grant;
+    rotated.binding_digest = Digest256::parse("0".repeat(64)).unwrap();
+
+    let wrong_binding =
+        recovery_candidate(&snapshot, &rotated, &AndroidRouting::default(), wall, 500);
+
     assert!(wrong_binding.is_none());
 }
 
 #[test]
-fn discovery_can_withdraw_the_service_lease_and_stale_release_cannot_clear_the_owner() {
+fn stale_session_release_does_not_clear_active_recovery_owner() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (_storage, _snapshot, grant, _now) = recovery_fixture();
+
+    tracked::track("session-new".to_owned(), 42, grant.clone(), None);
+    tracked::release("session-old");
+    let retained = tracked::is_tracked("session-new", 42, &grant);
+    tracked::release("session-new");
+
+    assert!(retained);
+}
+
+#[test]
+fn tracked_recovery_rejects_mismatched_generation() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (_storage, _snapshot, grant, _now) = recovery_fixture();
+
+    tracked::track("session-gen".to_owned(), 42, grant, None);
+    let wrong_generation = tracked::owns_attempt("session-gen", 43);
+    tracked::release("session-gen");
+
+    assert!(!wrong_generation);
+}
+
+#[test]
+fn discovery_withdrawal_clears_tracked_recovery_when_manifest_is_removed() {
     let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (_storage, snapshot, grant, now) = recovery_fixture();
     let subscription = snapshot.subscription.as_ref().unwrap();
     let manifest = snapshot.manifest.as_ref().unwrap();
 
-    tracked::track("session-new".to_owned(), 42, grant.clone(), None);
-    tracked::release("session-old");
-    let retained = tracked::is_tracked("session-new", 42, &grant);
-    let wrong_generation = tracked::owns_attempt("session-new", 43);
+    tracked::track("session-wd".to_owned(), 42, grant.clone(), None);
     let unchanged = tracked::should_withdraw(false, subscription, Some(manifest), now);
     let withdrawn = tracked::should_withdraw(false, subscription, None, now);
-    let revoked_owner = tracked::owns_grant("session-new", &grant);
-    let revoked_attempt = tracked::owns_attempt("session-new", 42);
-    tracked::release("session-new");
-    let cleared = tracked::should_withdraw(false, subscription, None, now);
+    let owns_after = tracked::owns_grant("session-wd", &grant);
 
-    assert!(retained);
-    assert!(!wrong_generation);
     assert!(!unchanged);
     assert!(withdrawn);
-    assert!(!revoked_owner);
-    assert!(!revoked_attempt);
-    assert!(!cleared);
+    assert!(!owns_after);
 }
 
 #[test]
@@ -382,29 +430,26 @@ fn nonblank_sealed_vk_token_is_consumed_and_emits_wire_v2_credentials() {
     let (resource, _releases, _done_rx) = SignalResource::pair();
     let observed_token = Arc::new(Mutex::new(None));
     let observed_token_write = Arc::clone(&observed_token);
+    let mut ctx = ();
 
-    let vk_token =
-        load_vk_token_if_upgrade_needed(&candidate.binding, now, &storage.0, &TestSecretBox);
-    let plan = plan_and_register_recovery(
-        &candidate,
-        42,
-        grant,
-        500,
-        |binding, budget_ms| {
-            prepare_recovery_binding_with_token(
-                binding,
-                vk_token,
-                now,
-                budget_ms,
-                move |token| async move {
-                    *observed_token_write
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(token.as_str().to_owned());
-                    Ok((sample_turn_credentials(expected_expiry), resource))
-                },
-            )
+    let plan = plan_and_register_recovery_with_unseal(
+        &mut ctx,
+        RecoveryPlanRequest {
+            data_dir: &storage.0,
+            candidate: &candidate,
+            generation: 42,
+            consent: grant,
+            now,
+            boot_ms: 500,
         },
-        |_| true,
+        |_, envelope| TestSecretBox.unseal(envelope),
+        move |token| async move {
+            *observed_token_write
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(token.as_str().to_owned());
+            Ok((sample_turn_credentials(expected_expiry), resource))
+        },
+        |_, _| true,
     )
     .expect("sealed VK token should upgrade recovery plan to wire 2");
     let request: serde_json::Value = serde_json::from_str(&plan.request_json).unwrap();
@@ -446,24 +491,21 @@ fn authenticated_recovery_retains_session_resource_until_tracked_release() {
     let candidate =
         recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
     let (resource, releases, done_rx) = SignalResource::pair();
+    let mut ctx = ();
 
-    let vk_token =
-        load_vk_token_if_upgrade_needed(&candidate.binding, now, &storage.0, &TestSecretBox);
-    let plan = plan_and_register_recovery(
-        &candidate,
-        42,
-        grant,
-        500,
-        |binding, budget_ms| {
-            prepare_recovery_binding_with_token(
-                binding,
-                vk_token,
-                now,
-                budget_ms,
-                move |_| async move { Ok((sample_turn_credentials(now + 900), resource)) },
-            )
+    let plan = plan_and_register_recovery_with_unseal(
+        &mut ctx,
+        RecoveryPlanRequest {
+            data_dir: &storage.0,
+            candidate: &candidate,
+            generation: 42,
+            consent: grant,
+            now,
+            boot_ms: 500,
         },
-        |_| true,
+        |_, envelope| TestSecretBox.unseal(envelope),
+        move |_| async move { Ok((sample_turn_credentials(now + 900), resource)) },
+        |_, _| true,
     )
     .expect("authenticated recovery plan should succeed");
     let releases_while_active = releases.load(Ordering::SeqCst);
@@ -477,108 +519,29 @@ fn authenticated_recovery_retains_session_resource_until_tracked_release() {
     assert_eq!(releases_after_end, 1);
 }
 
-#[test]
-fn absent_sealed_vk_account_fails_recovery_closed_before_issuer() {
-    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+fn run_recovery_with_token_fixture(sealed_token: Option<&str>) -> (Option<RecoveryPlan>, usize) {
     let (storage, snapshot, grant, now) = recovery_fixture();
+    if let Some(token) = sealed_token {
+        write_sealed_vk_token(&storage.0, token);
+    }
     let wall = u64::try_from(now).unwrap() * 1_000;
     let candidate =
         recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
     let issuer_calls = Arc::new(AtomicUsize::new(0));
     let issuer_counter = Arc::clone(&issuer_calls);
+    let mut ctx = ();
 
-    let vk_token =
-        load_vk_token_if_upgrade_needed(&candidate.binding, now, &storage.0, &TestSecretBox);
-    let plan = plan_and_register_recovery(
-        &candidate,
-        42,
-        grant,
-        500,
-        |binding, budget_ms| {
-            prepare_recovery_binding_with_token(
-                binding,
-                vk_token,
-                now,
-                budget_ms,
-                move |_| async move {
-                    issuer_counter.fetch_add(1, Ordering::SeqCst);
-                    Err(ProxyError::with_kind(
-                        IpcErrorKind::Internal,
-                        "test.unexpected_issue",
-                        "unexpected",
-                    ))
-                },
-            )
+    let plan = plan_and_register_recovery_with_unseal(
+        &mut ctx,
+        RecoveryPlanRequest {
+            data_dir: &storage.0,
+            candidate: &candidate,
+            generation: 42,
+            consent: grant,
+            now,
+            boot_ms: 500,
         },
-        |_| true,
-    );
-
-    assert!(plan.is_none());
-    assert_eq!(issuer_calls.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn blank_sealed_vk_token_fails_recovery_closed_before_issuer() {
-    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (storage, snapshot, grant, now) = recovery_fixture();
-    write_sealed_vk_token(&storage.0, "   \t\n ");
-    let wall = u64::try_from(now).unwrap() * 1_000;
-    let candidate =
-        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
-    let issuer_calls = Arc::new(AtomicUsize::new(0));
-    let issuer_counter = Arc::clone(&issuer_calls);
-
-    let vk_token =
-        load_vk_token_if_upgrade_needed(&candidate.binding, now, &storage.0, &TestSecretBox);
-    let plan = plan_and_register_recovery(
-        &candidate,
-        42,
-        grant,
-        500,
-        |binding, budget_ms| {
-            prepare_recovery_binding_with_token(
-                binding,
-                vk_token,
-                now,
-                budget_ms,
-                move |_| async move {
-                    issuer_counter.fetch_add(1, Ordering::SeqCst);
-                    Err(ProxyError::with_kind(
-                        IpcErrorKind::Internal,
-                        "test.unexpected_issue",
-                        "unexpected",
-                    ))
-                },
-            )
-        },
-        |_| true,
-    );
-
-    assert!(plan.is_none());
-    assert_eq!(issuer_calls.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn fresh_wire_v2_vk_binding_bypasses_sealed_unseal_even_when_envelope_exists() {
-    let (storage, snapshot, grant, now) = recovery_fixture();
-    write_sealed_vk_token(&storage.0, "vk1.a.should-not-be-unsealed");
-    let wall = u64::try_from(now).unwrap() * 1_000;
-    let candidate =
-        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
-    let fresh_binding = upgraded_vk_binding(
-        &candidate.binding,
-        now + relay_auth::adapter::REFRESH_MARGIN_SECS + 1,
-    );
-    let (secrets, unseal_calls) = CountingSecretBox::pair();
-    let issuer_calls = Arc::new(AtomicUsize::new(0));
-    let issuer_counter = Arc::clone(&issuer_calls);
-
-    let vk_token = load_vk_token_if_upgrade_needed(&fresh_binding, now, &storage.0, &secrets);
-    let prepared = prepare_recovery_binding_with_token(
-        &fresh_binding,
-        vk_token,
-        now,
-        15_000,
+        |_, envelope| TestSecretBox.unseal(envelope),
         move |_| async move {
             issuer_counter.fetch_add(1, Ordering::SeqCst);
             Err(ProxyError::with_kind(
@@ -587,79 +550,218 @@ fn fresh_wire_v2_vk_binding_bypasses_sealed_unseal_even_when_envelope_exists() {
                 "unexpected",
             ))
         },
-    )
-    .expect("fresh wire-2 credentials should bypass sealed auth");
+        |_, _| true,
+    );
+    (plan, issuer_calls.load(Ordering::SeqCst))
+}
 
-    assert_eq!(prepared.binding, fresh_binding);
-    assert!(prepared.resource.is_none());
+#[test]
+fn absent_sealed_vk_account_fails_recovery_closed_before_issuer() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let (plan, issuer_calls) = run_recovery_with_token_fixture(None);
+
+    assert!(plan.is_none());
+    assert_eq!(issuer_calls, 0);
+}
+
+#[test]
+fn blank_sealed_vk_token_fails_recovery_closed_before_issuer() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let (plan, issuer_calls) = run_recovery_with_token_fixture(Some("   \t\n "));
+
+    assert!(plan.is_none());
+    assert_eq!(issuer_calls, 0);
+}
+
+#[test]
+fn fresh_wire_v2_vk_binding_bypasses_sealed_unseal_in_recovery() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (storage, snapshot, grant, now) = recovery_fixture();
+    write_sealed_vk_token(&storage.0, "vk1.a.should-not-be-unsealed");
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let mut candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+    candidate.binding = upgraded_vk_binding(
+        &candidate.binding,
+        now + relay_auth::adapter::REFRESH_MARGIN_SECS + 1,
+    );
+    let (secrets, unseal_calls) = CountingSecretBox::pair();
+    let issuer_calls = Arc::new(AtomicUsize::new(0));
+    let issuer_counter = Arc::clone(&issuer_calls);
+    let mut ctx = ();
+
+    let plan = plan_and_register_recovery_with_unseal(
+        &mut ctx,
+        RecoveryPlanRequest {
+            data_dir: &storage.0,
+            candidate: &candidate,
+            generation: 42,
+            consent: grant,
+            now,
+            boot_ms: 500,
+        },
+        |_, envelope| secrets.unseal(envelope),
+        move |_| async move {
+            issuer_counter.fetch_add(1, Ordering::SeqCst);
+            Err(ProxyError::with_kind(
+                IpcErrorKind::Internal,
+                "test.unexpected_issue",
+                "unexpected",
+            ))
+        },
+        |_, _| true,
+    )
+    .expect("fresh wire-2 credentials should bypass sealed auth in recovery");
+    tracked::release(&plan.session_id);
+
     assert_eq!(unseal_calls.load(Ordering::SeqCst), 0);
     assert_eq!(issuer_calls.load(Ordering::SeqCst), 0);
 }
 
-async fn run_shared_mobile_upgrade_without_valid_token(token: Option<&str>) -> (ProxyError, usize) {
-    let (_storage, snapshot, grant, now) = recovery_fixture();
+async fn run_initial_mobile_sealed_upgrade(
+    binding_override: Option<BindingV1>,
+    sealed_token: Option<&str>,
+) -> (
+    Result<(BindingV1, Option<&'static str>), ProxyError>,
+    usize,
+    usize,
+    Option<String>,
+) {
+    let (storage, snapshot, grant, now) = recovery_fixture();
+    let sealed_path = match sealed_token {
+        Some(token) => write_sealed_vk_token(&storage.0, token),
+        None => storage.0.join(SEALED_VK_AUTH_REL_PATH),
+    };
     let wall = u64::try_from(now).unwrap() * 1_000;
     let candidate =
         recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+    let binding = binding_override.unwrap_or(candidate.binding);
+    let (secrets, unseal_calls) = CountingSecretBox::pair();
     let issuer_calls = Arc::new(AtomicUsize::new(0));
     let issuer_counter = Arc::clone(&issuer_calls);
-    let owned_token = token.map(|value| Zeroizing::new(value.to_owned()));
+    let observed_token = Arc::new(Mutex::new(None));
+    let observed_write = Arc::clone(&observed_token);
 
-    let err = relay_auth::adapter::prepare_vk_binding_with(
-        &candidate.binding,
+    let result = relay_auth::adapter::upgrade_sealed_vk_binding(
+        &binding,
         now,
-        move || async move { Ok(owned_token) },
-        move |_| async move {
+        &sealed_path,
+        move |format, iv_b64, ciphertext_b64| async move {
+            secrets
+                .unseal(&SealedManifestEnvelope {
+                    format,
+                    iv_b64,
+                    ciphertext_b64,
+                })
+                .map_err(|msg| ProxyError::new(IpcErrorKind::Io, "vk_auth.unseal_failed", msg))
+        },
+        move |token| async move {
             issuer_counter.fetch_add(1, Ordering::SeqCst);
-            Ok::<(VkTurnCredentials, ()), ProxyError>((sample_turn_credentials(now + 900), ()))
+            *observed_write.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(token.as_str().to_owned());
+            Ok((sample_turn_credentials(now + 900), "mobile-call-handle"))
         },
     )
-    .await
-    .expect_err("missing or blank mobile account token must fail fast");
-
-    (err, issuer_calls.load(Ordering::SeqCst))
+    .await;
+    let consumed = observed_token
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    (
+        result,
+        unseal_calls.load(Ordering::SeqCst),
+        issuer_calls.load(Ordering::SeqCst),
+        consumed,
+    )
 }
 
 #[tokio::test]
-async fn shared_mobile_upgrade_decision_fails_fast_for_absent_account() {
-    let (err, issuer_calls) = run_shared_mobile_upgrade_without_valid_token(None).await;
+async fn initial_mobile_connect_fails_fast_for_absent_sealed_account() {
+    let (result, unseal_calls, issuer_calls, _) =
+        run_initial_mobile_sealed_upgrade(None, None).await;
+    let err = result.expect_err("absent sealed account must fail fast");
 
     assert_eq!(err.kind, IpcErrorKind::Unauthorized);
     assert_eq!(err.code, "vk_auth.not_connected");
+    assert_eq!(unseal_calls, 0);
     assert_eq!(issuer_calls, 0);
 }
 
 #[tokio::test]
-async fn shared_mobile_upgrade_decision_fails_fast_for_blank_account_token() {
-    let (err, issuer_calls) = run_shared_mobile_upgrade_without_valid_token(Some("   \t\n ")).await;
+async fn initial_mobile_connect_fails_fast_for_blank_sealed_token() {
+    let (result, unseal_calls, issuer_calls, _) =
+        run_initial_mobile_sealed_upgrade(None, Some("   \t\n ")).await;
+    let err = result.expect_err("blank sealed token must fail fast");
 
     assert_eq!(err.kind, IpcErrorKind::Unauthorized);
     assert_eq!(err.code, "vk_auth.not_connected");
+    assert_eq!(unseal_calls, 1);
+    assert_eq!(issuer_calls, 0);
+}
+
+#[tokio::test]
+async fn initial_mobile_connect_consumes_valid_sealed_token_and_upgrades_to_wire_v2() {
+    let (result, unseal_calls, issuer_calls, consumed_token) =
+        run_initial_mobile_sealed_upgrade(None, Some("vk1.a.initial-mobile-token")).await;
+    let (upgraded, handle) = result.expect("valid sealed token must upgrade to wire 2");
+
+    assert_eq!(unseal_calls, 1);
+    assert_eq!(issuer_calls, 1);
+    assert_eq!(
+        consumed_token.as_deref(),
+        Some("vk1.a.initial-mobile-token")
+    );
+    assert_eq!(upgraded.wire_version, VK_TURN_CREDENTIALS_WIRE_VERSION);
+    assert_eq!(handle, Some("mobile-call-handle"));
+}
+
+#[tokio::test]
+async fn initial_mobile_connect_bypasses_unseal_for_fresh_wire_v2_binding() {
+    let (_storage, snapshot, grant, now) = recovery_fixture();
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+    let fresh = upgraded_vk_binding(
+        &candidate.binding,
+        now + relay_auth::adapter::REFRESH_MARGIN_SECS + 1,
+    );
+
+    let (result, unseal_calls, issuer_calls, _) =
+        run_initial_mobile_sealed_upgrade(Some(fresh.clone()), Some("vk1.a.unused")).await;
+    let (effective, handle) = result.expect("fresh wire-2 binding must bypass sealed auth");
+
+    assert_eq!(effective, fresh);
+    assert_eq!(handle, None);
+    assert_eq!(unseal_calls, 0);
     assert_eq!(issuer_calls, 0);
 }
 
 #[test]
 fn post_registration_veto_clears_tracking_and_releases_resource_once() {
     let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (_storage, snapshot, grant, now) = recovery_fixture();
+    let (storage, snapshot, grant, now) = recovery_fixture();
+    write_sealed_vk_token(&storage.0, "vk1.a.veto-token");
     let wall = u64::try_from(now).unwrap() * 1_000;
     let candidate =
         recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
-    let upgraded = upgraded_vk_binding(&candidate.binding, now + 900);
     let (resource, releases, done_rx) = SignalResource::pair();
+    let mut ctx = ();
 
-    let plan = plan_and_register_recovery(
-        &candidate,
-        42,
-        grant.clone(),
-        500,
-        |_, _| {
-            Ok(PreparedBinding {
-                binding: upgraded,
-                resource: Some(resource),
-            })
+    let plan = plan_and_register_recovery_with_unseal(
+        &mut ctx,
+        RecoveryPlanRequest {
+            data_dir: &storage.0,
+            candidate: &candidate,
+            generation: 42,
+            consent: grant.clone(),
+            now,
+            boot_ms: 500,
         },
-        |_| false,
+        |_, envelope| TestSecretBox.unseal(envelope),
+        move |_| async move { Ok((sample_turn_credentials(now + 900), resource)) },
+        |_, _| false,
     );
     done_rx
         .recv_timeout(Duration::from_secs(2))

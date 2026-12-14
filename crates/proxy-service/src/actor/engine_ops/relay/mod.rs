@@ -4,12 +4,14 @@ mod executable;
 mod tests;
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use proxy_core::{
     consts::service::RELAY_CONNECT_BUDGET_MS,
-    relay::{PreparedBinding, PreparedRelay, ProviderRegistry, RelayProvider, SessionResource},
+    relay::{
+        BindingV1, PreparedBinding, PreparedRelay, ProviderRegistry, RelayProvider, SessionResource,
+    },
 };
 use proxy_core::{IpcErrorKind, ProxyError};
 use tokio::time::{timeout_at, Instant};
@@ -23,8 +25,9 @@ use crate::runtime::relay::{
 use crate::subscription::fetch::cancelled_error;
 
 use self::budget::{
-    run_prepare_stage_with_timeout, try_candidates_with_budgets, verify_relay_egress,
-    CandidateDeadlines, CandidateOutcome, PrepareStageError,
+    finalize_verify_outcome, run_prepare_stage_with_timeout, run_relay_egress_probe,
+    run_verify_with_cancel, try_candidates_with_budgets, CandidateDeadlines, CandidateOutcome,
+    PrepareStageError, VerifyAttachTiming,
 };
 pub(crate) use self::executable::relay_executable;
 
@@ -79,10 +82,16 @@ fn record_prepare_failure(binding_id: &str, code: &str, started_at: Instant) {
     );
 }
 
-async fn prepare_candidate_stage<TimeoutFn, TimeoutFut, BindFut, SidecarFn, SidecarFut, R>(
-    binding_id: &str,
+struct PrepareStageContext<'a> {
+    executable: &'a Path,
+    session: SessionKey,
+    binding_id: &'a str,
     deadlines: CandidateDeadlines,
     started_at: Instant,
+}
+
+async fn prepare_candidate_stage<TimeoutFn, TimeoutFut, BindFut, SidecarFn, SidecarFut, R>(
+    ctx: PrepareStageContext<'_>,
     apply_timeout: TimeoutFn,
     prepare_binding: BindFut,
     prepare_sidecar: SidecarFn,
@@ -91,21 +100,36 @@ where
     BindFut: Future<Output = Option<Result<PreparedBinding, ProxyError>>>,
     TimeoutFn: FnOnce(Instant, BindFut) -> TimeoutFut,
     TimeoutFut: Future<Output = Result<Option<Result<PreparedBinding, ProxyError>>, ()>>,
-    SidecarFn: FnOnce(PreparedBinding, Instant) -> SidecarFut,
-    SidecarFut: Future<Output = (PreparedBinding, Option<Result<R, SidecarError>>)>,
+    SidecarFn: FnOnce(PathBuf, BindingV1, SessionKey, Instant) -> SidecarFut,
+    SidecarFut: Future<Output = Option<Result<R, SidecarError>>>,
 {
-    let stage =
-        run_prepare_stage_with_timeout(deadlines, apply_timeout, prepare_binding, prepare_sidecar)
+    let executable = ctx.executable.to_path_buf();
+    let session = ctx.session;
+    let stage = run_prepare_stage_with_timeout(
+        ctx.deadlines,
+        apply_timeout,
+        prepare_binding,
+        |prepared_binding, prepare_deadline| async move {
+            let result = prepare_sidecar(
+                executable,
+                prepared_binding.binding.clone(),
+                session,
+                prepare_deadline,
+            )
             .await;
+            (prepared_binding, result)
+        },
+    )
+    .await;
     match stage {
         Ok((prepared_binding, relay)) => Ok((relay, prepared_binding.resource)),
         Err(PrepareStageError::Binding(error)) => {
-            record_prepare_failure(binding_id, &error.code, started_at);
+            record_prepare_failure(ctx.binding_id, &error.code, ctx.started_at);
             Err(CandidateOutcome::Failed(error))
         }
         Err(PrepareStageError::Sidecar { binding, error }) => {
             crate::relay_auth::release_session_resource(binding.resource).await;
-            record_prepare_failure(binding_id, "relay.prepare_failed", started_at);
+            record_prepare_failure(ctx.binding_id, "relay.prepare_failed", ctx.started_at);
             Err(CandidateOutcome::Failed(relay_error(error)))
         }
         Err(PrepareStageError::Cancelled(binding)) => {
@@ -169,24 +193,22 @@ impl ServiceActor {
         let vk_token = self.vk_auth.access_token();
         let actor: &ServiceActor = self;
         let (relay, resource) = prepare_candidate_stage(
-            candidate.binding.binding_id.as_str(),
-            deadlines,
-            started_at,
+            PrepareStageContext {
+                executable,
+                session,
+                binding_id: candidate.binding.binding_id.as_str(),
+                deadlines,
+                started_at,
+            },
             |deadline, fut| async move { timeout_at(deadline, fut).await.map_err(|_| ()) },
             actor.until_aborted(crate::relay_auth::prepare_binding(
                 &candidate.binding,
                 vk_token.as_deref().map(String::as_str),
             )),
-            |prepared_binding, prepare_deadline| async move {
-                let result = actor
-                    .until_aborted(ActiveRelay::prepare(
-                        executable,
-                        &prepared_binding.binding,
-                        session,
-                        prepare_deadline,
-                    ))
-                    .await;
-                (prepared_binding, result)
+            |exe, binding, sess, prepare_deadline| async move {
+                actor
+                    .until_aborted(ActiveRelay::prepare(&exe, &binding, sess, prepare_deadline))
+                    .await
             },
         )
         .await?;
@@ -288,70 +310,70 @@ impl ServiceActor {
         deadlines: CandidateDeadlines,
     ) -> CandidateOutcome {
         let port = self.state.config.local_port;
-        let engine = &self.state.xray_engine;
         let provider = candidate.binding.provider;
         let binding_id = candidate.binding.binding_id.as_str().to_string();
-        let proof = verify_relay_egress(
-            listen_deadline,
-            deadlines.candidate_deadline,
-            deadlines.egress_probe_timeout,
-            relay.wait_for_loss(),
-            probe::wait_for_listener(engine, port),
-            |egress_deadline| async move {
-                let (passed, maybe_result) = probe::verify(port, provider, egress_deadline).await;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                if let Some(ref probe_result) = maybe_result {
-                    crate::telemetry::paths::record_probe_result(
+        let outcome = {
+            let actor: &ServiceActor = self;
+            let engine = &actor.state.xray_engine;
+            run_verify_with_cancel(
+                VerifyAttachTiming {
+                    listen_deadline,
+                    candidate_deadline: deadlines.candidate_deadline,
+                    egress_probe_timeout: deadlines.egress_probe_timeout,
+                    now: Instant::now,
+                },
+                async {
+                    let _ = actor.until_aborted(std::future::pending::<()>()).await;
+                },
+                relay.wait_for_loss(),
+                probe::wait_for_listener(engine, port),
+                |egress_deadline| async move {
+                    run_relay_egress_probe(
+                        engine,
+                        port,
+                        provider,
                         &binding_id,
-                        probe_result,
                         prepare_ms,
-                        now_ms,
-                    );
-                }
-                if passed && engine.is_running() {
-                    return Ok(());
-                }
-                Err(ProxyError::new(
-                    IpcErrorKind::EgressUnreachable,
-                    "relay.egress_unverified",
-                    "The relay could not complete the Xray traffic check",
-                ))
-            },
-        );
-        match self.until_aborted(proof).await {
-            Some(Ok(())) => {
-                self.relay = Some(RelaySession {
+                        egress_deadline,
+                    )
+                    .await
+                },
+            )
+            .await
+        };
+        let tag = candidate.tag;
+        let bound_id = candidate.binding.binding_id.as_str().to_string();
+        let revision = candidate.revision;
+        let mut attached = None;
+        let outcome = finalize_verify_outcome(
+            outcome,
+            (relay, resource),
+            |(relay, resource)| {
+                attached = Some(RelaySession {
                     relay,
                     resource,
-                    tag: candidate.tag,
-                    binding_id: candidate.binding.binding_id.as_str().to_string(),
-                    provider: candidate.binding.provider,
-                    revision: candidate.revision,
+                    tag,
+                    binding_id: bound_id,
+                    provider,
+                    revision,
                 });
-                CandidateOutcome::Connected
-            }
-            Some(Err(error)) => {
-                teardown_relay(relay, resource).await;
-                if let Err(stop_err) = self
+            },
+            |(relay, resource)| teardown_relay(relay, resource),
+            || async {
+                let res = self
                     .supervisor
                     .stop_child(&mut self.state.xray_engine)
                     .await
-                {
-                    return CandidateOutcome::Fatal(engine_error(stop_err));
-                }
+                    .map_err(engine_error);
                 self.sync_exit_watch();
-                CandidateOutcome::Failed(error)
-            }
-            None => {
-                teardown_relay(relay, resource).await;
-                let _ = self
-                    .supervisor
-                    .stop_child(&mut self.state.xray_engine)
-                    .await;
-                self.sync_exit_watch();
-                CandidateOutcome::Fatal(cancelled_error())
-            }
+                res
+            },
+        )
+        .await;
+        if let Some(session) = attached {
+            self.relay = Some(session);
         }
+        outcome
     }
 
     pub(in crate::actor) async fn release_relay(&mut self) {

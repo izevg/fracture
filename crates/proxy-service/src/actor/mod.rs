@@ -6,17 +6,43 @@ mod op;
 
 pub use handle::ServiceHandle;
 
-pub(crate) async fn resolve_desktop_relay_executable_with<F>(
-    resolve: F,
-) -> Option<std::path::PathBuf>
+#[cfg(test)]
+type RelayResolverHook = Box<dyn FnOnce() -> Option<std::path::PathBuf> + Send>;
+
+#[cfg(test)]
+static TEST_RELAY_RESOLVER: Mutex<Option<RelayResolverHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static TEST_RELAY_RESOLVER_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) fn set_test_relay_resolver<F>(resolver: F)
 where
     F: FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
 {
-    tokio::task::spawn_blocking(resolve).await.ok().flatten()
+    *TEST_RELAY_RESOLVER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(resolver));
+}
+
+fn resolve_relay_executable_entry() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(resolver) = TEST_RELAY_RESOLVER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        return resolver();
+    }
+    engine_ops::relay_executable()
 }
 
 pub(crate) async fn desktop_relay_executable() -> Option<std::path::PathBuf> {
-    resolve_desktop_relay_executable_with(engine_ops::relay_executable).await
+    tokio::task::spawn_blocking(resolve_relay_executable_entry)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(crate) async fn relay_executable_available() -> bool {

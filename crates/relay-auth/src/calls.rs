@@ -1165,21 +1165,54 @@ mod tests {
         assert_eq!(*finishes.lock().unwrap(), vec![conv_id]);
     }
 
+    fn record_cleanup_stages(
+        stages: &mut Vec<(&'static str, StageHandler)>,
+        hangups: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        finishes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        let mut done_tx = done_tx;
+        stages.push((
+            "vchat.hangupConversation",
+            Box::new(move |conv_id| {
+                hangups
+                    .lock()
+                    .unwrap()
+                    .push(conv_id.expect("conversationId"));
+                Box::pin(async { Ok(serde_json::json!({})) })
+            }),
+        ));
+        stages.push((
+            "calls.forceFinish",
+            Box::new(move |call_id| {
+                finishes.lock().unwrap().push(call_id.expect("call_id"));
+                let tx = done_tx.take();
+                Box::pin(async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    Ok(serde_json::json!({ "response": 1 }))
+                })
+            }),
+        ));
+    }
+
     #[tokio::test]
     async fn successful_start_and_acquire_turn_transfers_active_call_without_early_finish() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
+        use std::sync::{Arc, Mutex};
 
-        let cleanup_calls = Arc::new(AtomicUsize::new(0));
-        let hangup_counter = Arc::clone(&cleanup_calls);
-        let finish_counter = Arc::clone(&cleanup_calls);
+        let started_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let started_write = Arc::clone(&started_id);
+        let hangups: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let finishes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
         let mut stages = base_transport_stages();
         stages.push((
             "vchat.startConversation",
-            Box::new(|_| Box::pin(async { Ok(serde_json::json!({})) })),
+            Box::new(move |conv_id| {
+                *started_write.lock().unwrap() = conv_id;
+                Box::pin(async { Ok(serde_json::json!({})) })
+            }),
         ));
         stages.push((
             "vchat.getConversationParams",
@@ -1196,29 +1229,28 @@ mod tests {
                 })
             }),
         ));
-        stages.push((
-            "vchat.hangupConversation",
-            Box::new(move |_| {
-                hangup_counter.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(serde_json::json!({})) })
-            }),
-        ));
-        stages.push((
-            "calls.forceFinish",
-            Box::new(move |_| {
-                finish_counter.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(serde_json::json!({ "response": 1 })) })
-            }),
-        ));
+        record_cleanup_stages(
+            &mut stages,
+            Arc::clone(&hangups),
+            Arc::clone(&finishes),
+            None,
+        );
         let transport = ScriptedCallsTransport::new(stages);
 
         let (creds, active_call) = start_and_acquire_turn_with(&transport, "vk1.a.test-token")
             .await
             .expect("acquisition should succeed");
         tokio::task::yield_now().await;
+        let expected_id = started_id.lock().unwrap().clone().expect("started id");
+        let early_hangups = hangups.lock().unwrap().len();
+        let early_finishes = finishes.lock().unwrap().len();
+        finish_call_with(&transport, &active_call).await;
 
         assert_eq!(creds.primary_address(), "198.51.100.10:3478");
-        assert!(!active_call.conversation_id.is_empty());
-        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(active_call.conversation_id, expected_id);
+        assert_eq!(early_hangups, 0);
+        assert_eq!(early_finishes, 0);
+        assert_eq!(*hangups.lock().unwrap(), vec![expected_id.clone()]);
+        assert_eq!(*finishes.lock().unwrap(), vec![expected_id]);
     }
 }

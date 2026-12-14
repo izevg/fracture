@@ -1,7 +1,7 @@
 //! Trusted platform-specific resolution of the `fracture-relay` sidecar binary.
 //!
 //! Async callers always run resolution on a blocking worker via
-//! [`resolve_relay_executable_async`] so `current_exe()` and Windows/Linux
+//! [`crate::actor::desktop_relay_executable`] so `current_exe()` and Windows/Linux
 //! `Path::is_file()` never stall the Tokio executor. Absence is not permanently
 //! cached, so installing or repairing a sidecar takes effect on the next check.
 

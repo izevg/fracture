@@ -12,8 +12,8 @@ use crate::mobile::discovery::{load_recovery_state_at, plan::boottime_ms};
 use crate::mobile::persistence::{self, RelayRecoveryGrant};
 
 use super::{
-    load_vk_token_if_upgrade_needed, plan_and_register_recovery, prepare_recovery_binding_live,
-    recovery_candidate, tracked, RecoveryCandidate,
+    issue_live_vk_turn, plan_and_register_recovery_with_unseal, recovery_candidate, tracked,
+    RecoveryCandidate, RecoveryPlanRequest,
 };
 
 struct ServiceSecretBox<'env, 'local> {
@@ -114,20 +114,25 @@ extern "system" fn Java_io_fracture_client_vpn_relay_recovery_RelayRecoveryNativ
         let (resolved_dir, consent, candidate, boot) =
             authorize(&mut env, &owner, &data_dir, &grant)?;
         let now = chrono::Utc::now().timestamp();
-        let vk_token = {
-            let secrets = ServiceSecretBox {
-                env: RefCell::new(&mut env),
-                owner: &owner,
-            };
-            load_vk_token_if_upgrade_needed(&candidate.binding, now, &resolved_dir, &secrets)
-        };
-        let plan = plan_and_register_recovery(
-            &candidate,
-            generation,
-            consent,
-            boot,
-            |binding, budget_ms| prepare_recovery_binding_live(binding, vk_token, now, budget_ms),
-            |session_id| still_authorized(&mut env, &owner, &data_dir, &grant, session_id),
+        let plan = plan_and_register_recovery_with_unseal(
+            &mut env,
+            RecoveryPlanRequest {
+                data_dir: &resolved_dir,
+                candidate: &candidate,
+                generation,
+                consent,
+                now,
+                boot_ms: boot,
+            },
+            |env, envelope| {
+                ServiceSecretBox {
+                    env: RefCell::new(env),
+                    owner: &owner,
+                }
+                .unseal(envelope)
+            },
+            |token| issue_live_vk_turn(token, now),
+            |env, session_id| still_authorized(env, &owner, &data_dir, &grant, session_id),
         )?;
         let json = match serde_json::to_string(&plan) {
             Ok(json) => json,

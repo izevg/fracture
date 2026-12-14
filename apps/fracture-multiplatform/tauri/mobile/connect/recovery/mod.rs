@@ -18,7 +18,7 @@ use proxy_core::{IpcErrorKind, ProxyError};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::mobile::discovery::keystore::{RelaySecretBox, SealedManifestEnvelope};
+use crate::mobile::discovery::keystore::SealedManifestEnvelope;
 use crate::mobile::discovery::{canonical_url_digest, plan, LoadedDiscoveryState};
 use crate::mobile::persistence::{RelayRecoveryGrant, RelaySessionIntent};
 use crate::mobile::{build_android_session_spec_for, AndroidRouting};
@@ -30,30 +30,88 @@ struct SealedVkAccountRecord {
     access_token: String,
 }
 
-fn load_sealed_vk_token_at(
+fn load_sealed_vk_token_with<UnsealFn>(
     data_dir: &Path,
-    secrets: &dyn RelaySecretBox,
-) -> Option<Zeroizing<String>> {
+    unseal: UnsealFn,
+) -> Option<Zeroizing<String>>
+where
+    UnsealFn: FnOnce(&SealedManifestEnvelope) -> Result<String, String>,
+{
     let bytes = std::fs::read(data_dir.join(SEALED_VK_AUTH_REL_PATH)).ok()?;
     let envelope: SealedManifestEnvelope = serde_json::from_slice(&bytes).ok()?;
     if !envelope.is_valid_format() {
         return None;
     }
-    let plaintext = Zeroizing::new(secrets.unseal(&envelope).ok()?);
+    let plaintext = Zeroizing::new(unseal(&envelope).ok()?);
     let record: SealedVkAccountRecord = serde_json::from_str(&plaintext).ok()?;
     (!record.access_token.trim().is_empty()).then(|| Zeroizing::new(record.access_token))
 }
 
-fn load_vk_token_if_upgrade_needed(
+fn load_vk_token_if_upgrade_needed<UnsealFn>(
     binding: &BindingV1,
     now: i64,
     data_dir: &Path,
-    secrets: &dyn RelaySecretBox,
-) -> Option<Zeroizing<String>> {
+    unseal: UnsealFn,
+) -> Option<Zeroizing<String>>
+where
+    UnsealFn: FnOnce(&SealedManifestEnvelope) -> Result<String, String>,
+{
     if !relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
         return None;
     }
-    load_sealed_vk_token_at(data_dir, secrets)
+    load_sealed_vk_token_with(data_dir, unseal)
+}
+
+struct RecoveryPlanRequest<'a> {
+    data_dir: &'a Path,
+    candidate: &'a RecoveryCandidate,
+    generation: i64,
+    consent: RelayRecoveryGrant,
+    now: i64,
+    boot_ms: u64,
+}
+
+fn plan_and_register_recovery_with_unseal<Ctx, UnsealFn, IssueFn, IssueFut, AuthFn>(
+    ctx: &mut Ctx,
+    req: RecoveryPlanRequest<'_>,
+    unseal: UnsealFn,
+    issue: IssueFn,
+    still_authorized: AuthFn,
+) -> Option<RecoveryPlan>
+where
+    UnsealFn: FnOnce(&mut Ctx, &SealedManifestEnvelope) -> Result<String, String>,
+    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
+    IssueFut: Future<Output = Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError>>,
+    AuthFn: FnOnce(&mut Ctx, &str) -> bool,
+{
+    let vk_token =
+        load_vk_token_if_upgrade_needed(&req.candidate.binding, req.now, req.data_dir, |env| {
+            unseal(ctx, env)
+        });
+    plan_and_register_recovery(
+        req.candidate,
+        req.generation,
+        req.consent,
+        req.boot_ms,
+        |binding, budget_ms| {
+            prepare_recovery_binding_with_token(binding, vk_token, req.now, budget_ms, issue)
+        },
+        |session_id| still_authorized(ctx, session_id),
+    )
+}
+
+#[cfg(target_os = "android")]
+async fn issue_live_vk_turn(
+    token: Zeroizing<String>,
+    now: i64,
+) -> Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError> {
+    let client = relay_auth::VkCallsClient::new().map_err(relay_auth::map_vk_error)?;
+    let (issued, active_call) = client
+        .start_and_acquire_turn(token.as_str())
+        .await
+        .map_err(relay_auth::map_vk_error)?;
+    let resource: Box<dyn SessionResource> = Box::new(relay_auth::VkCallResource::new(active_call));
+    Ok((issued.to_relay_credentials(now), resource))
 }
 
 fn prepare_recovery_binding_with_token<IssueFn, IssueFut>(
@@ -89,25 +147,6 @@ where
     Ok(PreparedBinding {
         binding: effective_binding,
         resource,
-    })
-}
-
-#[cfg(target_os = "android")]
-fn prepare_recovery_binding_live(
-    binding: &BindingV1,
-    vk_token: Option<Zeroizing<String>>,
-    now: i64,
-    budget_ms: u64,
-) -> Result<PreparedBinding, ProxyError> {
-    prepare_recovery_binding_with_token(binding, vk_token, now, budget_ms, |token| async move {
-        let client = relay_auth::VkCallsClient::new().map_err(relay_auth::map_vk_error)?;
-        let (issued, active_call) = client
-            .start_and_acquire_turn(token.as_str())
-            .await
-            .map_err(relay_auth::map_vk_error)?;
-        let resource: Box<dyn SessionResource> =
-            Box::new(relay_auth::VkCallResource::new(active_call));
-        Ok((issued.to_relay_credentials(now), resource))
     })
 }
 
