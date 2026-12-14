@@ -132,12 +132,12 @@ class FractureVpnService : VpnService() {
     private val reconnectScheduler = ReconnectScheduler(
         postDelayed = { runnable, delayMs -> reconnectHandler.postDelayed(runnable, delayMs) },
         removeCallbacks = { runnable -> reconnectHandler.removeCallbacks(runnable) },
-        dispatchOnLifecycle = { block -> runOnLifecycle(block) },
+        dispatchOnLifecycle = { block -> runOnLifecycle(block = block) },
     )
     private val reconnectTimeoutScheduler = ReconnectScheduler(
         postDelayed = { runnable, delayMs -> reconnectHandler.postDelayed(runnable, delayMs) },
         removeCallbacks = { runnable -> reconnectHandler.removeCallbacks(runnable) },
-        dispatchOnLifecycle = { block -> runOnLifecycle(block) },
+        dispatchOnLifecycle = { block -> runOnLifecycle(block = block) },
     )
     private var relayRecovery: RelayRecoveryAttempt? = null
     private var relayRecoveryTimeout: ScheduledFuture<*>? = null

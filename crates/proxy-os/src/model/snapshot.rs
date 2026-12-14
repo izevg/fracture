@@ -40,9 +40,12 @@ pub struct WinInetSnapshot {
     pub proxy_enable: u32,
     pub proxy_server: String,
     pub proxy_override: String,
-    /// Exact loopback endpoint applied by Fracture when this baseline was captured.
+    /// Exact loopback endpoint committed by Fracture after OS proxy mutation succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_endpoint: Option<ProxyEndpointSnapshot>,
+    /// Exact loopback endpoint staged before an in-flight OS proxy mutation, cleared on commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_endpoint: Option<ProxyEndpointSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +117,7 @@ mod tests {
                     host: Some("127.0.0.1".to_string()),
                     port: Some(TEST_PORT),
                 }),
+                pending_endpoint: None,
             }),
             winhttp: Some(WinHttpSnapshot {
                 proxy: Some(format!("127.0.0.1:{TEST_PORT}")),
@@ -144,5 +148,6 @@ mod tests {
         let wininet = decoded.wininet.expect("wininet snapshot present");
         assert_eq!(wininet.proxy_server, "10.0.0.2:8080");
         assert_eq!(wininet.applied_endpoint, None);
+        assert_eq!(wininet.pending_endpoint, None);
     }
 }

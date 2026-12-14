@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "windows")]
 use crate::error::OsProxyError;
 #[cfg(target_os = "windows")]
-use crate::model::snapshot::ProxySnapshot;
+use crate::model::adapter::SavedSnapshotState;
+#[cfg(target_os = "windows")]
+use crate::model::snapshot::{ProxyEndpointSnapshot, ProxySnapshot};
 
 #[cfg(target_os = "windows")]
 mod adapter;
@@ -29,7 +31,8 @@ pub struct WindowsProxyAdapter {
     pub manage_user_proxy: bool,
     pub manage_winhttp: bool,
     snapshot_path: Option<PathBuf>,
-    pub(crate) saved_snapshot: Mutex<Option<ProxySnapshot>>,
+    snapshot_io_lock: Mutex<()>,
+    pub(crate) saved_snapshot: Mutex<SavedSnapshotState>,
     wininet: Arc<dyn WinInetStore>,
     runner: Arc<dyn CommandRunner>,
 }
@@ -72,12 +75,13 @@ impl WindowsProxyAdapter {
         wininet: Arc<dyn WinInetStore>,
         runner: Arc<dyn CommandRunner>,
     ) -> Self {
-        let saved_snapshot = load_snapshot(snapshot_path.as_deref());
+        let saved_snapshot = load_snapshot_state(snapshot_path.as_deref());
         Self {
             managed_services,
             manage_user_proxy,
             manage_winhttp,
             snapshot_path,
+            snapshot_io_lock: Mutex::new(()),
             saved_snapshot: Mutex::new(saved_snapshot),
             wininet,
             runner,
@@ -122,46 +126,59 @@ impl WindowsProxyAdapter {
         })
     }
 
-    /// Ensures the pre-Fracture baseline snapshot exists on disk before any OS mutation,
-    /// without holding the snapshot mutex across registry or filesystem I/O.
-    pub(crate) fn ensure_baseline_snapshot_saved(&self) -> Result<(), OsProxyError> {
-        let has_saved = self
-            .saved_snapshot
+    /// Stages the pre-Fracture baseline and records `pending_endpoint` atomically on disk
+    /// BEFORE mutating WinINET, preserving the original baseline and any previously committed
+    /// endpoint across crashes or partial registry writes.
+    pub(crate) fn stage_pending_endpoint(&self, host: &str, port: u16) -> Result<(), OsProxyError> {
+        let _io_guard = self
+            .snapshot_io_lock
             .lock()
-            .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?
-            .is_some();
-        if has_saved {
-            return Ok(());
+            .map_err(|_| OsProxyError::OperationFailed("snapshot io lock poisoned".into()))?;
+        let current = self.saved_snapshot_state_inner()?;
+        let mut candidate = match current {
+            SavedSnapshotState::Loaded(snapshot) => *snapshot,
+            SavedSnapshotState::Absent => self.capture_snapshot()?,
+            SavedSnapshotState::Unreadable(reason) => {
+                return Err(OsProxyError::OperationFailed(format!(
+                    "refusing to overwrite unreadable proxy snapshot: {reason}"
+                )));
+            }
+        };
+        if let Some(wininet) = candidate.wininet.as_mut() {
+            wininet.pending_endpoint = Some(ProxyEndpointSnapshot {
+                enabled: true,
+                host: Some(host.to_string()),
+                port: Some(port),
+            });
         }
-
-        let snapshot = self.capture_snapshot()?;
         if self.manage_user_proxy || self.manage_winhttp {
             if let Some(path) = &self.snapshot_path {
-                write_snapshot(path, &snapshot)?;
+                write_snapshot_atomic(path, &candidate)?;
             }
         }
-
         let mut saved = self
             .saved_snapshot
             .lock()
             .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
-        if saved.is_none() {
-            *saved = Some(snapshot);
-        }
+        *saved = SavedSnapshotState::Loaded(Box::new(candidate));
         Ok(())
     }
 
-    /// Commits the exact applied loopback endpoint ONLY after OS proxy mutation succeeded,
-    /// writing to disk outside the mutex and updating memory only after disk write succeeds.
+    /// Commits `applied_endpoint` and clears `pending_endpoint` atomically on disk ONLY
+    /// after OS proxy mutation succeeded; cache updates only after disk write succeeds.
     pub(crate) fn commit_applied_endpoint(
         &self,
         host: &str,
         port: u16,
     ) -> Result<(), OsProxyError> {
-        let Some(mut candidate) = self.saved_snapshot()? else {
+        let _io_guard = self
+            .snapshot_io_lock
+            .lock()
+            .map_err(|_| OsProxyError::OperationFailed("snapshot io lock poisoned".into()))?;
+        let SavedSnapshotState::Loaded(mut candidate) = self.saved_snapshot_state_inner()? else {
             return Ok(());
         };
-        let applied = crate::model::snapshot::ProxyEndpointSnapshot {
+        let applied = ProxyEndpointSnapshot {
             enabled: true,
             host: Some(host.to_string()),
             port: Some(port),
@@ -169,34 +186,42 @@ impl WindowsProxyAdapter {
         let Some(wininet) = candidate.wininet.as_mut() else {
             return Ok(());
         };
-        if wininet.applied_endpoint.as_ref() == Some(&applied) {
-            return Ok(());
-        }
         wininet.applied_endpoint = Some(applied);
+        wininet.pending_endpoint = None;
         if let Some(path) = &self.snapshot_path {
-            write_snapshot(path, &candidate)?;
+            write_snapshot_atomic(path, &candidate)?;
         }
         let mut saved = self
             .saved_snapshot
             .lock()
             .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
-        *saved = Some(candidate);
+        *saved = SavedSnapshotState::Loaded(candidate);
         Ok(())
     }
 
-    pub fn saved_snapshot(&self) -> Result<Option<ProxySnapshot>, OsProxyError> {
+    pub(crate) fn saved_snapshot_state_inner(&self) -> Result<SavedSnapshotState, OsProxyError> {
         self.saved_snapshot
             .lock()
             .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))
             .map(|saved| saved.clone())
     }
 
-    /// Removes the persisted file first; memory is cleared only once the file is gone.
+    pub(crate) fn saved_snapshot(&self) -> Result<Option<ProxySnapshot>, OsProxyError> {
+        match self.saved_snapshot_state_inner()? {
+            SavedSnapshotState::Loaded(snapshot) => Ok(Some(*snapshot)),
+            SavedSnapshotState::Absent => Ok(None),
+            SavedSnapshotState::Unreadable(reason) => Err(OsProxyError::OperationFailed(format!(
+                "saved proxy snapshot is unreadable: {reason}"
+            ))),
+        }
+    }
+
+    /// Removes the persisted file outside the cache lock; memory is cleared only once the file is gone.
     pub(crate) fn clear_saved_snapshot(&self) -> Result<(), OsProxyError> {
-        let mut saved = self
-            .saved_snapshot
+        let _io_guard = self
+            .snapshot_io_lock
             .lock()
-            .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
+            .map_err(|_| OsProxyError::OperationFailed("snapshot io lock poisoned".into()))?;
 
         if let Some(path) = &self.snapshot_path {
             match std::fs::remove_file(path) {
@@ -211,7 +236,11 @@ impl WindowsProxyAdapter {
             }
         }
 
-        *saved = None;
+        let mut saved = self
+            .saved_snapshot
+            .lock()
+            .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
+        *saved = SavedSnapshotState::Absent;
         Ok(())
     }
 
@@ -275,14 +304,35 @@ impl WindowsProxyAdapter {
 }
 
 #[cfg(target_os = "windows")]
-fn load_snapshot(path: Option<&Path>) -> Option<ProxySnapshot> {
-    let path = path?;
-    let contents = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&contents).ok()
+fn load_snapshot_state(path: Option<&Path>) -> SavedSnapshotState {
+    let Some(path) = path else {
+        return SavedSnapshotState::Absent;
+    };
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SavedSnapshotState::Absent;
+        }
+        Err(error) => {
+            return SavedSnapshotState::Unreadable(format!(
+                "failed to read snapshot {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    match serde_json::from_str::<ProxySnapshot>(&contents) {
+        Ok(snapshot) => SavedSnapshotState::Loaded(Box::new(snapshot)),
+        Err(error) => SavedSnapshotState::Unreadable(format!(
+            "failed to parse snapshot {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn write_snapshot(path: &Path, snapshot: &ProxySnapshot) -> Result<(), OsProxyError> {
+fn write_snapshot_atomic(path: &Path, snapshot: &ProxySnapshot) -> Result<(), OsProxyError> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             OsProxyError::OperationFailed(format!(
@@ -295,9 +345,30 @@ fn write_snapshot(path: &Path, snapshot: &ProxySnapshot) -> Result<(), OsProxyEr
     let json = serde_json::to_string_pretty(snapshot).map_err(|error| {
         OsProxyError::OperationFailed(format!("failed to serialize snapshot: {error}"))
     })?;
-    std::fs::write(path, json).map_err(|error| {
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&tmp).map_err(|error| {
         OsProxyError::OperationFailed(format!(
-            "failed to write snapshot to {}: {error}",
+            "failed to create temp snapshot {}: {error}",
+            tmp.display()
+        ))
+    })?;
+    file.write_all(json.as_bytes()).map_err(|error| {
+        OsProxyError::OperationFailed(format!(
+            "failed to write temp snapshot {}: {error}",
+            tmp.display()
+        ))
+    })?;
+    file.sync_all().map_err(|error| {
+        OsProxyError::OperationFailed(format!(
+            "failed to sync temp snapshot {}: {error}",
+            tmp.display()
+        ))
+    })?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        OsProxyError::OperationFailed(format!(
+            "failed to replace snapshot {}: {error}",
             path.display()
         ))
     })

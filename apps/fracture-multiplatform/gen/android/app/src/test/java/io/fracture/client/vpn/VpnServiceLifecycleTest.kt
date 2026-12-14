@@ -189,9 +189,10 @@ class VpnServiceLifecycleTest {
         posted[0].run()
         scheduler.cancel()
         lifecycleQueue[0].invoke()
+        val armed = scheduler.isArmed()
 
         assertEquals(0, executed)
-        assertFalse(scheduler.isArmed())
+        assertFalse(armed)
     }
 
     @Test
@@ -212,9 +213,10 @@ class VpnServiceLifecycleTest {
         posted[1].run()
         lifecycleQueue[0].invoke()
         lifecycleQueue[1].invoke()
+        val armed = scheduler.isArmed()
 
         assertEquals(listOf(posted[0]), removed)
         assertEquals(listOf("second"), fired)
-        assertFalse(scheduler.isArmed())
+        assertFalse(armed)
     }
 }

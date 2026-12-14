@@ -631,28 +631,50 @@ pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn disable_owned_current_user_proxy_blocking() -> Result<(), String> {
-    use proxy_os::model::adapter::{plan_offline_user_proxy_cleanup, OfflineProxyCleanupPlan};
+fn load_offline_cleanup_plan(
+    adapter: &dyn proxy_os::model::adapter::SystemProxyAdapter,
+) -> Result<
+    (
+        proxy_os::model::adapter::OfflineProxyCleanupPlan,
+        proxy_os::model::adapter::SavedSnapshotState,
+    ),
+    String,
+> {
+    use proxy_os::model::adapter::{
+        plan_offline_user_proxy_cleanup, OfflineProxyCleanupPlan, SavedSnapshotState,
+    };
 
-    let adapter = current_user_adapter();
-    let saved = adapter
-        .saved_snapshot()
+    let saved_state = adapter
+        .saved_snapshot_state()
         .map_err(|error| format!("Failed to inspect saved proxy snapshot: {error}"))?;
+    if let SavedSnapshotState::Unreadable(reason) = &saved_state {
+        return Err(format!("Saved proxy snapshot is unreadable: {reason}"));
+    }
     let report = adapter
         .status()
         .map_err(|error| format!("Failed to read current user proxy settings: {error}"))?;
     let Some(layer) = report.user_proxy.as_ref() else {
-        return Ok(());
+        return Ok((OfflineProxyCleanupPlan::LeaveUntouched, saved_state));
     };
-    match plan_offline_user_proxy_cleanup(
+    let plan = plan_offline_user_proxy_cleanup(
         layer,
-        saved.as_ref(),
+        &saved_state,
         proxy_core::consts::net::LOOPBACK_HOST,
         proxy_core::consts::net::DEFAULT_MIXED_PORT,
-    ) {
+    );
+    Ok((plan, saved_state))
+}
+
+#[cfg(target_os = "windows")]
+fn disable_owned_current_user_proxy_blocking() -> Result<(), String> {
+    use proxy_os::model::adapter::{OfflineProxyCleanupPlan, SavedSnapshotState};
+
+    let adapter = current_user_adapter();
+    let (plan, saved_state) = load_offline_cleanup_plan(adapter.as_ref())?;
+    match plan {
         OfflineProxyCleanupPlan::LeaveUntouched => Ok(()),
         OfflineProxyCleanupPlan::RestoreSnapshot => {
-            let Some(snapshot) = saved.as_ref() else {
+            let SavedSnapshotState::Loaded(snapshot) = &saved_state else {
                 return Ok(());
             };
             adapter
@@ -679,34 +701,30 @@ pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
 /// the active Windows HKCU proxy, so stale-proxy recovery fires without touching foreign proxies.
 #[cfg(target_os = "windows")]
 pub(crate) async fn enrich_offline_user_proxy_status(snapshot: &mut proxy_core::StatusSnapshot) {
-    let owned = tokio::task::spawn_blocking(|| {
-        use proxy_os::model::adapter::{plan_offline_user_proxy_cleanup, OfflineProxyCleanupPlan};
+    match inspect_offline_user_proxy_owned().await {
+        Ok(true) => {
+            snapshot.proxy.user_proxy_enabled = true;
+            snapshot.proxy.enabled = true;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            log::warn!("[fracture] offline HKCU proxy inspection failed: {error}");
+        }
+    }
+}
 
+#[cfg(target_os = "windows")]
+async fn inspect_offline_user_proxy_owned() -> Result<bool, String> {
+    tokio::task::spawn_blocking(|| {
         let adapter = current_user_adapter();
-        let saved = adapter.saved_snapshot().ok().flatten();
-        let Ok(report) = adapter.status() else {
-            return false;
-        };
-        let Some(layer) = report.user_proxy.as_ref() else {
-            return false;
-        };
-        !matches!(
-            plan_offline_user_proxy_cleanup(
-                layer,
-                saved.as_ref(),
-                proxy_core::consts::net::LOOPBACK_HOST,
-                proxy_core::consts::net::DEFAULT_MIXED_PORT,
-            ),
-            OfflineProxyCleanupPlan::LeaveUntouched
-        )
+        let (plan, _) = load_offline_cleanup_plan(adapter.as_ref())?;
+        Ok(!matches!(
+            plan,
+            proxy_os::model::adapter::OfflineProxyCleanupPlan::LeaveUntouched
+        ))
     })
     .await
-    .unwrap_or(false);
-
-    if owned {
-        snapshot.proxy.user_proxy_enabled = true;
-        snapshot.proxy.enabled = true;
-    }
+    .map_err(|error| format!("offline proxy inspection task failed: {error}"))?
 }
 
 #[cfg(not(target_os = "windows"))]

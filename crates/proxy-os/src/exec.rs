@@ -155,7 +155,14 @@ impl ReapableChild for Child {
     }
 
     fn wait_reap(&mut self) {
-        let _ = self.wait();
+        loop {
+            match self.wait() {
+                Ok(_) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if is_already_reaped_error(&error) => return,
+                Err(_) => return,
+            }
+        }
     }
 }
 
@@ -535,7 +542,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn with_reader_metrics<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
         let metrics = Arc::new(ReaderMetrics {
             started: std::sync::atomic::AtomicUsize::new(0),
@@ -558,7 +564,7 @@ mod tests {
         let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
             run_os_process_with_budgets(
                 "/bin/sh",
-                &["-c", "/bin/sleep 3 & /bin/sleep 30"],
+                &["-c", "/bin/sleep 1 & exec /bin/sleep 30"],
                 Duration::from_millis(80),
                 Duration::from_millis(60),
                 Duration::from_millis(60),
@@ -585,7 +591,7 @@ mod tests {
         let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
             run_os_process_with_budgets(
                 "/bin/sh",
-                &["-c", "/bin/sleep 3 & exit 0"],
+                &["-c", "/bin/sleep 1 & exit 0"],
                 Duration::from_secs(2),
                 Duration::from_millis(60),
                 Duration::from_millis(80),
@@ -606,31 +612,89 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_inherited_pipe_descendant_cancels_both_readers_on_timeout() {
+        let started_at = Instant::now();
+        let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
+            run_os_process_with_budgets(
+                "cmd",
+                &[
+                    "/C",
+                    "start /B ping -n 3 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul",
+                ],
+                Duration::from_millis(120),
+                Duration::from_millis(80),
+                Duration::from_millis(80),
+            )
+        });
+        let error = outcome.expect_err("windows timed-out process with descendant must fail");
+
+        assert!(started_at.elapsed() < Duration::from_secs(3));
+        assert_eq!(started_readers, 2);
+        assert_eq!(active_readers, 0);
+        assert!(matches!(
+            error,
+            OsProxyError::Command {
+                kind: CommandFailureKind::Timeout,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_normal_exit_with_both_pipes_inherited_cancels_both_readers() {
+        let started_at = Instant::now();
+        let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
+            run_os_process_with_budgets(
+                "cmd",
+                &["/C", "start /B ping -n 3 127.0.0.1 >nul & exit /B 0"],
+                Duration::from_secs(2),
+                Duration::from_millis(80),
+                Duration::from_millis(100),
+            )
+        });
+        let error =
+            outcome.expect_err("windows normal exit with inherited pipes must time out cleanly");
+
+        assert!(started_at.elapsed() < Duration::from_secs(3));
+        assert_eq!(started_readers, 2);
+        assert_eq!(active_readers, 0);
+        assert!(matches!(
+            error,
+            OsProxyError::Command {
+                kind: CommandFailureKind::Timeout,
+                ..
+            }
+        ));
+    }
+
+    struct ScriptedChild {
+        outcomes: std::collections::VecDeque<std::io::Result<bool>>,
+        observed_calls: Arc<std::sync::atomic::AtomicUsize>,
+        waited: Arc<AtomicBool>,
+    }
+
+    impl ReapableChild for ScriptedChild {
+        fn try_reap(&mut self) -> std::io::Result<bool> {
+            self.observed_calls.fetch_add(1, Ordering::SeqCst);
+            self.outcomes.pop_front().unwrap_or(Ok(false))
+        }
+
+        fn wait_reap(&mut self) {
+            self.waited.store(true, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn reap_with_budget_collects_child_after_delayed_exit() {
-        struct DelayedChild {
-            remaining_pending: usize,
-            waited: Arc<AtomicBool>,
-        }
-
-        impl ReapableChild for DelayedChild {
-            fn try_reap(&mut self) -> std::io::Result<bool> {
-                if self.remaining_pending == 0 {
-                    return Ok(true);
-                }
-                self.remaining_pending -= 1;
-                Ok(false)
-            }
-
-            fn wait_reap(&mut self) {
-                self.waited.store(true, Ordering::SeqCst);
-            }
-        }
-
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let waited = Arc::new(AtomicBool::new(false));
         let mut spawn_called = false;
-        let child = DelayedChild {
-            remaining_pending: 2,
+        let child = ScriptedChild {
+            outcomes: std::collections::VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+            observed_calls: Arc::clone(&calls),
             waited: Arc::clone(&waited),
         };
 
@@ -639,29 +703,70 @@ mod tests {
             Err(c)
         });
 
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(!spawn_called);
+        assert!(!waited.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reap_with_budget_retries_transient_error_until_collected() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waited = Arc::new(AtomicBool::new(false));
+        let mut spawn_called = false;
+        let child = ScriptedChild {
+            outcomes: std::collections::VecDeque::from([
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "EINTR",
+                )),
+                Ok(true),
+            ]),
+            observed_calls: Arc::clone(&calls),
+            waited: Arc::clone(&waited),
+        };
+
+        reap_with_budget(child, Duration::from_millis(200), |c| {
+            spawn_called = true;
+            Err(c)
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!spawn_called);
+        assert!(!waited.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reap_with_budget_stops_immediately_when_child_is_already_reaped() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waited = Arc::new(AtomicBool::new(false));
+        let mut spawn_called = false;
+        let child = ScriptedChild {
+            outcomes: std::collections::VecDeque::from([Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "already reaped",
+            ))]),
+            observed_calls: Arc::clone(&calls),
+            waited: Arc::clone(&waited),
+        };
+
+        reap_with_budget(child, Duration::from_millis(200), |c| {
+            spawn_called = true;
+            Err(c)
+        });
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!spawn_called);
         assert!(!waited.load(Ordering::SeqCst));
     }
 
     #[test]
     fn reap_with_budget_falls_back_to_blocking_wait_when_reaper_spawn_fails() {
-        struct StubbornChild {
-            waited: Arc<AtomicBool>,
-        }
-
-        impl ReapableChild for StubbornChild {
-            fn try_reap(&mut self) -> std::io::Result<bool> {
-                Ok(false)
-            }
-
-            fn wait_reap(&mut self) {
-                self.waited.store(true, Ordering::SeqCst);
-            }
-        }
-
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let waited = Arc::new(AtomicBool::new(false));
         let mut spawn_attempted = false;
-        let child = StubbornChild {
+        let child = ScriptedChild {
+            outcomes: std::collections::VecDeque::new(),
+            observed_calls: Arc::clone(&calls),
             waited: Arc::clone(&waited),
         };
 
