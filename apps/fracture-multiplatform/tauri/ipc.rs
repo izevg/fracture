@@ -37,6 +37,15 @@ impl TrayError {
         }
     }
 
+    /// True only when the background service could not be reached or timed out,
+    /// never for explicit service rejections, permission denials, or malformed responses.
+    pub fn is_service_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Self::Ipc(error) if matches!(error.kind, IpcErrorKind::Io | IpcErrorKind::ServiceBusy)
+        )
+    }
+
     pub fn unexpected(kind: IpcErrorKind, message: impl Into<String>) -> Self {
         Self::Unexpected(ProxyError::with_kind(kind, kind.as_code(), message))
     }

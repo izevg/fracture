@@ -144,11 +144,16 @@ where
 {
     match ipc_result {
         Ok(()) => disable_user().await,
-        Err(error @ TrayError::Ipc(_)) => {
+        Err(error) if error.is_service_unavailable() => {
             // Service is unreachable; still restore Fracture-owned HKCU proxy so the user
-            // regains network access, while surfacing the IPC failure.
-            let _ = disable_owned_user().await;
-            Err(error.into_message())
+            // regains network access, while preserving both the IPC and any cleanup failure.
+            let ipc_message = error.into_message();
+            match disable_owned_user().await {
+                Ok(()) => Err(ipc_message),
+                Err(cleanup_error) => Err(format!(
+                    "{ipc_message} (offline user proxy cleanup also failed: {cleanup_error})"
+                )),
+            }
         }
         Err(error) => Err(error.into_message()),
     }
@@ -614,11 +619,13 @@ pub(crate) async fn disable_current_user_proxy() -> Result<(), String> {
     Ok(())
 }
 
-/// Restores Windows HKCU proxy when the service is unreachable without touching foreign proxies:
-/// restores Fracture's saved snapshot only when live HKCU still points to loopback, otherwise
-/// clears only Fracture's default loopback port.
+/// Restores Windows HKCU proxy when the service is unreachable without touching foreign
+/// proxies or unrelated loopback proxies: restores a validated saved snapshot only when
+/// live HKCU still matches the exact endpoint Fracture applied.
 #[cfg(target_os = "windows")]
 pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
+    use proxy_os::model::adapter::{plan_offline_user_proxy_cleanup, OfflineProxyCleanupPlan};
+
     let adapter = current_user_adapter();
     let report = adapter
         .status()
@@ -626,23 +633,27 @@ pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
     let Some(layer) = report.user_proxy.as_ref() else {
         return Ok(());
     };
-    let snapshot_exists = current_user_state_dir()
-        .join("proxy-snapshot.json")
-        .exists();
-    if !is_offline_user_proxy_owned(layer, snapshot_exists) {
-        return Ok(());
+    let snapshot_json =
+        std::fs::read_to_string(current_user_state_dir().join("proxy-snapshot.json")).ok();
+    match plan_offline_user_proxy_cleanup(
+        layer,
+        snapshot_json.as_deref(),
+        proxy_core::consts::net::LOOPBACK_HOST,
+        proxy_core::consts::net::DEFAULT_MIXED_PORT,
+    ) {
+        OfflineProxyCleanupPlan::LeaveUntouched => Ok(()),
+        OfflineProxyCleanupPlan::RestoreSnapshot(snapshot) => adapter
+            .restore_and_forget(&snapshot)
+            .map_err(|error| format!("Failed to restore current user proxy settings: {error}")),
+        OfflineProxyCleanupPlan::ClearOwnedDefault => adapter
+            .disable_owned(
+                proxy_core::consts::net::LOOPBACK_HOST,
+                proxy_core::consts::net::DEFAULT_MIXED_PORT,
+            )
+            .map_err(|error| {
+                format!("Failed to clear orphaned current user proxy settings: {error}")
+            }),
     }
-    if snapshot_exists {
-        return adapter
-            .disable()
-            .map_err(|error| format!("Failed to restore current user proxy settings: {error}"));
-    }
-    adapter
-        .disable_owned(
-            proxy_core::consts::net::LOOPBACK_HOST,
-            proxy_core::consts::net::DEFAULT_MIXED_PORT,
-        )
-        .map_err(|error| format!("Failed to clear orphaned current user proxy settings: {error}"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -650,36 +661,29 @@ pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn is_offline_user_proxy_owned(
-    layer: &proxy_os::model::adapter::ProxyLayerStatus,
-    snapshot_exists: bool,
-) -> bool {
-    if snapshot_exists {
-        // Never trust a stale snapshot over a foreign (non-loopback) corporate proxy.
-        return proxy_os::model::adapter::layer_targets_only_loopback(layer);
-    }
-    proxy_os::model::adapter::layer_is_owned(
-        layer,
-        proxy_core::consts::net::LOOPBACK_HOST,
-        proxy_core::consts::net::DEFAULT_MIXED_PORT,
-    )
-}
-
 /// Enriches an offline status snapshot (when the service is unreachable) only if Fracture owns
 /// the active Windows HKCU proxy, so stale-proxy recovery fires without touching foreign proxies.
 #[cfg(target_os = "windows")]
 pub(crate) fn enrich_offline_user_proxy_status(snapshot: &mut proxy_core::StatusSnapshot) {
+    use proxy_os::model::adapter::{plan_offline_user_proxy_cleanup, OfflineProxyCleanupPlan};
+
     let Ok(report) = current_user_adapter().status() else {
         return;
     };
     let Some(layer) = report.user_proxy.as_ref() else {
         return;
     };
-    let snapshot_exists = current_user_state_dir()
-        .join("proxy-snapshot.json")
-        .exists();
-    if is_offline_user_proxy_owned(layer, snapshot_exists) {
+    let snapshot_json =
+        std::fs::read_to_string(current_user_state_dir().join("proxy-snapshot.json")).ok();
+    if !matches!(
+        plan_offline_user_proxy_cleanup(
+            layer,
+            snapshot_json.as_deref(),
+            proxy_core::consts::net::LOOPBACK_HOST,
+            proxy_core::consts::net::DEFAULT_MIXED_PORT,
+        ),
+        OfflineProxyCleanupPlan::LeaveUntouched
+    ) {
         snapshot.proxy.user_proxy_enabled = true;
         snapshot.proxy.enabled = true;
     }
@@ -899,75 +903,48 @@ mod tests {
         assert_eq!(result, Err("peer rejected".to_string()));
     }
 
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn offline_user_proxy_ignores_foreign_corporate_proxy_even_when_stale_snapshot_exists() {
-        let foreign = proxy_os::model::adapter::ProxyEndpointStatus {
-            enabled: true,
-            host: Some("10.0.0.5".into()),
-            port: Some(8080),
-        };
-        let layer = proxy_os::model::adapter::ProxyLayerStatus {
-            enabled: true,
-            http: foreign.clone(),
-            https: foreign.clone(),
-            socks: foreign,
-        };
+    #[tokio::test]
+    async fn disable_proxy_preserves_both_ipc_and_offline_cleanup_errors() {
+        let ipc_error = TrayError::Ipc(proxy_core::ProxyError::with_kind(
+            IpcErrorKind::Io,
+            "io",
+            "service unreachable",
+        ));
+        let result = finish_disable_proxy(
+            Err(ipc_error),
+            || async { panic!("must not call blind disable when IPC failed") },
+            || async { Err("registry access denied".to_string()) },
+        )
+        .await;
 
-        assert!(!is_offline_user_proxy_owned(&layer, true));
+        assert_eq!(
+            result,
+            Err(
+                "service unreachable (offline user proxy cleanup also failed: registry access denied)"
+                    .to_string()
+            )
+        );
     }
 
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn offline_user_proxy_ignores_foreign_corporate_proxy_without_snapshot() {
-        let foreign = proxy_os::model::adapter::ProxyEndpointStatus {
-            enabled: true,
-            host: Some("10.0.0.5".into()),
-            port: Some(8080),
-        };
-        let layer = proxy_os::model::adapter::ProxyLayerStatus {
-            enabled: true,
-            http: foreign.clone(),
-            https: foreign.clone(),
-            socks: foreign,
-        };
+    #[tokio::test]
+    async fn disable_proxy_does_not_run_offline_cleanup_on_permission_denied_ipc_error() {
+        let mut owned_restore_called = false;
+        let denied = TrayError::Ipc(proxy_core::ProxyError::with_kind(
+            IpcErrorKind::Unauthorized,
+            "unauthorized",
+            "permission denied",
+        ));
+        let result = finish_disable_proxy(
+            Err(denied),
+            || async { panic!("must not call blind disable on permission denied") },
+            || async {
+                owned_restore_called = true;
+                Ok(())
+            },
+        )
+        .await;
 
-        assert!(!is_offline_user_proxy_owned(&layer, false));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn offline_user_proxy_detects_fracture_loopback_proxy_without_snapshot() {
-        let owned = proxy_os::model::adapter::ProxyEndpointStatus {
-            enabled: true,
-            host: Some(proxy_core::consts::net::LOOPBACK_HOST.into()),
-            port: Some(proxy_core::consts::net::DEFAULT_MIXED_PORT),
-        };
-        let layer = proxy_os::model::adapter::ProxyLayerStatus {
-            enabled: true,
-            http: owned.clone(),
-            https: owned.clone(),
-            socks: owned,
-        };
-
-        assert!(is_offline_user_proxy_owned(&layer, false));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn offline_user_proxy_detects_saved_snapshot_even_on_custom_port() {
-        let custom_port = proxy_os::model::adapter::ProxyEndpointStatus {
-            enabled: true,
-            host: Some(proxy_core::consts::net::LOOPBACK_HOST.into()),
-            port: Some(18080),
-        };
-        let layer = proxy_os::model::adapter::ProxyLayerStatus {
-            enabled: true,
-            http: custom_port.clone(),
-            https: custom_port.clone(),
-            socks: custom_port,
-        };
-
-        assert!(is_offline_user_proxy_owned(&layer, true));
+        assert!(!owned_restore_called);
+        assert_eq!(result, Err("permission denied".to_string()));
     }
 }

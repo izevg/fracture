@@ -127,3 +127,34 @@ internal class PendingStartTracker {
     @Synchronized
     fun latestDelivered(): Int = latestDelivered
 }
+
+/**
+ * Tracks a single active delayed callback (reconnect retry or watchdog timeout) so an
+ * already-queued callback that was cancelled or superseded before running on the
+ * lifecycle executor is deterministically ignored.
+ */
+internal class ScheduledCallbackSlot<T : Any> {
+    private var current: T? = null
+
+    fun isArmed(): Boolean = current != null
+
+    fun arm(token: T): T? {
+        val previous = current
+        current = token
+        return previous
+    }
+
+    fun cancel(): T? {
+        val previous = current
+        current = null
+        return previous
+    }
+
+    fun claim(token: T): Boolean {
+        if (current !== token) {
+            return false
+        }
+        current = null
+        return true
+    }
+}

@@ -456,34 +456,39 @@ mod tests {
 
     #[tokio::test]
     async fn accept_from_pool_recycles_failed_slot_and_accepts_next_ready_slot() {
-        #[derive(Debug, PartialEq, Eq)]
         struct FakeSlot {
             id: usize,
-            outcome: Option<std::io::ErrorKind>,
+            connect: fn() -> std::io::Result<()>,
+        }
+
+        fn broken_pipe_err() -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "client dropped",
+            ))
+        }
+
+        fn ready_ok() -> std::io::Result<()> {
+            Ok(())
         }
 
         impl PipeSlot for FakeSlot {
             fn connect_fut(
                 &self,
             ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> {
-                let outcome = self.outcome;
-                Box::pin(async move {
-                    match outcome {
-                        Some(kind) => Err(std::io::Error::new(kind, "client dropped")),
-                        None => Ok(()),
-                    }
-                })
+                let connect = self.connect;
+                Box::pin(async move { connect() })
             }
         }
 
         let mut servers = vec![
             FakeSlot {
                 id: 1,
-                outcome: Some(std::io::ErrorKind::BrokenPipe),
+                connect: broken_pipe_err,
             },
             FakeSlot {
                 id: 2,
-                outcome: None,
+                connect: ready_ok,
             },
         ];
         let mut cursor = 0usize;
@@ -492,7 +497,10 @@ mod tests {
         let accepted = accept_from_pool(&mut servers, &mut cursor, || {
             let id = next_id;
             next_id += 1;
-            Ok(FakeSlot { id, outcome: None })
+            Ok(FakeSlot {
+                id,
+                connect: ready_ok,
+            })
         })
         .await
         .expect("accept loop must recycle broken slot and return next healthy slot");
@@ -501,6 +509,17 @@ mod tests {
         assert_eq!(servers[0].id, 10);
         assert_eq!(servers[1].id, 11);
         assert_eq!(cursor, 0);
+    }
+
+    async fn echo_first_live_client(listener: PlatformListener) {
+        loop {
+            let mut stream = listener.accept().await.expect("listener must stay alive");
+            let mut byte = [0u8; 1];
+            if stream.read_exact(&mut byte).await.is_ok() {
+                stream.write_all(&byte).await.expect("echo live client");
+                return;
+            }
+        }
     }
 
     #[tokio::test]
@@ -519,31 +538,21 @@ mod tests {
             drop(dropped);
         }
 
-        let server = tokio::spawn(async move {
-            loop {
-                let mut stream = listener.accept().await.expect("listener must stay alive");
-                let mut byte = [0u8; 1];
-                if stream.read_exact(&mut byte).await.is_ok() {
-                    stream.write_all(&byte).await.expect("echo live client");
-                    return;
-                }
-            }
-        });
-
+        let server = tokio::spawn(echo_first_live_client(listener));
         let endpoint = pipe.clone();
-        let roundtrip = async {
+        let reply = tokio::time::timeout(Duration::from_secs(5), async move {
             let mut client = PlatformStream::connect(&endpoint)
                 .await
                 .expect("live client must connect after abrupt drops");
             client.write_all(&[0x5Au8]).await.expect("write probe");
             let mut reply = [0u8; 1];
             client.read_exact(&mut reply).await.expect("read probe");
-            assert_eq!(reply, [0x5Au8]);
             server.await.expect("server task");
-        };
+            reply
+        })
+        .await
+        .expect("live client roundtrip after abrupt drops must finish");
 
-        tokio::time::timeout(Duration::from_secs(5), roundtrip)
-            .await
-            .expect("live client roundtrip after abrupt drops must finish");
+        assert_eq!(reply, [0x5Au8]);
     }
 }

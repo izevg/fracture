@@ -132,4 +132,31 @@ class VpnServiceLifecycleTest {
 
         assertEquals(VpnServiceLifecycle.NetworkLossAction.IGNORE, action)
     }
+
+    @Test
+    fun scheduledCallbackSlot_rejectsQueuedCallbackAfterCancel() {
+        val slot = ScheduledCallbackSlot<Any>()
+        val token = Any()
+        slot.arm(token)
+        val cancelled = slot.cancel()
+
+        val claimed = slot.claim(token)
+
+        assertEquals(token, cancelled)
+        assertFalse(claimed)
+    }
+
+    @Test
+    fun scheduledCallbackSlot_rejectsSupersededCallbackAndClaimsLatestOnce() {
+        val slot = ScheduledCallbackSlot<Any>()
+        val first = Any()
+        val second = Any()
+        slot.arm(first)
+        val replaced = slot.arm(second)
+
+        assertEquals(first, replaced)
+        assertFalse(slot.claim(first))
+        assertTrue(slot.claim(second))
+        assertFalse(slot.claim(second))
+    }
 }

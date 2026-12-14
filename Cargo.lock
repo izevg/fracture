@@ -2720,6 +2720,7 @@ dependencies = [
  "core-foundation",
  "gio 0.22.11",
  "ipnet",
+ "libc",
  "proxy-core",
  "proxy-ipc",
  "serde",

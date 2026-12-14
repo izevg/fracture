@@ -130,9 +130,9 @@ where
     match ipc_result {
         Ok(()) => disable_user().await,
         // On Windows, the tray owns the HKCU proxy layer; restore Fracture's layer only when
-        // the background service is genuinely unreachable (`TrayError::Ipc`), never hiding an
-        // explicit service rejection (`TrayError::Service`).
-        Err(TrayError::Ipc(_)) if is_windows => disable_owned_user().await,
+        // the background service is genuinely unavailable (`Io`/`ServiceBusy`), never hiding
+        // explicit rejections, permission denials, or malformed IPC responses.
+        Err(error) if is_windows && error.is_service_unavailable() => disable_owned_user().await,
         Err(error) => Err(error.into_message()),
     }
 }
@@ -402,5 +402,28 @@ mod tests {
 
         assert!(!owned_called);
         assert_eq!(result, Err("service stopped".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stale_proxy_recovery_on_windows_does_not_fallback_on_malformed_ipc_response() {
+        let mut owned_called = false;
+        let malformed = TrayError::Ipc(proxy_core::ProxyError::with_kind(
+            proxy_core::IpcErrorKind::InvalidInput,
+            "invalid_input",
+            "invalid response",
+        ));
+        let result = resolve_stale_proxy_recovery(
+            Err(malformed),
+            true,
+            || async { panic!("must not call blind disable on malformed response") },
+            || async {
+                owned_called = true;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(!owned_called);
+        assert_eq!(result, Err("invalid response".to_string()));
     }
 }

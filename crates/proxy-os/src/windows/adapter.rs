@@ -10,7 +10,7 @@ use super::WindowsProxyAdapter;
 
 impl SystemProxyAdapter for WindowsProxyAdapter {
     fn enable(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), OsProxyError> {
-        self.ensure_snapshot_saved()?;
+        self.ensure_snapshot_saved(host, port)?;
         if self.manage_user_proxy {
             self.wininet.enable(host, port, bypass)?;
         }
@@ -85,6 +85,15 @@ impl SystemProxyAdapter for WindowsProxyAdapter {
         self.capture_snapshot()
     }
 
+    fn clear_loopback_orphan(&self, host: &str, port: u16) -> Result<bool, OsProxyError> {
+        self.clear_owned(host, port)
+    }
+
+    fn disable_owned(&self, host: &str, port: u16) -> Result<(), OsProxyError> {
+        let _ = self.clear_owned(host, port)?;
+        Ok(())
+    }
+
     fn restore(&self, snapshot: &ProxySnapshot) -> Result<(), OsProxyError> {
         self.restore_layers(snapshot)
     }
@@ -92,14 +101,6 @@ impl SystemProxyAdapter for WindowsProxyAdapter {
     fn restore_and_forget(&self, snapshot: &ProxySnapshot) -> Result<(), OsProxyError> {
         self.restore_layers(snapshot)?;
         self.clear_saved_snapshot()
-    }
-
-    fn disable_owned(&self, host: &str, port: u16) -> Result<(), OsProxyError> {
-        self.clear_owned(host, port).map(|_| ())
-    }
-
-    fn clear_loopback_orphan(&self, host: &str, port: u16) -> Result<bool, OsProxyError> {
-        self.clear_owned(host, port)
     }
 }
 
@@ -179,6 +180,7 @@ mod tests {
                     proxy_enable: 0,
                     proxy_server: String::new(),
                     proxy_override: String::new(),
+                    applied_endpoint: None,
                 }),
                 calls: Mutex::new(Vec::new()),
             }
@@ -255,6 +257,7 @@ mod tests {
             proxy_enable: 1,
             proxy_server: "10.0.0.2:8080".into(),
             proxy_override: "<local>".into(),
+            applied_endpoint: None,
         };
         adapter
             .saved_snapshot

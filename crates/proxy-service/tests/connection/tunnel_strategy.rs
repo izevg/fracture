@@ -641,9 +641,12 @@ async fn same_interface_gateway_change_does_not_retrigger_after_commit() {
     let new_gw: std::net::Ipv4Addr = "172.20.10.1".parse().unwrap();
     let (h, initial_connect, _added) = connect_and_move_gateway_on_same_interface(new_gw).await;
     let adds_after_commit = h.count("routes:add:");
+    let polls_after_commit = h.count("routes:physical_default:");
 
-    // Wait past several physical-poll ticks (20ms interval in harness).
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    h.wait_for("several quiet physical_default polls after commit", |h| {
+        h.count("routes:physical_default:") >= polls_after_commit + 4
+    })
+    .await;
     let adds_after_quiet_polls = h.count("routes:add:");
 
     assert!(is_ok(&initial_connect));

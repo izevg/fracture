@@ -122,17 +122,33 @@ impl WindowsProxyAdapter {
         })
     }
 
-    pub(crate) fn ensure_snapshot_saved(&self) -> Result<(), OsProxyError> {
+    pub(crate) fn ensure_snapshot_saved(&self, host: &str, port: u16) -> Result<(), OsProxyError> {
         let mut saved = self
             .saved_snapshot
             .lock()
             .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
+        let applied = crate::model::snapshot::ProxyEndpointSnapshot {
+            enabled: true,
+            host: Some(host.to_string()),
+            port: Some(port),
+        };
 
-        if saved.is_some() {
+        if let Some(existing) = saved.as_mut() {
+            if let Some(wininet) = existing.wininet.as_mut() {
+                if wininet.applied_endpoint.as_ref() != Some(&applied) {
+                    wininet.applied_endpoint = Some(applied);
+                    if let Some(path) = &self.snapshot_path {
+                        write_snapshot(path, existing)?;
+                    }
+                }
+            }
             return Ok(());
         }
 
-        let snapshot = self.capture_snapshot()?;
+        let mut snapshot = self.capture_snapshot()?;
+        if let Some(wininet) = snapshot.wininet.as_mut() {
+            wininet.applied_endpoint = Some(applied);
+        }
 
         if self.manage_user_proxy || self.manage_winhttp {
             if let Some(path) = &self.snapshot_path {

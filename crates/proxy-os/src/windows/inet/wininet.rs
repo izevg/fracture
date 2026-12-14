@@ -33,6 +33,7 @@ impl WinInetStore for RealWinInetStore {
             proxy_enable,
             proxy_server,
             proxy_override,
+            applied_endpoint: None,
         })
     }
 
@@ -280,6 +281,7 @@ mod tests {
             proxy_enable: 1,
             proxy_server: format!("127.0.0.1:{TEST_PORT}"),
             proxy_override: "<local>;localhost".into(),
+            applied_endpoint: None,
         };
 
         let layer = layer_status_from_snapshot(&snapshot);
@@ -295,6 +297,7 @@ mod tests {
             proxy_enable: 0,
             proxy_server: String::new(),
             proxy_override: String::new(),
+            applied_endpoint: None,
         }));
 
         let original = store.read().unwrap();

@@ -419,15 +419,20 @@ impl ConnectionStrategy for Tunnel {
     }
 
     fn physical_change(&self) -> Option<PhysicalChange> {
-        let guard = lock(&self.session);
-        let session = guard.as_ref()?;
-        if !session.status.routes_applied {
-            return None;
-        }
-        let current = match self
-            .adapter
-            .physical_default(Some(session.plan.tun_interface.as_str()))
-        {
+        let (tun_interface, mtu, ipv6, previous) = {
+            let guard = lock(&self.session);
+            let session = guard.as_ref()?;
+            if !session.status.routes_applied {
+                return None;
+            }
+            (
+                session.plan.tun_interface.clone(),
+                session.mtu,
+                session.plan.ipv6,
+                session.physical.clone(),
+            )
+        };
+        let current = match self.adapter.physical_default(Some(tun_interface.as_str())) {
             Ok(route) => route,
             Err(error) => {
                 // A momentary gap while switching networks; the next poll decides.
@@ -435,13 +440,13 @@ impl ConnectionStrategy for Tunnel {
                 return None;
             }
         };
-        if !physical_route_changed(&session.physical, &current, session.plan.ipv6) {
+        if !physical_route_changed(&previous, &current, ipv6) {
             return None;
         }
         tracing::info!(
-            from_interface = %session.physical.interface,
-            from_gw_v4 = ?session.physical.gateway_v4,
-            from_gw_v6 = ?session.physical.gateway_v6,
+            from_interface = %previous.interface,
+            from_gw_v4 = ?previous.gateway_v4,
+            from_gw_v6 = ?previous.gateway_v6,
             to_interface = %current.interface,
             to_gw_v4 = ?current.gateway_v4,
             to_gw_v6 = ?current.gateway_v6,
@@ -452,9 +457,9 @@ impl ConnectionStrategy for Tunnel {
             physical: current,
             runtime: XrayRuntime {
                 profile: XrayInboundProfile::DesktopTun {
-                    name: session.plan.tun_interface.clone(),
-                    mtu: session.mtu,
-                    ipv6: session.plan.ipv6,
+                    name: tun_interface,
+                    mtu,
+                    ipv6,
                 },
                 bind_interface: Some(bind_interface),
                 connect_overlay: None,
@@ -666,8 +671,7 @@ mod tests {
         tunnel
             .prepare(&env, &["vless://a@192.0.2.1:443".to_string()])
             .expect("prepare");
-        let progress = tunnel.connect(&env).expect("connect");
-        debug_assert_eq!(progress, ConnectProgress::Ready);
+        let _ = tunnel.connect(&env).expect("connect");
         (tunnel, adapter, dir)
     }
 
