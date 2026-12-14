@@ -56,7 +56,10 @@ impl WinInetStore for MockWinInetStore {
 
     fn restore(&self, snapshot: &WinInetSnapshot) -> Result<(), OsProxyError> {
         self.calls.lock().unwrap().push("restore".into());
-        *self.state.lock().unwrap() = snapshot.clone();
+        let mut state = self.state.lock().unwrap();
+        state.proxy_enable = snapshot.proxy_enable;
+        state.proxy_server = snapshot.proxy_server.clone();
+        state.proxy_override = snapshot.proxy_override.clone();
         Ok(())
     }
 
