@@ -69,11 +69,27 @@ impl WinInetStore for MockWinInetStore {
 
 type EnableHook =
     Box<dyn Fn(&MockWinInetStore, &str, u16, &[String]) -> Result<(), OsProxyError> + Send + Sync>;
+type RestoreHook =
+    Box<dyn Fn(&MockWinInetStore, &WinInetSnapshot) -> Result<(), OsProxyError> + Send + Sync>;
 
 struct HookedWinInetStore {
     inner: Arc<MockWinInetStore>,
     on_enable: EnableHook,
-    restore_error: Option<&'static str>,
+    on_restore: RestoreHook,
+}
+
+fn delegate_restore(
+    inner: &MockWinInetStore,
+    snapshot: &WinInetSnapshot,
+) -> Result<(), OsProxyError> {
+    inner.restore(snapshot)
+}
+
+fn deny_restore(msg: &'static str) -> RestoreHook {
+    Box::new(move |inner, _snapshot| {
+        inner.calls.lock().unwrap().push("restore_err".into());
+        Err(OsProxyError::RestoreFailed(msg.into()))
+    })
 }
 
 impl WinInetStore for HookedWinInetStore {
@@ -86,11 +102,7 @@ impl WinInetStore for HookedWinInetStore {
     }
 
     fn restore(&self, snapshot: &WinInetSnapshot) -> Result<(), OsProxyError> {
-        if let Some(msg) = self.restore_error {
-            self.inner.calls.lock().unwrap().push("restore_err".into());
-            return Err(OsProxyError::RestoreFailed(msg.into()));
-        }
-        self.inner.restore(snapshot)
+        (self.on_restore)(&self.inner, snapshot)
     }
 
     fn disable(&self) -> Result<(), OsProxyError> {
@@ -369,7 +381,7 @@ fn failed_enable_compensates_partial_write_and_restores_pre_attempt_state() {
         Arc::new(HookedWinInetStore {
             inner: store.clone(),
             on_enable: Box::new(partial_proxy_override_write),
-            restore_error: None,
+            on_restore: Box::new(delegate_restore),
         }),
     );
 
@@ -401,7 +413,7 @@ fn failed_enable_when_rollback_fails_retains_baseline_and_surfaces_both_errors()
         Arc::new(HookedWinInetStore {
             inner: store.clone(),
             on_enable: Box::new(partial_proxy_override_write),
-            restore_error: Some("simulated registry restore denied"),
+            on_restore: deny_restore("simulated registry restore denied"),
         }),
     );
 
@@ -469,7 +481,7 @@ fn legacy_snapshot_port_change_crash_before_write_preserves_default_ownership() 
                     "simulated failure before registry write".into(),
                 ))
             }),
-            restore_error: None,
+            on_restore: Box::new(delegate_restore),
         }),
     );
 
@@ -592,7 +604,7 @@ fn retry_after_partial_reenable_still_restores_exact_original_baseline() {
                     "simulated registry failure before write".into(),
                 ))
             }),
-            restore_error: None,
+            on_restore: Box::new(delegate_restore),
         }),
     );
     let c_result = failed_c.enable("127.0.0.1", 18081, &["<local>;c.example".into()]);
@@ -661,7 +673,7 @@ fn commit_disk_failure_via_enable_rolls_back_registry_and_retains_baseline() {
                 std::fs::create_dir_all(&tmp_blocker).expect("block commit temp file");
                 Ok(())
             }),
-            restore_error: None,
+            on_restore: Box::new(delegate_restore),
         }),
     );
 
@@ -725,7 +737,7 @@ fn commit_disk_failure_with_failed_rollback_retains_pending_for_reload_recovery(
                 std::fs::create_dir_all(&tmp_blocker).expect("block commit temp file");
                 Ok(())
             }),
-            restore_error: Some("simulated rollback denied"),
+            on_restore: deny_restore("simulated rollback denied"),
         }),
     );
 

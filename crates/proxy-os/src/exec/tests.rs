@@ -253,7 +253,7 @@ impl Drop for WindowsPidCleanupGuard {
             }
         }
         let sweep = format!(
-            "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+            "Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*{}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
             self.tag
         );
         let _ = Command::new("powershell")
@@ -296,24 +296,29 @@ fn windows_pid_alive(pid_file: &Path) -> bool {
 
 #[cfg(windows)]
 fn windows_handshake_script(
+    dir: &Path,
     pid_file: &Path,
     tmp_file: &Path,
     tag: &str,
     parent_action: &str,
 ) -> String {
-    let desc_cmd = format!(
-        "Set-Content -Path '{}' -Value $PID; Move-Item -Force '{}' '{}'; Start-Sleep -Seconds 15 # {}",
+    let desc_script = dir.join(format!("{tag}.ps1"));
+    let child_body = format!(
+        "Set-Content -Path '{}' -Value $PID\nMove-Item -Force '{}' '{}'\nStart-Sleep -Seconds 15\n",
         tmp_file.display(),
         tmp_file.display(),
         pid_file.display(),
-        tag
     );
+    std::fs::write(&desc_script, child_body).expect("write descendant script");
     format!(
-        "Start-Process -FilePath powershell -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-Command',\"{desc_cmd}\" -NoNewWindow | Out-Null; \
+        "$p = Start-Process -FilePath powershell -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','{}' -NoNewWindow -PassThru; \
          while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 10 }}; \
+         if ([int](Get-Content -Path '{}' -Raw).Trim() -ne $p.Id) {{ throw 'published pid mismatch' }}; \
          [Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); \
          {parent_action}",
-        pid_file.display()
+        desc_script.display(),
+        pid_file.display(),
+        pid_file.display(),
     )
 }
 
@@ -336,6 +341,7 @@ fn windows_inherited_pipe_descendant_cancels_both_readers_on_timeout() {
         tag: tag.clone(),
     };
     let ps = windows_handshake_script(
+        dir.path(),
         &desc_pid_file,
         &desc_tmp_file,
         &tag,
@@ -394,7 +400,7 @@ fn windows_normal_exit_with_both_pipes_inherited_cancels_both_readers() {
         pid_file: desc_pid_file.clone(),
         tag: tag.clone(),
     };
-    let ps = windows_handshake_script(&desc_pid_file, &desc_tmp_file, &tag, "exit 0");
+    let ps = windows_handshake_script(dir.path(), &desc_pid_file, &desc_tmp_file, &tag, "exit 0");
     let started_at = Instant::now();
 
     let (outcome, metrics) = with_reader_metrics(|| {
