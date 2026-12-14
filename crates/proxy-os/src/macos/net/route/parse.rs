@@ -50,6 +50,7 @@ const KNOWN_MACOS_ROUTE_FLAGS: &[&str] = &[
     "PRCLONING",
     "WASCLONED",
     "PROTO3",
+    "b024",
     "PINNED",
     "LOCAL",
     "BROADCAST",
@@ -59,7 +60,6 @@ const KNOWN_MACOS_ROUTE_FLAGS: &[&str] = &[
     "IFREF",
     "PROXY",
     "ROUTER",
-    "b024",
     "GLOBAL",
 ];
 
