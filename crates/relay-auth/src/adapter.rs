@@ -161,6 +161,7 @@ mod tests {
         VkTurnParameters, BINDING_WIRE_VERSION_V1, VK_TURN_CREDENTIALS_WIRE_VERSION,
     };
     use proxy_core::IpcErrorKind;
+    use zeroize::Zeroizing;
 
     use super::VkTurnPreparer;
 
@@ -230,10 +231,11 @@ mod tests {
         let binding = vk_turn_binding(BINDING_WIRE_VERSION_V1, None);
         let preparer = VkTurnPreparer::new(None);
 
-        let err = match preparer.prepare(&binding).await {
-            Err(err) => err,
-            Ok(_) => panic!("wire-1 VK TURN without token must fail fast"),
-        };
+        let err = preparer
+            .prepare(&binding)
+            .await
+            .err()
+            .expect("wire-1 VK TURN without token must fail fast");
 
         assert_eq!(err.kind, IpcErrorKind::Unauthorized);
         assert_eq!(err.code, "vk_auth.not_connected");
@@ -244,10 +246,26 @@ mod tests {
         let binding = vk_turn_binding(BINDING_WIRE_VERSION_V1, None);
         let preparer = VkTurnPreparer::from_token_str(Some("   \t\n "));
 
-        let err = match preparer.prepare(&binding).await {
-            Err(err) => err,
-            Ok(_) => panic!("wire-1 VK TURN with blank token must fail fast"),
-        };
+        let err = preparer
+            .prepare(&binding)
+            .await
+            .err()
+            .expect("wire-1 VK TURN with blank token must fail fast");
+
+        assert_eq!(err.kind, IpcErrorKind::Unauthorized);
+        assert_eq!(err.code, "vk_auth.not_connected");
+    }
+
+    #[tokio::test]
+    async fn wire_v1_vk_turn_with_raw_whitespace_token_via_new_fails_fast_as_unauthorized() {
+        let binding = vk_turn_binding(BINDING_WIRE_VERSION_V1, None);
+        let preparer = VkTurnPreparer::new(Some(Zeroizing::new("   \t\n ".to_owned())));
+
+        let err = preparer
+            .prepare(&binding)
+            .await
+            .err()
+            .expect("wire-1 VK TURN with raw whitespace token must fail fast");
 
         assert_eq!(err.kind, IpcErrorKind::Unauthorized);
         assert_eq!(err.code, "vk_auth.not_connected");
@@ -272,7 +290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_wire_v2_vk_turn_without_token_fails_fast_as_unauthorized() {
+    async fn expiring_wire_v2_vk_turn_within_refresh_margin_without_token_fails_fast() {
         let now = chrono::Utc::now().timestamp();
         let binding = vk_turn_binding(
             VK_TURN_CREDENTIALS_WIRE_VERSION,
@@ -280,10 +298,30 @@ mod tests {
         );
         let preparer = VkTurnPreparer::new(None);
 
-        let err = match preparer.prepare(&binding).await {
-            Err(err) => err,
-            Ok(_) => panic!("expiring wire-2 VK TURN without token must fail fast"),
-        };
+        let err = preparer
+            .prepare(&binding)
+            .await
+            .err()
+            .expect("expiring wire-2 VK TURN without token must fail fast");
+
+        assert_eq!(err.kind, IpcErrorKind::Unauthorized);
+        assert_eq!(err.code, "vk_auth.not_connected");
+    }
+
+    #[tokio::test]
+    async fn expired_wire_v2_vk_turn_without_token_fails_fast_as_unauthorized() {
+        let now = chrono::Utc::now().timestamp();
+        let binding = vk_turn_binding(
+            VK_TURN_CREDENTIALS_WIRE_VERSION,
+            Some(sample_turn_credentials(now - 10)),
+        );
+        let preparer = VkTurnPreparer::new(None);
+
+        let err = preparer
+            .prepare(&binding)
+            .await
+            .err()
+            .expect("genuinely expired wire-2 VK TURN without token must fail fast");
 
         assert_eq!(err.kind, IpcErrorKind::Unauthorized);
         assert_eq!(err.code, "vk_auth.not_connected");

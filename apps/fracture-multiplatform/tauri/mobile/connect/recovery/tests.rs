@@ -9,37 +9,37 @@ use crate::mobile::discovery::{
     DiscoveryTransaction,
 };
 use proxy_core::relay::{
-    subscription_digest, BoxFuture, Digest256, ProviderParameters, RelayProvider, SessionResource,
+    subscription_digest, BoxFuture, Digest256, ProviderParameters, SessionResource,
     VkTurnCredentials, VkTurnParameters, VK_TURN_CREDENTIALS_WIRE_VERSION,
 };
 use proxy_core::xray::connect::ProfileIdentity;
 use proxy_core::IpcErrorKind;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 static TRACKED_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct SignalResource {
-    released: Arc<AtomicBool>,
+    releases: Arc<AtomicUsize>,
     done: mpsc::SyncSender<()>,
 }
 
 impl SignalResource {
     fn pair() -> (
         Box<dyn SessionResource>,
-        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
         mpsc::Receiver<()>,
     ) {
-        let released = Arc::new(AtomicBool::new(false));
+        let releases = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::sync_channel(1);
         let resource = Box::new(Self {
-            released: Arc::clone(&released),
+            releases: Arc::clone(&releases),
             done: tx,
         });
-        (resource, released, rx)
+        (resource, releases, rx)
     }
 }
 
@@ -49,10 +49,10 @@ impl SessionResource for SignalResource {
     }
 
     fn release(self: Box<Self>) -> BoxFuture<'static, ()> {
-        let released = self.released;
+        let releases = self.releases;
         let done = self.done;
         Box::pin(async move {
-            released.store(true, Ordering::SeqCst);
+            releases.fetch_add(1, Ordering::SeqCst);
             let _ = done.send(());
         })
     }
@@ -66,6 +66,33 @@ fn pass_through_binding(
         binding: binding.clone(),
         resource: None,
     })
+}
+
+fn upgraded_vk_binding(binding: &BindingV1, expires_at: i64) -> BindingV1 {
+    let ProviderParameters::VkTurn(ref params) = binding.parameters else {
+        panic!("recovery fixture must supply VkTurn parameters");
+    };
+    let mut upgraded = binding.clone();
+    upgraded.wire_version = VK_TURN_CREDENTIALS_WIRE_VERSION;
+    upgraded.parameters = ProviderParameters::VkTurn(Box::new(VkTurnParameters {
+        turnable_client: params.turnable_client.clone(),
+        turn_credentials: Some(VkTurnCredentials {
+            address: "198.51.100.42:3478".to_owned(),
+            extra_addresses: Vec::new(),
+            username: "vk-recovery-user".to_owned(),
+            password: "vk-recovery-pass".to_owned(),
+            expires_at,
+        }),
+    }));
+    upgraded
+}
+
+fn write_sealed_vk_token(data_dir: &Path, access_token: &str) {
+    let sealed_path = data_dir.join(SEALED_VK_AUTH_REL_PATH);
+    fs::create_dir_all(sealed_path.parent().expect("sealed auth parent dir")).unwrap();
+    let plaintext = serde_json::json!({ "access_token": access_token }).to_string();
+    let envelope = TestSecretBox.seal(&plaintext).unwrap();
+    fs::write(sealed_path, serde_json::to_string(&envelope).unwrap()).unwrap();
 }
 
 struct TestStorage(PathBuf);
@@ -237,45 +264,23 @@ fn discovery_can_withdraw_the_service_lease_and_stale_release_cannot_clear_the_o
 }
 
 #[test]
-fn vk_turn_recovery_plan_embeds_upgraded_wire_v2_credentials_and_releases_tracked_resource() {
-    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+fn vk_turn_recovery_plan_embeds_upgraded_wire_v2_credentials() {
     let (_storage, snapshot, grant, now) = recovery_fixture();
     let wall = u64::try_from(now).unwrap() * 1_000;
     let candidate =
         recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
-    assert_eq!(candidate.binding.provider, RelayProvider::VkTurn);
-    let (resource, released, done_rx) = SignalResource::pair();
+    let expected_expiry = now + 900;
+    let upgraded = upgraded_vk_binding(&candidate.binding, expected_expiry);
 
     let prepared = candidate
-        .prepare_with(42, 500, |binding, _| {
-            let ProviderParameters::VkTurn(ref params) = binding.parameters else {
-                panic!("fixture binding must carry VkTurn parameters");
-            };
-            let mut upgraded = binding.clone();
-            upgraded.wire_version = VK_TURN_CREDENTIALS_WIRE_VERSION;
-            upgraded.parameters = ProviderParameters::VkTurn(Box::new(VkTurnParameters {
-                turnable_client: params.turnable_client.clone(),
-                turn_credentials: Some(VkTurnCredentials {
-                    address: "198.51.100.42:3478".to_owned(),
-                    extra_addresses: Vec::new(),
-                    username: "vk-recovery-user".to_owned(),
-                    password: "vk-recovery-pass".to_owned(),
-                    expires_at: now + 900,
-                }),
-            }));
+        .prepare_with(42, 500, |_, _| {
             Ok(PreparedBinding {
                 binding: upgraded,
-                resource: Some(resource),
+                resource: None,
             })
         })
         .expect("upgraded VK TURN recovery plan should succeed");
     let request: serde_json::Value = serde_json::from_str(&prepared.plan.request_json).unwrap();
-    let session_id = prepared.plan.session_id.clone();
-    tracked::track(session_id.clone(), 42, grant, prepared.resource);
-    tracked::release(&session_id);
-    done_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("tracked resource release should complete");
 
     assert_eq!(request["wire_version"], VK_TURN_CREDENTIALS_WIRE_VERSION);
     assert_eq!(
@@ -286,7 +291,14 @@ fn vk_turn_recovery_plan_embeds_upgraded_wire_v2_credentials_and_releases_tracke
         request["parameters"]["turn_credentials"]["username"],
         "vk-recovery-user"
     );
-    assert!(released.load(Ordering::SeqCst));
+    assert_eq!(
+        request["parameters"]["turn_credentials"]["password"],
+        "vk-recovery-pass"
+    );
+    assert_eq!(
+        request["parameters"]["turn_credentials"]["expires_at"],
+        expected_expiry
+    );
 }
 
 #[test]
@@ -308,10 +320,118 @@ fn vk_turn_recovery_plan_fails_closed_when_preparer_returns_unauthorized() {
 }
 
 #[test]
+fn absent_sealed_vk_account_fails_recovery_closed_before_launch() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (storage, snapshot, grant, now) = recovery_fixture();
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+
+    let plan = plan_and_register_recovery(
+        &candidate,
+        42,
+        grant,
+        500,
+        |binding, budget_ms| {
+            prepare_recovery_binding_at(&storage.0, &TestSecretBox, binding, budget_ms)
+        },
+        |_| true,
+    );
+
+    assert!(plan.is_none());
+}
+
+#[test]
+fn blank_sealed_vk_token_fails_recovery_closed_before_launch() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (storage, snapshot, grant, now) = recovery_fixture();
+    write_sealed_vk_token(&storage.0, "   \t\n ");
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+
+    let plan = plan_and_register_recovery(
+        &candidate,
+        42,
+        grant,
+        500,
+        |binding, budget_ms| {
+            prepare_recovery_binding_at(&storage.0, &TestSecretBox, binding, budget_ms)
+        },
+        |_| true,
+    );
+
+    assert!(plan.is_none());
+}
+
+#[test]
+fn fresh_wire_v2_vk_binding_bypasses_sealed_auth_and_emits_credentials() {
+    let (storage, snapshot, grant, now) = recovery_fixture();
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+    let fresh_expiry = chrono::Utc::now().timestamp() + 900;
+    let fresh_binding = upgraded_vk_binding(&candidate.binding, fresh_expiry);
+
+    let prepared = prepare_recovery_binding_at(&storage.0, &TestSecretBox, &fresh_binding, 15_000)
+        .expect("fresh wire-2 credentials should bypass sealed VK auth");
+
+    assert_eq!(prepared.binding, fresh_binding);
+    assert!(prepared.resource.is_none());
+}
+
+#[test]
+fn post_registration_veto_clears_tracking_and_releases_resource_once() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (_storage, snapshot, grant, now) = recovery_fixture();
+    let wall = u64::try_from(now).unwrap() * 1_000;
+    let candidate =
+        recovery_candidate(&snapshot, &grant, &AndroidRouting::default(), wall, 500).unwrap();
+    let upgraded = upgraded_vk_binding(&candidate.binding, now + 900);
+    let (resource, releases, done_rx) = SignalResource::pair();
+
+    let plan = plan_and_register_recovery(
+        &candidate,
+        42,
+        grant.clone(),
+        500,
+        |_, _| {
+            Ok(PreparedBinding {
+                binding: upgraded,
+                resource: Some(resource),
+            })
+        },
+        |_| false,
+    );
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("vetoed plan must release its session resource");
+
+    assert!(plan.is_none());
+    assert!(!tracked::owns_grant(&candidate.spec.session_id, &grant));
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn tracked_release_releases_session_resource_once() {
+    let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (_storage, _snapshot, grant, _now) = recovery_fixture();
+    let (resource, releases, done_rx) = SignalResource::pair();
+
+    tracked::track("session-release".to_owned(), 42, grant, Some(resource));
+    tracked::release("session-release");
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("tracked resource release should complete");
+
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn replacing_tracked_recovery_releases_previous_session_resource() {
     let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (_storage, _snapshot, grant, _now) = recovery_fixture();
-    let (resource, released, done_rx) = SignalResource::pair();
+    let (resource, releases, done_rx) = SignalResource::pair();
 
     tracked::track("session-first".to_owned(), 1, grant.clone(), Some(resource));
     tracked::track("session-second".to_owned(), 2, grant, None);
@@ -320,7 +440,7 @@ fn replacing_tracked_recovery_releases_previous_session_resource() {
         .expect("replaced resource release should complete");
     tracked::release("session-second");
 
-    assert!(released.load(Ordering::SeqCst));
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -328,7 +448,7 @@ fn withdrawing_tracked_recovery_releases_session_resource() {
     let _guard = TRACKED_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (_storage, snapshot, grant, now) = recovery_fixture();
     let subscription = snapshot.subscription.as_ref().unwrap();
-    let (resource, released, done_rx) = SignalResource::pair();
+    let (resource, releases, done_rx) = SignalResource::pair();
 
     tracked::track("session-withdraw".to_owned(), 7, grant, Some(resource));
     let withdrawn = tracked::should_withdraw(false, subscription, None, now);
@@ -337,5 +457,5 @@ fn withdrawing_tracked_recovery_releases_session_resource() {
         .expect("withdrawn resource release should complete");
 
     assert!(withdrawn);
-    assert!(released.load(Ordering::SeqCst));
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
 }

@@ -5,17 +5,98 @@ mod android;
 #[cfg(any(target_os = "android", test))]
 pub(in crate::mobile) mod tracked;
 
+use std::path::Path;
+use std::time::Duration;
+
 use proxy_core::config::mobile::XraySessionSpec;
 use proxy_core::relay::{
-    subscription_digest, BindingV1, PreparedBinding, PreparedRelay, RelayPath, SessionResource,
-    TransportPolicy,
+    subscription_digest, BindingPreparer, BindingV1, PreparedBinding, PreparedRelay, RelayPath,
+    RelayProvider, SessionResource, TransportPolicy,
 };
-use proxy_core::ProxyError;
-use serde::Serialize;
+use proxy_core::{IpcErrorKind, ProxyError};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
+use crate::mobile::discovery::keystore::{RelaySecretBox, SealedManifestEnvelope};
 use crate::mobile::discovery::{canonical_url_digest, plan, LoadedDiscoveryState};
 use crate::mobile::persistence::{RelayRecoveryGrant, RelaySessionIntent};
 use crate::mobile::{build_android_session_spec_for, AndroidRouting};
+
+const SEALED_VK_AUTH_REL_PATH: &str = "mobile-foundation/vk-auth.sealed.json";
+
+#[derive(Deserialize)]
+struct SealedVkAccountRecord {
+    access_token: String,
+}
+
+fn load_sealed_vk_token_at(
+    data_dir: &Path,
+    secrets: &dyn RelaySecretBox,
+) -> Option<Zeroizing<String>> {
+    let bytes = std::fs::read(data_dir.join(SEALED_VK_AUTH_REL_PATH)).ok()?;
+    let envelope: SealedManifestEnvelope = serde_json::from_slice(&bytes).ok()?;
+    if !envelope.is_valid_format() {
+        return None;
+    }
+    let plaintext = Zeroizing::new(secrets.unseal(&envelope).ok()?);
+    let record: SealedVkAccountRecord = serde_json::from_str(&plaintext).ok()?;
+    (!record.access_token.trim().is_empty()).then(|| Zeroizing::new(record.access_token))
+}
+
+fn prepare_recovery_binding_at(
+    data_dir: &Path,
+    secrets: &dyn RelaySecretBox,
+    binding: &BindingV1,
+    budget_ms: u64,
+) -> Result<PreparedBinding, ProxyError> {
+    if binding.provider != RelayProvider::VkTurn {
+        return Ok(PreparedBinding {
+            binding: binding.clone(),
+            resource: None,
+        });
+    }
+    let vk_token = load_sealed_vk_token_at(data_dir, secrets);
+    let preparer = relay_auth::VkTurnPreparer::new(vk_token);
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(Duration::from_millis(budget_ms), preparer.prepare(binding))
+            .await
+            .map_err(|_| {
+                ProxyError::new(
+                    IpcErrorKind::EgressUnreachable,
+                    "relay.deadline_exceeded",
+                    "ICE signaling credential issuance timed out",
+                )
+            })?
+    })
+}
+
+fn plan_and_register_recovery<PrepFn, AuthFn>(
+    candidate: &RecoveryCandidate,
+    generation: i64,
+    consent: RelayRecoveryGrant,
+    boot_ms: u64,
+    prepare_binding: PrepFn,
+    still_authorized: AuthFn,
+) -> Option<RecoveryPlan>
+where
+    PrepFn: FnOnce(&BindingV1, u64) -> Result<PreparedBinding, ProxyError>,
+    AuthFn: FnOnce(&str) -> bool,
+{
+    let prepared =
+        candidate.prepare_with(u64::try_from(generation).ok()?, boot_ms, prepare_binding)?;
+    tracked::track(
+        prepared.plan.session_id.clone(),
+        generation,
+        consent,
+        prepared.resource,
+    );
+    // A discovery commit that finished just before tracking must also veto this plan.
+    if !still_authorized(&prepared.plan.session_id) {
+        tracked::release(&prepared.plan.session_id);
+        return None;
+    }
+    Some(prepared.plan)
+}
 
 struct RecoveryCandidate {
     spec: XraySessionSpec,

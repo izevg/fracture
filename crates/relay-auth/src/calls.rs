@@ -26,6 +26,7 @@ const OK_APPLICATION_KEY: &str = "CGMMEJLGDIHBABABA";
 const DEFAULT_OK_API: &str = "https://calls.okcdn.ru/fb.do";
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const DEFAULT_TURN_TTL_SECS: i64 = 3600;
+const ABANDON_FINISH_TIMEOUT: Duration = Duration::from_secs(6);
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -126,6 +127,66 @@ impl ActiveVkCall {
     }
 }
 
+struct AbandonGuard<T, F: FnOnce(T)> {
+    resource: Option<T>,
+    on_abandon: Option<F>,
+}
+
+impl<T, F: FnOnce(T)> AbandonGuard<T, F> {
+    fn new(resource: T, on_abandon: F) -> Self {
+        Self {
+            resource: Some(resource),
+            on_abandon: Some(on_abandon),
+        }
+    }
+
+    fn disarm(mut self) -> T {
+        self.on_abandon = None;
+        self.resource
+            .take()
+            .expect("resource present before disarm")
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for AbandonGuard<T, F> {
+    fn drop(&mut self) {
+        if let (Some(resource), Some(on_abandon)) = (self.resource.take(), self.on_abandon.take()) {
+            on_abandon(resource);
+        }
+    }
+}
+
+async fn acquire_with_cancellation_guard<R, C, E, Fut, OnErr, OnErrFut, OnDrop>(
+    resource: R,
+    acquire: Fut,
+    on_err: OnErr,
+    on_drop: OnDrop,
+) -> Result<(C, R), E>
+where
+    Fut: std::future::Future<Output = Result<C, E>>,
+    OnErr: FnOnce(R) -> OnErrFut,
+    OnErrFut: std::future::Future<Output = ()>,
+    OnDrop: FnOnce(R),
+{
+    let guard = AbandonGuard::new(resource, on_drop);
+    match acquire.await {
+        Ok(credentials) => Ok((credentials, guard.disarm())),
+        Err(error) => {
+            let resource = guard.disarm();
+            on_err(resource).await;
+            Err(error)
+        }
+    }
+}
+
+fn spawn_finish_best_effort(client: VkCallsClient, call: ActiveVkCall) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(ABANDON_FINISH_TIMEOUT, call.finish(&client)).await;
+        });
+    }
+}
+
 struct ApiSession {
     api_url: String,
     session_key: Zeroizing<String>,
@@ -180,23 +241,21 @@ impl VkCallsClient {
             conversation_id: conversation_id.clone(),
         };
 
-        let creds_result = async {
-            let worker_device_id = Uuid::new_v4().to_string();
-            let worker_session = self.open_account_session(token, &worker_device_id).await?;
-            let params = self
-                .get_conversation_params(&worker_session, &conversation_id)
-                .await?;
-            parse_turn_credentials(&params)
-        }
-        .await;
-
-        match creds_result {
-            Ok(credentials) => Ok((credentials, active_call)),
-            Err(error) => {
-                active_call.finish(self).await;
-                Err(error)
-            }
-        }
+        let cleanup_client = self.clone();
+        acquire_with_cancellation_guard(
+            active_call,
+            async {
+                let worker_device_id = Uuid::new_v4().to_string();
+                let worker_session = self.open_account_session(token, &worker_device_id).await?;
+                let params = self
+                    .get_conversation_params(&worker_session, &conversation_id)
+                    .await?;
+                parse_turn_credentials(&params)
+            },
+            |call| async move { call.finish(self).await },
+            move |call| spawn_finish_best_effort(cleanup_client, call),
+        )
+        .await
     }
 
     /// One-shot diagnostic check: creates a call, extracts TURN credentials, and
@@ -849,5 +908,69 @@ mod tests {
             extract_api_error_code(&serde_json::json!({ "error": null })),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_room_creation_triggers_single_cleanup() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let drop_cleanups = Arc::clone(&cleanups);
+        let err_cleanups = Arc::clone(&cleanups);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(20),
+            acquire_with_cancellation_guard(
+                "vk-room-1",
+                std::future::pending::<Result<&str, VkAuthError>>(),
+                move |_room| async move {
+                    err_cleanups.fetch_add(1, Ordering::SeqCst);
+                },
+                move |_room| {
+                    drop_cleanups.fetch_add(1, Ordering::SeqCst);
+                    let _ = done_tx.send(());
+                },
+            ),
+        )
+        .await;
+        done_rx
+            .await
+            .expect("abandon cleanup must run when acquisition future is dropped");
+
+        assert!(outcome.is_err());
+        assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn successful_acquisition_transfers_room_without_early_cleanup() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let drop_cleanups = Arc::clone(&cleanups);
+        let err_cleanups = Arc::clone(&cleanups);
+
+        let (creds, room) = acquire_with_cancellation_guard(
+            "vk-room-2",
+            async { Ok::<_, VkAuthError>("issued-creds") },
+            move |_room| async move {
+                err_cleanups.fetch_add(1, Ordering::SeqCst);
+            },
+            move |_room| {
+                drop_cleanups.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect("acquisition should succeed");
+
+        assert_eq!(creds, "issued-creds");
+        assert_eq!(room, "vk-room-2");
+        assert_eq!(cleanups.load(Ordering::SeqCst), 0);
     }
 }

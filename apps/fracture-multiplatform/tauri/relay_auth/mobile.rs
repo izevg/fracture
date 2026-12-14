@@ -167,15 +167,6 @@ fn sealed_vk_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("Не удалось определить путь хранения данных авторизации: {error}"))
 }
 
-pub(crate) fn load_sealed_token_at(
-    data_dir: &Path,
-    secrets: &dyn RelaySecretBox,
-) -> Result<Option<Zeroizing<String>>, String> {
-    let path = data_dir.join(SEALED_VK_AUTH_REL_PATH);
-    Ok(load_sealed_account_from_path(&path, secrets)?
-        .map(|account| Zeroizing::new(account.access_token)))
-}
-
 fn load_sealed_account_from_path(
     path: &Path,
     secrets: &dyn RelaySecretBox,
