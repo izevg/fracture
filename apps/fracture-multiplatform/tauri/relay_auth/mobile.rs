@@ -2,9 +2,8 @@
 //! TURN credential test, and dynamic wire-2 VK relay binding upgrade.
 
 use std::future::Future;
-use std::path::Path;
-#[cfg(mobile)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use proxy_core::relay::{BindingV1, VkTurnCredentials};
 use proxy_core::{IpcErrorKind, ProxyError};
@@ -63,65 +62,87 @@ fn decode_sealed_vk_token(plaintext: &str) -> Result<Option<Zeroizing<String>>, 
     Ok((!account.access_token.trim().is_empty()).then(|| Zeroizing::new(account.access_token)))
 }
 
-/// Synchronous conditional sealed-token reader shared with Android recovery
-/// (which runs on a JNI thread outside Tokio). Bypasses disk read and unseal
-/// when `binding` is not `VkTurn` or already has fresh wire-2 credentials.
-pub(crate) fn load_vk_token_if_upgrade_needed_sync<UnsealFn>(
-    binding: &BindingV1,
-    now: i64,
-    data_dir: &Path,
-    unseal: UnsealFn,
-) -> Option<Zeroizing<String>>
-where
-    UnsealFn: FnOnce(&SealedManifestEnvelope) -> Result<String, String>,
-{
-    if !relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
-        return None;
-    }
-    let bytes = std::fs::read(data_dir.join(SEALED_VK_AUTH_REL_PATH)).ok()?;
-    let envelope = parse_sealed_envelope(&bytes).ok()?;
-    let plaintext = Zeroizing::new(unseal(&envelope).ok()?);
-    decode_sealed_vk_token(&plaintext).ok().flatten()
-}
-
-/// Async conditional sealed-account upgrade decision used by initial mobile
-/// connect and host tests. Reads the sealed file via `tokio::fs::read`,
-/// bypasses disk read and unseal when `binding` already has fresh wire-2
-/// credentials at `now`, and fails fast when the saved token is absent or blank.
-pub(crate) async fn upgrade_mobile_vk_binding_with<UnsealFn, UnsealFut, IssueFn, IssueFut, R>(
+/// Single shared conditional sealed-token reader used by both Android recovery
+/// (directly on the JNI thread) and initial mobile connect (via
+/// `tokio::task::spawn_blocking`).
+///
+/// Bypasses disk read and unseal when `binding` is not `VkTurn` or already
+/// carries fresh wire-2 TURN credentials at `now`.
+pub(crate) fn read_vk_token_if_upgrade_needed<UnsealFn>(
     binding: &BindingV1,
     now: i64,
     sealed_path: &Path,
     unseal: UnsealFn,
-    issue: IssueFn,
-) -> Result<(BindingV1, Option<R>), ProxyError>
+) -> Result<Option<Zeroizing<String>>, ProxyError>
 where
-    UnsealFn: FnOnce(SealedManifestEnvelope) -> UnsealFut,
-    UnsealFut: Future<Output = Result<String, ProxyError>>,
-    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
-    IssueFut: Future<Output = Result<(VkTurnCredentials, R), ProxyError>>,
+    UnsealFn: FnOnce(&SealedManifestEnvelope) -> Result<String, String>,
 {
+    if !relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
+        return Ok(None);
+    }
+    let bytes = match std::fs::read(sealed_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ProxyError::with_debug(
+                IpcErrorKind::Io,
+                "vk_auth.load_failed",
+                "Could not read saved relay authorization",
+                error.to_string(),
+            ));
+        }
+    };
+    let envelope = parse_sealed_envelope(&bytes)?;
+    let plaintext =
+        Zeroizing::new(unseal(&envelope).map_err(|message| {
+            ProxyError::new(IpcErrorKind::Io, "vk_auth.unseal_failed", message)
+        })?);
+    decode_sealed_vk_token(&plaintext)
+}
+
+pub(crate) type IssueTurnFuture<H> =
+    Pin<Box<dyn Future<Output = Result<(VkTurnCredentials, H), ProxyError>> + Send>>;
+
+pub(crate) trait MobileVkPlatform {
+    type CallHandle;
+    type Unseal: FnOnce(&SealedManifestEnvelope) -> Result<String, String> + Send + 'static;
+
+    fn now(&self) -> i64;
+    fn sealed_path(&self) -> Result<PathBuf, ProxyError>;
+    fn unsealer(&self) -> Self::Unseal;
+    fn issue_turn(&self, token: Zeroizing<String>, now: i64) -> IssueTurnFuture<Self::CallHandle>;
+}
+
+/// Host-callable production initial-connect entry point for upgrading a `VkTurn`
+/// binding to wire 2 from the sealed account store. Offloads disk read + unseal
+/// via `tokio::task::spawn_blocking`, bypasses I/O when `binding` already has
+/// fresh wire-2 credentials, and fails fast when the saved token is absent or blank.
+pub(crate) async fn upgrade_mobile_vk_binding_with_platform<P: MobileVkPlatform>(
+    platform: &P,
+    binding: &BindingV1,
+) -> Result<(BindingV1, Option<P::CallHandle>), ProxyError> {
+    let now = platform.now();
+    let sealed_path = platform.sealed_path()?;
+    let unseal = platform.unsealer();
+    let binding_for_read = binding.clone();
     relay_auth::adapter::prepare_vk_binding_with(
         binding,
         now,
-        || async move {
-            let bytes = match tokio::fs::read(sealed_path).await {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(ProxyError::with_debug(
-                        IpcErrorKind::Io,
-                        "vk_auth.load_failed",
-                        "Could not read saved relay authorization",
-                        error.to_string(),
-                    ));
-                }
-            };
-            let envelope = parse_sealed_envelope(&bytes)?;
-            let plaintext = Zeroizing::new(unseal(envelope).await?);
-            decode_sealed_vk_token(&plaintext)
+        move || async move {
+            tokio::task::spawn_blocking(move || {
+                read_vk_token_if_upgrade_needed(&binding_for_read, now, &sealed_path, unseal)
+            })
+            .await
+            .map_err(|error| {
+                ProxyError::with_debug(
+                    IpcErrorKind::Io,
+                    "vk_auth.unseal_join_failed",
+                    "Could not unseal saved relay authorization",
+                    error.to_string(),
+                )
+            })?
         },
-        issue,
+        |token| platform.issue_turn(token, now),
     )
     .await
 }
@@ -216,6 +237,40 @@ pub async fn test_vk_turn_credentials(app: &AppHandle) -> Result<VkTurnTestResul
     })
 }
 
+#[cfg(mobile)]
+struct AndroidVkPlatform<'a>(&'a AppHandle);
+
+#[cfg(mobile)]
+impl MobileVkPlatform for AndroidVkPlatform<'_> {
+    type CallHandle = ActiveVkCall;
+    type Unseal = Box<dyn FnOnce(&SealedManifestEnvelope) -> Result<String, String> + Send>;
+
+    fn now(&self) -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    fn sealed_path(&self) -> Result<PathBuf, ProxyError> {
+        sealed_vk_path(self.0)
+            .map_err(|message| ProxyError::new(IpcErrorKind::Io, "vk_auth.path_failed", message))
+    }
+
+    fn unsealer(&self) -> Self::Unseal {
+        let app = self.0.clone();
+        Box::new(move |envelope| AppRelaySecretBox::new(&app).unseal(envelope))
+    }
+
+    fn issue_turn(&self, token: Zeroizing<String>, now: i64) -> IssueTurnFuture<ActiveVkCall> {
+        Box::pin(async move {
+            let client = VkCallsClient::new().map_err(relay_auth::map_vk_error)?;
+            let (issued, active_call) = client
+                .start_and_acquire_turn(token.as_str())
+                .await
+                .map_err(relay_auth::map_vk_error)?;
+            Ok((issued.to_relay_credentials(now), active_call))
+        })
+    }
+}
+
 /// Upgrades a `VkTurn` binding to wire 2 with fresh `ExplicitTURN` credentials
 /// from the stored Android Keystore-sealed VK token when needed.
 #[cfg(mobile)]
@@ -223,39 +278,9 @@ pub(crate) async fn upgrade_mobile_vk_binding_if_needed(
     app: &AppHandle,
     binding: &BindingV1,
 ) -> Result<(BindingV1, Option<ActiveVkCall>), String> {
-    let now = chrono::Utc::now().timestamp();
-    let path = sealed_vk_path(app)?;
-    let unseal_app = app.clone();
-    upgrade_mobile_vk_binding_with(
-        binding,
-        now,
-        &path,
-        move |envelope| async move {
-            tokio::task::spawn_blocking(move || {
-                AppRelaySecretBox::new(&unseal_app).unseal(&envelope)
-            })
-            .await
-            .map_err(|error| {
-                ProxyError::with_debug(
-                    IpcErrorKind::Io,
-                    "vk_auth.unseal_join_failed",
-                    "Could not unseal saved relay authorization",
-                    error.to_string(),
-                )
-            })?
-            .map_err(|message| ProxyError::new(IpcErrorKind::Io, "vk_auth.unseal_failed", message))
-        },
-        |token| async move {
-            let client = VkCallsClient::new().map_err(relay_auth::map_vk_error)?;
-            let (issued, active_call) = client
-                .start_and_acquire_turn(token.as_str())
-                .await
-                .map_err(relay_auth::map_vk_error)?;
-            Ok((issued.to_relay_credentials(now), active_call))
-        },
-    )
-    .await
-    .map_err(|error| error.user_message)
+    upgrade_mobile_vk_binding_with_platform(&AndroidVkPlatform(app), binding)
+        .await
+        .map_err(|error| error.user_message)
 }
 
 #[cfg(mobile)]

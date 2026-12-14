@@ -45,12 +45,17 @@ where
     IssueFut: Future<Output = Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError>>,
     AuthFn: FnOnce(&mut Ctx, &str) -> bool,
 {
-    let vk_token = crate::relay_auth::mobile::load_vk_token_if_upgrade_needed_sync(
+    let sealed_path = req
+        .data_dir
+        .join(crate::relay_auth::mobile::SEALED_VK_AUTH_REL_PATH);
+    let vk_token = crate::relay_auth::mobile::read_vk_token_if_upgrade_needed(
         &req.candidate.binding,
         req.now,
-        req.data_dir,
+        &sealed_path,
         |env| unseal(ctx, env),
-    );
+    )
+    .ok()
+    .flatten();
     plan_and_register_recovery(
         req.candidate,
         req.generation,

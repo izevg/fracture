@@ -72,12 +72,49 @@ async fn teardown_relay(relay: ActiveRelay, resource: Option<Box<dyn SessionReso
     crate::relay_auth::release_session_resource(resource).await;
 }
 
+async fn apply_prepare_timeout<F>(
+    deadline: Instant,
+    fut: F,
+) -> Result<Option<Result<PreparedBinding, ProxyError>>, ()>
+where
+    F: Future<Output = Option<Result<PreparedBinding, ProxyError>>>,
+{
+    #[cfg(test)]
+    if let Some(early) = tests::on_prepare_timeout_enter(deadline) {
+        return early;
+    }
+    let result = timeout_at(deadline, fut).await.map_err(|_| ());
+    #[cfg(test)]
+    tests::on_prepare_timeout_exit();
+    result
+}
+
+async fn prepare_binding_entry(
+    binding: &BindingV1,
+    vk_token: Option<&str>,
+) -> Result<PreparedBinding, ProxyError> {
+    #[cfg(test)]
+    if let Some(fut) = tests::call_binding_hook(binding) {
+        return fut.await;
+    }
+    crate::relay_auth::prepare_binding(binding, vk_token).await
+}
+
 async fn prepare_active_relay(
     executable: PathBuf,
     binding: BindingV1,
     session: SessionKey,
     prepare_deadline: Instant,
 ) -> Result<ActiveRelay, SidecarError> {
+    #[cfg(test)]
+    if let Some(fut) = tests::call_sidecar_hook(
+        executable.clone(),
+        binding.clone(),
+        session,
+        prepare_deadline,
+    ) {
+        return fut.await;
+    }
     ActiveRelay::prepare(&executable, &binding, session, prepare_deadline).await
 }
 
@@ -121,75 +158,45 @@ impl ServiceActor {
         .await
     }
 
-    async fn prepare_relay_candidate_with_sidecar<
-        'a,
-        TimeoutFn,
-        TimeoutFut,
-        BindFut,
-        SidecarFn,
-        SidecarFut,
-        R,
-    >(
-        &'a self,
-        ctx: PrepareStageContext<'a>,
-        apply_timeout: TimeoutFn,
-        prepare_binding: BindFut,
-        prepare_sidecar: SidecarFn,
-    ) -> Result<(R, Option<Box<dyn SessionResource>>), CandidateOutcome>
-    where
-        BindFut: Future<Output = Result<PreparedBinding, ProxyError>> + Send + 'a,
-        TimeoutFn: FnOnce(
-            Instant,
-            std::pin::Pin<
-                Box<dyn Future<Output = Option<Result<PreparedBinding, ProxyError>>> + Send + 'a>,
-            >,
-        ) -> TimeoutFut,
-        TimeoutFut: Future<Output = Result<Option<Result<PreparedBinding, ProxyError>>, ()>>,
-        SidecarFn: FnOnce(PathBuf, BindingV1, SessionKey, Instant) -> SidecarFut,
-        SidecarFut: Future<Output = Result<R, SidecarError>>,
-    {
-        prepare_candidate_stage(
-            ctx,
-            apply_timeout,
-            Box::pin(self.until_aborted(prepare_binding)),
-            |exe, binding, sess, prepare_deadline| async move {
-                self.until_aborted(prepare_sidecar(exe, binding, sess, prepare_deadline))
-                    .await
-            },
-        )
-        .await
-    }
-
     async fn prepare_relay_candidate(
         &mut self,
         executable: &Path,
         session: SessionKey,
-        candidate: &RelayCandidate,
+        binding: &BindingV1,
         deadlines: CandidateDeadlines,
     ) -> Result<(ActiveRelay, Option<Box<dyn SessionResource>>, Option<u32>), CandidateOutcome>
     {
         let started_at = Instant::now();
         let vk_token = self.vk_auth.access_token();
-        let (relay, resource) = self
-            .prepare_relay_candidate_with_sidecar(
-                PrepareStageContext {
-                    executable,
-                    session,
-                    binding_id: candidate.binding.binding_id.as_str(),
-                    deadlines,
-                    started_at,
-                },
-                |deadline, fut| async move { timeout_at(deadline, fut).await.map_err(|_| ()) },
-                crate::relay_auth::prepare_binding(
-                    &candidate.binding,
-                    vk_token.as_deref().map(String::as_str),
-                ),
-                prepare_active_relay,
-            )
-            .await?;
+        let actor = &*self;
+        let (relay, resource) = prepare_candidate_stage(
+            PrepareStageContext {
+                executable,
+                session,
+                binding_id: binding.binding_id.as_str(),
+                deadlines,
+                started_at,
+            },
+            apply_prepare_timeout,
+            actor.until_aborted(prepare_binding_entry(
+                binding,
+                vk_token.as_deref().map(String::as_str),
+            )),
+            |exe, prepared_binding, sess, prepare_deadline| async move {
+                actor
+                    .until_aborted(prepare_active_relay(
+                        exe,
+                        prepared_binding,
+                        sess,
+                        prepare_deadline,
+                    ))
+                    .await
+            },
+        )
+        .await?;
         let prepare_ms = u32::try_from(started_at.elapsed().as_millis()).ok();
         tracing::info!(
-            provider = candidate.binding.provider.as_str(),
+            provider = binding.provider.as_str(),
             elapsed_ms = started_at.elapsed().as_millis() as u64,
             "relay prepared"
         );
@@ -205,7 +212,7 @@ impl ServiceActor {
         deadlines: CandidateDeadlines,
     ) -> CandidateOutcome {
         let (relay, resource, prepare_ms) = match self
-            .prepare_relay_candidate(executable, session, &candidate, deadlines)
+            .prepare_relay_candidate(executable, session, &candidate.binding, deadlines)
             .await
         {
             Ok(ready) => ready,

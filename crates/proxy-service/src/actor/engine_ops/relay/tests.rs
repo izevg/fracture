@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -18,13 +18,74 @@ use tokio::time::Instant;
 
 use crate::actor::ServiceActor;
 use crate::runtime::engine::XrayEngine;
-use crate::runtime::relay::{SessionKey, SidecarError};
+use crate::runtime::relay::{ActiveRelay, SessionKey, SidecarError};
 use crate::state::InnerState;
 
 use super::budget::{
     finalize_verify_outcome, try_candidates_with_budgets_at, verify_relay_egress_with_clock,
-    CandidateOutcome, PrepareStageContext, VerifyAttachTiming,
+    CandidateOutcome, VerifyAttachTiming,
 };
+
+type TimeoutOutcome = Result<Option<Result<PreparedBinding, ProxyError>>, ()>;
+type ObservedSidecar = (String, Instant, Duration);
+type BindingHookFuture = Pin<Box<dyn Future<Output = Result<PreparedBinding, ProxyError>> + Send>>;
+type SidecarHookFuture = Pin<Box<dyn Future<Output = Result<ActiveRelay, SidecarError>> + Send>>;
+
+struct PrepareHooks {
+    binding: Box<dyn FnMut(&BindingV1) -> BindingHookFuture + Send>,
+    sidecar: Box<dyn FnMut(PathBuf, BindingV1, SessionKey, Instant) -> SidecarHookFuture + Send>,
+    timeout_enter: Box<dyn FnMut(Instant) -> Option<TimeoutOutcome> + Send>,
+    timeout_exit: Box<dyn FnMut() + Send>,
+}
+
+static TEST_PREPARE_HOOKS: Mutex<Option<PrepareHooks>> = Mutex::new(None);
+static TEST_PREPARE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+struct TestPrepareHooksGuard;
+
+impl Drop for TestPrepareHooksGuard {
+    fn drop(&mut self) {
+        *lock(&TEST_PREPARE_HOOKS) = None;
+    }
+}
+
+fn install_test_prepare_hooks(hooks: PrepareHooks) -> TestPrepareHooksGuard {
+    *lock(&TEST_PREPARE_HOOKS) = Some(hooks);
+    TestPrepareHooksGuard
+}
+
+pub(super) fn on_prepare_timeout_enter(deadline: Instant) -> Option<TimeoutOutcome> {
+    lock(&TEST_PREPARE_HOOKS)
+        .as_mut()
+        .and_then(|hooks| (hooks.timeout_enter)(deadline))
+}
+
+pub(super) fn on_prepare_timeout_exit() {
+    if let Some(hooks) = lock(&TEST_PREPARE_HOOKS).as_mut() {
+        (hooks.timeout_exit)();
+    }
+}
+
+pub(super) fn call_binding_hook(binding: &BindingV1) -> Option<BindingHookFuture> {
+    lock(&TEST_PREPARE_HOOKS)
+        .as_mut()
+        .map(|hooks| (hooks.binding)(binding))
+}
+
+pub(super) fn call_sidecar_hook(
+    executable: PathBuf,
+    binding: BindingV1,
+    session: SessionKey,
+    prepare_deadline: Instant,
+) -> Option<SidecarHookFuture> {
+    lock(&TEST_PREPARE_HOOKS)
+        .as_mut()
+        .map(|hooks| (hooks.sidecar)(executable, binding, session, prepare_deadline))
+}
 
 fn make_test_actor() -> (
     tempfile::TempDir,
@@ -238,197 +299,138 @@ async fn disconnect_during_egress_probe_cancels_tears_down_and_does_not_attach()
     assert!(xray_stopped);
 }
 
-fn sample_prepared_binding(id: &str) -> PreparedBinding {
-    PreparedBinding {
-        binding: BindingV1 {
-            binding_id: PublisherId::parse(id).expect("valid publisher id"),
-            wire_version: BINDING_WIRE_VERSION_V1,
-            expires_at: 2_000_000_000,
-            provider: RelayProvider::TelemostSfu,
-            parameters: ProviderParameters::TelemostSfu(TelemostSfuParameters {
-                room_uri: "https://telemost.yandex.ru/j/0123456789".to_owned(),
-                creator_spki_sha256: Digest256::parse("a".repeat(64)).expect("valid digest"),
-                client_cert_pem: "cert".to_owned(),
-                client_key_pem: "key".to_owned(),
-            }),
-        },
-        resource: None,
+fn sample_binding(id: &str) -> BindingV1 {
+    BindingV1 {
+        binding_id: PublisherId::parse(id).expect("valid publisher id"),
+        wire_version: BINDING_WIRE_VERSION_V1,
+        expires_at: 2_000_000_000,
+        provider: RelayProvider::TelemostSfu,
+        parameters: ProviderParameters::TelemostSfu(TelemostSfuParameters {
+            room_uri: "https://telemost.yandex.ru/j/0123456789".to_owned(),
+            creator_spki_sha256: Digest256::parse("a".repeat(64)).expect("valid digest"),
+            client_cert_pem: "cert".to_owned(),
+            client_key_pem: "key".to_owned(),
+        }),
     }
 }
 
-type ScriptedBindFuture = Pin<Box<dyn Future<Output = Result<PreparedBinding, ProxyError>> + Send>>;
-type BoxedBindOut<'a> =
-    Pin<Box<dyn Future<Output = Option<Result<PreparedBinding, ProxyError>>> + Send + 'a>>;
-type BoxedTimeoutOut<'a> = Pin<
-    Box<dyn Future<Output = Result<Option<Result<PreparedBinding, ProxyError>>, ()>> + Send + 'a>,
->;
-
-trait ScriptedTimeout: Send {
-    fn apply<'a>(self: Box<Self>, deadline: Instant, fut: BoxedBindOut<'a>) -> BoxedTimeoutOut<'a>;
-}
-
-struct TimeoutDeadlineHit {
-    id: &'static str,
-    clock: Arc<Mutex<Instant>>,
-    recorded: Arc<Mutex<HashMap<&'static str, Instant>>>,
-}
-
-impl ScriptedTimeout for TimeoutDeadlineHit {
-    fn apply<'a>(
-        self: Box<Self>,
-        deadline: Instant,
-        _fut: BoxedBindOut<'a>,
-    ) -> BoxedTimeoutOut<'a> {
-        Box::pin(async move {
-            self.recorded
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(self.id, deadline);
-            *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = deadline;
-            Err(())
-        })
-    }
-}
-
-struct TimeoutAdvance {
-    id: &'static str,
-    advance: Duration,
-    clock: Arc<Mutex<Instant>>,
-    recorded: Arc<Mutex<HashMap<&'static str, Instant>>>,
-}
-
-impl ScriptedTimeout for TimeoutAdvance {
-    fn apply<'a>(self: Box<Self>, deadline: Instant, fut: BoxedBindOut<'a>) -> BoxedTimeoutOut<'a> {
-        Box::pin(async move {
-            self.recorded
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(self.id, deadline);
-            let out = fut.await;
-            *self.clock.lock().unwrap_or_else(|p| p.into_inner()) += self.advance;
-            Ok(out)
-        })
-    }
-}
-
-type TimeoutMap = HashMap<&'static str, Box<dyn ScriptedTimeout>>;
-type BindMap = HashMap<&'static str, ScriptedBindFuture>;
-
-fn scripted_prepare_candidates(
+fn scripted_prepare_hooks(
     clock: &Arc<Mutex<Instant>>,
-    recorded: &Arc<Mutex<HashMap<&'static str, Instant>>>,
-) -> (TimeoutMap, BindMap) {
-    let timeouts: TimeoutMap = HashMap::from([
-        (
-            "cand-1",
-            Box::new(TimeoutDeadlineHit {
-                id: "cand-1",
-                clock: Arc::clone(clock),
-                recorded: Arc::clone(recorded),
-            }) as Box<dyn ScriptedTimeout>,
-        ),
-        (
-            "cand-2",
-            Box::new(TimeoutAdvance {
-                id: "cand-2",
-                advance: Duration::from_secs(6),
-                clock: Arc::clone(clock),
-                recorded: Arc::clone(recorded),
-            }) as Box<dyn ScriptedTimeout>,
-        ),
-    ]);
-    let bindings: HashMap<&'static str, ScriptedBindFuture> = HashMap::from([
+    recorded_timeouts: &Arc<Mutex<Vec<Instant>>>,
+    observed_sidecar: &Arc<Mutex<Option<ObservedSidecar>>>,
+) -> TestPrepareHooksGuard {
+    let mut binding_scripts: HashMap<&'static str, BindingHookFuture> = HashMap::from([
         (
             "cand-1",
             Box::pin(std::future::pending::<Result<PreparedBinding, ProxyError>>())
-                as ScriptedBindFuture,
+                as BindingHookFuture,
         ),
         (
             "cand-2",
-            Box::pin(async { Ok(sample_prepared_binding("cand-2")) }) as ScriptedBindFuture,
+            Box::pin(async {
+                Ok(PreparedBinding {
+                    binding: sample_binding("cand-2"),
+                    resource: None,
+                })
+            }) as BindingHookFuture,
         ),
     ]);
-    (timeouts, bindings)
+    let mut enter_scripts: std::collections::VecDeque<Option<TimeoutOutcome>> =
+        std::collections::VecDeque::from([Some(Err(())), None]);
+    let mut enter_advance: std::collections::VecDeque<Option<Duration>> =
+        std::collections::VecDeque::from([None, Some(Duration::ZERO)]);
+    let clock_enter = Arc::clone(clock);
+    let clock_exit = Arc::clone(clock);
+    let clock_sidecar = Arc::clone(clock);
+    let timeouts_write = Arc::clone(recorded_timeouts);
+    let sidecar_write = Arc::clone(observed_sidecar);
+    install_test_prepare_hooks(PrepareHooks {
+        binding: Box::new(move |binding| {
+            binding_scripts
+                .remove(binding.binding_id.as_str())
+                .expect("scripted binding future")
+        }),
+        sidecar: Box::new(move |_exe, binding, _sess, prepare_deadline| {
+            let remaining = prepare_deadline.saturating_duration_since(*lock(&clock_sidecar));
+            *lock(&sidecar_write) = Some((
+                binding.binding_id.as_str().to_owned(),
+                prepare_deadline,
+                remaining,
+            ));
+            Box::pin(async { Err(SidecarError::Deadline) })
+        }),
+        timeout_enter: Box::new(move |deadline| {
+            lock(&timeouts_write).push(deadline);
+            let mut now = lock(&clock_enter);
+            *now = enter_advance
+                .pop_front()
+                .expect("advance script")
+                .map_or(deadline, |delta| *now + delta);
+            enter_scripts.pop_front().expect("enter script")
+        }),
+        timeout_exit: Box::new(move || {
+            *lock(&clock_exit) += Duration::from_secs(6);
+        }),
+    })
 }
 
 #[tokio::test]
 async fn prepare_stage_forwards_remaining_prepare_deadline_to_sidecar_and_advances_to_second_candidate(
 ) {
+    let _lock = TEST_PREPARE_LOCK.lock().await;
     let (_dir, mut actor, _abort_tx, _shutdown_tx) = make_test_actor();
     let start = Instant::now();
     let clock = Arc::new(Mutex::new(start));
-    let (clock_read, clock_sidecar) = (Arc::clone(&clock), Arc::clone(&clock));
-    let recorded: Arc<Mutex<HashMap<&'static str, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
-    let (mut timeouts, mut bindings) = scripted_prepare_candidates(&clock, &recorded);
-    let (mut attempted_ids, mut sidecar_dl, mut sidecar_rem) = (Vec::new(), None, None);
+    let clock_read = Arc::clone(&clock);
+    let recorded_timeouts = Arc::new(Mutex::new(Vec::new()));
+    let observed_sidecar = Arc::new(Mutex::new(None));
+    let _hooks = scripted_prepare_hooks(&clock, &recorded_timeouts, &observed_sidecar);
+    let mut attempted_ids = Vec::new();
     let session = SessionKey {
         generation: 1,
         network_epoch: 0,
     };
 
-    let connected = try_candidates_with_budgets_at(
-        &mut (
-            &mut actor,
-            &mut attempted_ids,
-            &mut sidecar_dl,
-            &mut sidecar_rem,
-        ),
-        vec!["cand-1", "cand-2"],
+    let _ = try_candidates_with_budgets_at(
+        &mut (&mut actor, &mut attempted_ids),
+        vec![sample_binding("cand-1"), sample_binding("cand-2")],
         start + Duration::from_secs(75),
         move || *clock_read.lock().unwrap_or_else(|p| p.into_inner()),
         |_| VK_TIMING,
-        |(actor, attempted, dl_slot, rem_slot), candidate_id, deadlines| {
-            let timeout = timeouts.remove(candidate_id).expect("timeout");
-            let bind_fut = bindings.remove(candidate_id).expect("binding");
-            let clock_sidecar = Arc::clone(&clock_sidecar);
+        |(actor, attempted), binding, deadlines| {
             Box::pin(async move {
-                attempted.push(candidate_id);
-                let (mut captured_dl, mut captured_rem) = (None, None);
-                let ctx = PrepareStageContext {
-                    executable: Path::new("/usr/lib/fracture/fracture-relay"),
-                    session,
-                    binding_id: candidate_id,
-                    deadlines,
-                    started_at: start,
-                };
-                let stage = actor
-                    .prepare_relay_candidate_with_sidecar(
-                        ctx,
-                        move |deadline, fut| timeout.apply(deadline, fut),
-                        bind_fut,
-                        |_exe, _binding, _sess, prepare_deadline| {
-                            let now = *clock_sidecar.lock().unwrap_or_else(|p| p.into_inner());
-                            captured_dl = Some(prepare_deadline);
-                            captured_rem = Some(prepare_deadline.saturating_duration_since(now));
-                            async { Ok::<_, SidecarError>("sidecar-ready") }
-                        },
+                attempted.push(binding.binding_id.as_str().to_owned());
+                actor
+                    .prepare_relay_candidate(
+                        Path::new("/usr/lib/fracture/fracture-relay"),
+                        session,
+                        &binding,
+                        deadlines,
                     )
-                    .await;
-                stage.map_or_else(
-                    |outcome| outcome,
-                    |_| {
-                        **dl_slot = captured_dl;
-                        **rem_slot = captured_rem;
-                        CandidateOutcome::Connected
-                    },
-                )
+                    .await
+                    .err()
+                    .expect("scripted sidecar deadline returns candidate outcome")
             })
         },
     )
-    .await
-    .expect("second candidate should connect after cand-1 prepare times out");
+    .await;
 
-    let recorded = recorded.lock().unwrap_or_else(|p| p.into_inner());
-    assert!(connected);
+    let timeouts = lock(&recorded_timeouts).clone();
+    let sidecar = lock(&observed_sidecar).clone();
     assert_eq!(attempted_ids, vec!["cand-1", "cand-2"]);
     assert_eq!(
-        recorded.get("cand-1"),
-        Some(&(start + Duration::from_secs(15)))
+        timeouts,
+        vec![
+            start + Duration::from_secs(15),
+            start + Duration::from_secs(30),
+        ]
     );
     assert_eq!(
-        recorded.get("cand-2"),
-        Some(&(start + Duration::from_secs(30)))
+        sidecar,
+        Some((
+            "cand-2".to_owned(),
+            start + Duration::from_secs(30),
+            Duration::from_secs(9),
+        ))
     );
-    assert_eq!(sidecar_dl, Some(start + Duration::from_secs(30)));
-    assert_eq!(sidecar_rem, Some(Duration::from_secs(9)));
 }

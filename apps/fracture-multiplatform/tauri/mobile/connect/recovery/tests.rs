@@ -620,6 +620,49 @@ fn fresh_wire_v2_vk_binding_bypasses_sealed_unseal_in_recovery() {
     assert_eq!(issuer_calls.load(Ordering::SeqCst), 0);
 }
 
+struct TestMobileVkPlatform {
+    now: i64,
+    sealed_path: PathBuf,
+    secrets: CountingSecretBox,
+    issuer_calls: Arc<AtomicUsize>,
+    observed_token: Arc<Mutex<Option<String>>>,
+}
+
+impl crate::relay_auth::mobile::MobileVkPlatform for TestMobileVkPlatform {
+    type CallHandle = &'static str;
+    type Unseal = Box<dyn FnOnce(&SealedManifestEnvelope) -> Result<String, String> + Send>;
+
+    fn now(&self) -> i64 {
+        self.now
+    }
+
+    fn sealed_path(&self) -> Result<PathBuf, ProxyError> {
+        Ok(self.sealed_path.clone())
+    }
+
+    fn unsealer(&self) -> Self::Unseal {
+        let secrets = CountingSecretBox {
+            unseal_calls: Arc::clone(&self.secrets.unseal_calls),
+        };
+        Box::new(move |envelope| secrets.unseal(envelope))
+    }
+
+    fn issue_turn(
+        &self,
+        token: Zeroizing<String>,
+        now: i64,
+    ) -> crate::relay_auth::mobile::IssueTurnFuture<&'static str> {
+        let issuer_calls = Arc::clone(&self.issuer_calls);
+        let observed_token = Arc::clone(&self.observed_token);
+        Box::pin(async move {
+            issuer_calls.fetch_add(1, Ordering::SeqCst);
+            *observed_token.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(token.as_str().to_owned());
+            Ok((sample_turn_credentials(now + 900), "mobile-call-handle"))
+        })
+    }
+}
+
 async fn run_initial_mobile_sealed_upgrade(
     binding_override: Option<BindingV1>,
     sealed_token: Option<&str>,
@@ -642,27 +685,17 @@ async fn run_initial_mobile_sealed_upgrade(
     let binding = binding_override.unwrap_or(candidate.binding);
     let (secrets, unseal_calls) = CountingSecretBox::pair();
     let issuer_calls = Arc::new(AtomicUsize::new(0));
-    let issuer_counter = Arc::clone(&issuer_calls);
     let observed_token = Arc::new(Mutex::new(None));
-    let observed_write = Arc::clone(&observed_token);
-
-    let result = crate::relay_auth::mobile::upgrade_mobile_vk_binding_with(
-        &binding,
+    let platform = TestMobileVkPlatform {
         now,
-        &sealed_path,
-        move |envelope| async move {
-            secrets
-                .unseal(&envelope)
-                .map_err(|msg| ProxyError::new(IpcErrorKind::Io, "vk_auth.unseal_failed", msg))
-        },
-        move |token| async move {
-            issuer_counter.fetch_add(1, Ordering::SeqCst);
-            *observed_write.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(token.as_str().to_owned());
-            Ok((sample_turn_credentials(now + 900), "mobile-call-handle"))
-        },
-    )
-    .await;
+        sealed_path,
+        secrets,
+        issuer_calls: Arc::clone(&issuer_calls),
+        observed_token: Arc::clone(&observed_token),
+    };
+    let result =
+        crate::relay_auth::mobile::upgrade_mobile_vk_binding_with_platform(&platform, &binding)
+            .await;
     let consumed = observed_token
         .lock()
         .unwrap_or_else(|p| p.into_inner())
