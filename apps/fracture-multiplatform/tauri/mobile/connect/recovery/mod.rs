@@ -7,8 +7,10 @@ pub(in crate::mobile) mod tracked;
 
 use proxy_core::config::mobile::XraySessionSpec;
 use proxy_core::relay::{
-    subscription_digest, BindingV1, PreparedRelay, RelayPath, TransportPolicy,
+    subscription_digest, BindingV1, PreparedBinding, PreparedRelay, RelayPath, SessionResource,
+    TransportPolicy,
 };
+use proxy_core::ProxyError;
 use serde::Serialize;
 
 use crate::mobile::discovery::{canonical_url_digest, plan, LoadedDiscoveryState};
@@ -29,6 +31,11 @@ struct RecoveryPlan {
     request_json: String,
     prepare_deadline_ms: u64,
     lease_deadline_ms: u64,
+}
+
+struct PreparedRecovery {
+    plan: RecoveryPlan,
+    resource: Option<Box<dyn SessionResource>>,
 }
 
 fn recovery_candidate(
@@ -111,7 +118,15 @@ fn recovery_candidate(
 }
 
 impl RecoveryCandidate {
-    fn prepare(&self, generation: u64, boot_ms: u64) -> Option<RecoveryPlan> {
+    fn prepare_with<F>(
+        &self,
+        generation: u64,
+        boot_ms: u64,
+        prepare_binding: F,
+    ) -> Option<PreparedRecovery>
+    where
+        F: FnOnce(&BindingV1, u64) -> Result<PreparedBinding, ProxyError>,
+    {
         let prepare_deadline_ms = self
             .lease_deadline_ms
             .min(boot_ms.checked_add(plan::prepare_budget_ms(self.binding.provider))?);
@@ -119,12 +134,23 @@ impl RecoveryCandidate {
         if generation == 0 || budget == 0 {
             return None;
         }
-        Some(RecoveryPlan {
-            session_id: self.spec.session_id.clone(),
-            request_json: plan::build_prepare_request_json(generation, &self.binding, budget)
-                .ok()?,
-            prepare_deadline_ms,
-            lease_deadline_ms: self.lease_deadline_ms,
+        let prepared = prepare_binding(&self.binding, budget).ok()?;
+        let request_json =
+            match plan::build_prepare_request_json(generation, &prepared.binding, budget) {
+                Ok(request_json) => request_json,
+                Err(_) => {
+                    tracked::release_resource(prepared.resource);
+                    return None;
+                }
+            };
+        Some(PreparedRecovery {
+            plan: RecoveryPlan {
+                session_id: self.spec.session_id.clone(),
+                request_json,
+                prepare_deadline_ms,
+                lease_deadline_ms: self.lease_deadline_ms,
+            },
+            resource: prepared.resource,
         })
     }
 

@@ -1,11 +1,14 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jni::objects::{JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
+use proxy_core::relay::{BindingPreparer, BindingV1, PreparedBinding, RelayProvider};
+use proxy_core::{IpcErrorKind, ProxyError};
+use zeroize::Zeroizing;
 
 use crate::mobile::discovery::keystore::{RelaySecretBox, SealedManifestEnvelope};
 use crate::mobile::discovery::{load_recovery_state_at, plan::boottime_ms};
@@ -99,6 +102,31 @@ fn to_java(env: &JNIEnv<'_>, value: Option<&str>) -> jstring {
         .map_or(ptr::null_mut(), JString::into_raw)
 }
 
+fn prepare_recovery_binding(
+    binding: &BindingV1,
+    vk_token: Option<Zeroizing<String>>,
+    budget_ms: u64,
+) -> Result<PreparedBinding, ProxyError> {
+    if binding.provider != RelayProvider::VkTurn {
+        return Ok(PreparedBinding {
+            binding: binding.clone(),
+            resource: None,
+        });
+    }
+    let preparer = relay_auth::VkTurnPreparer::new(vk_token);
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(Duration::from_millis(budget_ms), preparer.prepare(binding))
+            .await
+            .map_err(|_| {
+                ProxyError::new(
+                    IpcErrorKind::EgressUnreachable,
+                    "relay.deadline_exceeded",
+                    "ICE signaling credential issuance timed out",
+                )
+            })?
+    })
+}
+
 #[no_mangle]
 extern "system" fn Java_io_fracture_client_vpn_relay_recovery_RelayRecoveryNative_plan<'local>(
     mut env: JNIEnv<'local>,
@@ -108,14 +136,52 @@ extern "system" fn Java_io_fracture_client_vpn_relay_recovery_RelayRecoveryNativ
     generation: jlong,
 ) -> jstring {
     let result = (|| {
-        let (_, consent, candidate, boot) = authorize(&mut env, &owner, &data_dir, &grant)?;
-        let plan = candidate.prepare(generation.try_into().ok()?, boot)?;
-        let json = serde_json::to_string(&plan).ok()?;
-        let payload = env.new_string(json).ok()?;
-        tracked::track(plan.session_id.clone(), generation, consent);
+        let (resolved_dir, consent, candidate, boot) =
+            authorize(&mut env, &owner, &data_dir, &grant)?;
+        let vk_token = if candidate.binding.provider == RelayProvider::VkTurn {
+            let secrets = ServiceSecretBox {
+                env: RefCell::new(&mut env),
+                owner: &owner,
+            };
+            crate::relay_auth::mobile::load_sealed_token_at(&resolved_dir, &secrets)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let prepared =
+            candidate.prepare_with(generation.try_into().ok()?, boot, |binding, budget_ms| {
+                prepare_recovery_binding(binding, vk_token, budget_ms)
+            })?;
+        let json = match serde_json::to_string(&prepared.plan) {
+            Ok(json) => json,
+            Err(_) => {
+                tracked::release_resource(prepared.resource);
+                return None;
+            }
+        };
+        let payload = match env.new_string(json) {
+            Ok(payload) => payload,
+            Err(_) => {
+                tracked::release_resource(prepared.resource);
+                return None;
+            }
+        };
+        tracked::track(
+            prepared.plan.session_id.clone(),
+            generation,
+            consent,
+            prepared.resource,
+        );
         // A discovery commit that finished just before tracking must also veto this plan.
-        if !still_authorized(&mut env, &owner, &data_dir, &grant, &plan.session_id) {
-            tracked::release(&plan.session_id);
+        if !still_authorized(
+            &mut env,
+            &owner,
+            &data_dir,
+            &grant,
+            &prepared.plan.session_id,
+        ) {
+            tracked::release(&prepared.plan.session_id);
             return None;
         }
         Some(payload)

@@ -1,7 +1,7 @@
 //! Android VK account login, Android Keystore-sealed token persistence,
 //! TURN credential test, and dynamic wire-2 VK relay binding upgrade.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use proxy_core::relay::{
     BindingV1, ProviderParameters, RelayProvider, VkTurnParameters,
@@ -137,7 +137,7 @@ pub(crate) async fn upgrade_mobile_vk_binding_if_needed(
         return Ok((binding.clone(), None));
     }
     let Some(account) = load_sealed_account(app).await? else {
-        return Ok((binding.clone(), None));
+        return Err("Сначала авторизуйтесь в сигнальном канале".to_string());
     };
 
     let client = VkCallsClient::new().map_err(|error| error.to_string())?;
@@ -167,9 +167,20 @@ fn sealed_vk_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("Не удалось определить путь хранения данных авторизации: {error}"))
 }
 
-async fn load_sealed_account(app: &AppHandle) -> Result<Option<StoredMobileVkAccount>, String> {
-    let path = sealed_vk_path(app)?;
-    let bytes = match tokio::fs::read(&path).await {
+pub(crate) fn load_sealed_token_at(
+    data_dir: &Path,
+    secrets: &dyn RelaySecretBox,
+) -> Result<Option<Zeroizing<String>>, String> {
+    let path = data_dir.join(SEALED_VK_AUTH_REL_PATH);
+    Ok(load_sealed_account_from_path(&path, secrets)?
+        .map(|account| Zeroizing::new(account.access_token)))
+}
+
+fn load_sealed_account_from_path(
+    path: &Path,
+    secrets: &dyn RelaySecretBox,
+) -> Result<Option<StoredMobileVkAccount>, String> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("Не удалось прочитать данные авторизации: {error}")),
@@ -179,20 +190,23 @@ async fn load_sealed_account(app: &AppHandle) -> Result<Option<StoredMobileVkAcc
     if envelope.format != SEALED_FORMAT_V1 {
         return Err("Неподдерживаемый формат контейнера авторизации".to_string());
     }
-    let app = app.clone();
-    let plaintext = tokio::task::spawn_blocking(move || {
-        AppRelaySecretBox::new(&app)
-            .unseal(&envelope)
-            .map(Zeroizing::new)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
+    let plaintext = Zeroizing::new(secrets.unseal(&envelope)?);
     let account: StoredMobileVkAccount = serde_json::from_str(&plaintext)
         .map_err(|_| "Не удалось декодировать данные авторизации".to_string())?;
     if account.access_token.trim().is_empty() {
         return Ok(None);
     }
     Ok(Some(account))
+}
+
+async fn load_sealed_account(app: &AppHandle) -> Result<Option<StoredMobileVkAccount>, String> {
+    let path = sealed_vk_path(app)?;
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        load_sealed_account_from_path(&path, &AppRelaySecretBox::new(&app))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 async fn save_sealed_account(
