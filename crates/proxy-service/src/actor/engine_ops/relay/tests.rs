@@ -315,6 +315,7 @@ fn sample_binding(id: &str) -> BindingV1 {
 }
 
 fn scripted_prepare_hooks(
+    start: Instant,
     clock: &Arc<Mutex<Instant>>,
     recorded_timeouts: &Arc<Mutex<Vec<Instant>>>,
     observed_sidecar: &Arc<Mutex<Option<ObservedSidecar>>>,
@@ -335,10 +336,16 @@ fn scripted_prepare_hooks(
             }) as BindingHookFuture,
         ),
     ]);
-    let mut enter_scripts: std::collections::VecDeque<Option<TimeoutOutcome>> =
-        std::collections::VecDeque::from([Some(Err(())), None]);
-    let mut enter_advance: std::collections::VecDeque<Option<Duration>> =
-        std::collections::VecDeque::from([None, Some(Duration::ZERO)]);
+    let mut timeout_scripts: HashMap<Instant, (Instant, Option<TimeoutOutcome>)> = HashMap::from([
+        (
+            start + Duration::from_secs(15),
+            (start + Duration::from_secs(15), Some(Err(()))),
+        ),
+        (
+            start + Duration::from_secs(30),
+            (start + Duration::from_secs(15), None),
+        ),
+    ]);
     let clock_enter = Arc::clone(clock);
     let clock_exit = Arc::clone(clock);
     let clock_sidecar = Arc::clone(clock);
@@ -361,12 +368,11 @@ fn scripted_prepare_hooks(
         }),
         timeout_enter: Box::new(move |deadline| {
             lock(&timeouts_write).push(deadline);
-            let mut now = lock(&clock_enter);
-            *now = enter_advance
-                .pop_front()
-                .expect("advance script")
-                .map_or(deadline, |delta| *now + delta);
-            enter_scripts.pop_front().expect("enter script")
+            let (next_now, outcome) = timeout_scripts
+                .remove(&deadline)
+                .expect("unexpected or repeated prepare timeout deadline");
+            *lock(&clock_enter) = next_now;
+            outcome
         }),
         timeout_exit: Box::new(move || {
             *lock(&clock_exit) += Duration::from_secs(6);
@@ -384,7 +390,7 @@ async fn prepare_stage_forwards_remaining_prepare_deadline_to_sidecar_and_advanc
     let clock_read = Arc::clone(&clock);
     let recorded_timeouts = Arc::new(Mutex::new(Vec::new()));
     let observed_sidecar = Arc::new(Mutex::new(None));
-    let _hooks = scripted_prepare_hooks(&clock, &recorded_timeouts, &observed_sidecar);
+    let _hooks = scripted_prepare_hooks(start, &clock, &recorded_timeouts, &observed_sidecar);
     let mut attempted_ids = Vec::new();
     let session = SessionKey {
         generation: 1,
