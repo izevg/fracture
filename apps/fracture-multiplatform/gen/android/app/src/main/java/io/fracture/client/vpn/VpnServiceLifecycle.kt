@@ -72,6 +72,29 @@ internal object VpnServiceLifecycle {
     fun shouldRescheduleMetricsTick(currentGeneration: Long, capturedGeneration: Long): Boolean {
         return currentGeneration == capturedGeneration
     }
+
+    enum class NetworkLossAction {
+        /** Active TUN or CONNECTED session: tear down, invalidate session, and arm watchdog. */
+        TEARDOWN_AND_RECONNECT,
+        /** Already RECONNECTING with no TUN: cancel delayed retry without invalidating watchdog. */
+        CANCEL_RETRY_KEEP_WATCHDOG,
+        /** Idle/stopped/error state with no TUN: ignore callback. */
+        IGNORE,
+    }
+
+    /**
+     * Decides how [FractureVpnService] reacts to a network-loss callback so a duplicate
+     * `onLost` during `RECONNECTING` never invalidates the armed reconnect timeout watchdog.
+     */
+    fun networkLossAction(hasTun: Boolean, state: String): NetworkLossAction {
+        if (hasTun || state == VpnStatusStore.State.CONNECTED) {
+            return NetworkLossAction.TEARDOWN_AND_RECONNECT
+        }
+        if (state == VpnStatusStore.State.RECONNECTING) {
+            return NetworkLossAction.CANCEL_RETRY_KEEP_WATCHDOG
+        }
+        return NetworkLossAction.IGNORE
+    }
 }
 
 /**

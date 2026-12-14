@@ -111,7 +111,7 @@ pub trait SystemProxyAdapter: Send + Sync {
 }
 
 /// True when `endpoint` is enabled and points at the loopback `host:port` Fracture owns.
-pub(crate) fn endpoint_is_owned(endpoint: &ProxyEndpointStatus, host: &str, port: u16) -> bool {
+pub fn endpoint_is_owned(endpoint: &ProxyEndpointStatus, host: &str, port: u16) -> bool {
     endpoint.enabled
         && endpoint.port == Some(port)
         && endpoint
@@ -120,27 +120,41 @@ pub(crate) fn endpoint_is_owned(endpoint: &ProxyEndpointStatus, host: &str, port
             .is_some_and(|candidate| hosts_equivalent(candidate, host))
 }
 
+fn is_loopback_host(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
 fn hosts_equivalent(candidate: &str, host: &str) -> bool {
-    let is_loopback = |value: &str| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "127.0.0.1" | "localhost" | "::1" | "[::1]"
-        )
-    };
     candidate.trim().eq_ignore_ascii_case(host.trim())
-        || (is_loopback(candidate) && is_loopback(host))
+        || (is_loopback_host(candidate) && is_loopback_host(host))
 }
 
 /// A layer is owned only if it is enabled and EVERY enabled endpoint is ours;
 /// a layer that mixes in a user endpoint is left untouched.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn layer_is_owned(layer: &ProxyLayerStatus, host: &str, port: u16) -> bool {
+pub fn layer_is_owned(layer: &ProxyLayerStatus, host: &str, port: u16) -> bool {
     let endpoints = [&layer.http, &layer.https, &layer.socks];
     layer.enabled
         && endpoints.iter().any(|endpoint| endpoint.enabled)
         && endpoints
             .iter()
             .all(|endpoint| !endpoint.enabled || endpoint_is_owned(endpoint, host, port))
+}
+
+/// True when `layer` is enabled and every enabled endpoint targets loopback with a port.
+/// Used to verify a stale saved snapshot still corresponds to a Fracture-applied loopback
+/// proxy rather than a foreign corporate proxy configured afterwards.
+pub fn layer_targets_only_loopback(layer: &ProxyLayerStatus) -> bool {
+    let endpoints = [&layer.http, &layer.https, &layer.socks];
+    layer.enabled
+        && endpoints.iter().any(|endpoint| endpoint.enabled)
+        && endpoints.iter().all(|endpoint| {
+            !endpoint.enabled
+                || (endpoint.port.is_some()
+                    && endpoint.host.as_deref().is_some_and(is_loopback_host))
+        })
 }
 
 #[cfg(test)]

@@ -41,6 +41,7 @@ pub enum RouteErrorKind {
 pub enum CommandFailureKind {
     Spawn,
     Exited(i32),
+    Timeout,
 }
 
 #[derive(Debug, Error, Clone)]

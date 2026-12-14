@@ -68,26 +68,57 @@ pub fn parse_show_proxy_output(output: &str) -> WinHttpSnapshot {
     let mut bypass = String::new();
     let mut saw_direct_access = false;
 
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("Direct access (no proxy server)") {
+    for line in output.lines().map(str::trim) {
+        if line.contains("Direct access (no proxy server)") {
             saw_direct_access = true;
         }
-        if let Some(value) = value_after_label(trimmed, "Proxy Server(s)") {
+        if let Some(value) = value_after_label(line, "Proxy Server(s)") {
             proxy = Some(value);
-        }
-        if let Some(value) = value_after_label(trimmed, "Bypass List") {
-            bypass = value;
+        } else if let Some(value) = value_after_label(line, "Bypass List") {
+            bypass = normalize_bypass_value(value);
         }
     }
 
-    if proxy.is_none() && saw_direct_access {
-        WinHttpSnapshot {
-            proxy: None,
-            bypass: String::new(),
-        }
+    if proxy.is_none() && !saw_direct_access {
+        return parse_localized_kv_lines(output);
+    }
+
+    let bypass = if saw_direct_access && proxy.is_none() {
+        String::new()
     } else {
-        WinHttpSnapshot { proxy, bypass }
+        bypass
+    };
+    WinHttpSnapshot { proxy, bypass }
+}
+
+/// Fallback parser for non-English Windows locales (e.g. Russian/German `netsh winhttp show proxy`).
+/// The header ends with `:` with an empty value; direct access has no `:`; configured proxy output
+/// lists `Proxy : <server>` followed by `Bypass : <list>`.
+fn parse_localized_kv_lines(output: &str) -> WinHttpSnapshot {
+    let mut values = output.lines().map(str::trim).filter_map(|line| {
+        let (label, value) = line.split_once(':')?;
+        let (label, value) = (label.trim(), value.trim());
+        (!label.is_empty() && !value.is_empty()).then(|| value.to_string())
+    });
+    let proxy = values.next();
+    let bypass = values
+        .next()
+        .map(normalize_bypass_value)
+        .unwrap_or_default();
+    WinHttpSnapshot { proxy, bypass }
+}
+
+fn normalize_bypass_value(value: String) -> String {
+    let trimmed = value.trim();
+    // Localized "(none)" / "(нет)" / "(keine)" placeholders contain no host/IP separators.
+    if trimmed.starts_with('(')
+        && trimmed.ends_with(')')
+        && !trimmed.contains(';')
+        && !trimmed.contains('.')
+    {
+        String::new()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -261,5 +292,54 @@ Current WinHTTP proxy settings:
                 ]
             )]
         );
+    }
+
+    #[test]
+    fn parses_russian_locale_proxy_and_bypass() {
+        let ru_proxy = format!(
+            "\
+Текущие параметры прокси-сервера WinHTTP:
+
+    Прокси-сервер(ы) :  127.0.0.1:{TEST_PORT}
+    Список обхода    :  <local>;localhost
+"
+        );
+
+        let parsed = parse_show_proxy_output(&ru_proxy);
+
+        assert_eq!(
+            parsed.proxy.as_deref(),
+            Some(format!("127.0.0.1:{TEST_PORT}").as_str())
+        );
+        assert_eq!(parsed.bypass, "<local>;localhost");
+    }
+
+    #[test]
+    fn parses_russian_locale_direct_access_as_none() {
+        let ru_direct = "\
+Текущие параметры прокси-сервера WinHTTP:
+
+    Прямой доступ (без прокси-сервера).
+";
+
+        let parsed = parse_show_proxy_output(ru_direct);
+
+        assert_eq!(parsed.proxy, None);
+        assert_eq!(parsed.bypass, "");
+    }
+
+    #[test]
+    fn parses_german_locale_empty_bypass_placeholder_as_empty() {
+        let de_proxy = "\
+Aktuelle WinHTTP-Proxyeinstellungen:
+
+    Proxyserver      :  10.0.0.1:8080
+    Umgehungsliste   :  (keine)
+";
+
+        let parsed = parse_show_proxy_output(de_proxy);
+
+        assert_eq!(parsed.proxy.as_deref(), Some("10.0.0.1:8080"));
+        assert_eq!(parsed.bypass, "");
     }
 }

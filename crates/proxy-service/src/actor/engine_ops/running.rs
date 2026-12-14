@@ -36,7 +36,7 @@ impl ServiceActor {
             self.publish();
             return;
         }
-        self.state.strategy().commit_physical(&change.interface);
+        self.state.strategy().commit_physical(&change.physical);
         // The rebind changes the interface, not the carousel's choice.
         let overlay = self.state.xray_runtime.connect_overlay.take();
         self.state.xray_runtime = XrayRuntime {

@@ -841,13 +841,22 @@ class FractureVpnService : VpnService() {
             return
         }
 
+        val state = VpnStatusStore.current().state
+        when (VpnServiceLifecycle.networkLossAction(vpnInterface != null, state)) {
+            VpnServiceLifecycle.NetworkLossAction.IGNORE -> return
+            VpnServiceLifecycle.NetworkLossAction.CANCEL_RETRY_KEEP_WATCHDOG -> {
+                // Keep sessionId intact so the armed reconnect timeout watchdog stays valid.
+                cancelScheduledReconnect()
+                if (reconnectTimeoutRunnable == null) {
+                    armReconnectTimeout()
+                }
+                return
+            }
+            VpnServiceLifecycle.NetworkLossAction.TEARDOWN_AND_RECONNECT -> {}
+        }
+
         cancelScheduledReconnect()
         invalidateSession()
-
-        val state = VpnStatusStore.current().state
-        if (vpnInterface == null && state != VpnStatusStore.State.CONNECTED) {
-            return
-        }
 
         updateVpnStatus(
             VpnStatusStore.State.RECONNECTING,
@@ -875,9 +884,10 @@ class FractureVpnService : VpnService() {
             override fun run() {
                 // Handler thread only posts; fields are touched on the lifecycle thread.
                 runOnLifecycle {
-                    if (reconnectRunnable === this) {
-                        reconnectRunnable = null
+                    if (reconnectRunnable !== this) {
+                        return@runOnLifecycle
                     }
+                    reconnectRunnable = null
                     if (!isCurrentSession(captured) && captured != 0L) {
                         return@runOnLifecycle
                     }
@@ -915,9 +925,10 @@ class FractureVpnService : VpnService() {
         val runnable = object : Runnable {
             override fun run() {
                 runOnLifecycle {
-                    if (reconnectTimeoutRunnable === this) {
-                        reconnectTimeoutRunnable = null
+                    if (reconnectTimeoutRunnable !== this) {
+                        return@runOnLifecycle
                     }
+                    reconnectTimeoutRunnable = null
                     if (!isCurrentSession(captured) && captured != 0L) {
                         return@runOnLifecycle
                     }

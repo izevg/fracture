@@ -12,6 +12,9 @@ pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 /// Upper bound for a single `read_frame` (length prefix + body).
 pub const READ_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Upper bound for a single `write_frame` (`write_all` + `flush`).
+pub const WRITE_FRAME_TIMEOUT: Duration = READ_FRAME_TIMEOUT;
+
 /// Encodes a frame: 4-byte big-endian length + payload.
 pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, IpcError> {
     if payload.len() > MAX_FRAME_SIZE {
@@ -102,15 +105,34 @@ where
     Ok(payload)
 }
 
-/// Writes one length-prefixed frame to an async writer.
+/// Writes one length-prefixed frame to an async writer within [`WRITE_FRAME_TIMEOUT`].
 pub async fn write_frame<W>(writer: &mut W, payload: &[u8]) -> Result<(), IpcError>
 where
     W: AsyncWrite + Unpin,
 {
+    write_frame_with_timeout(writer, payload, WRITE_FRAME_TIMEOUT).await
+}
+
+/// Same as [`write_frame`] with an explicit write timeout.
+pub async fn write_frame_with_timeout<W>(
+    writer: &mut W,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+{
     let frame = encode_frame(payload)?;
-    writer.write_all(&frame).await?;
-    writer.flush().await?;
-    Ok(())
+    match tokio::time::timeout(timeout, async {
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
+        Ok::<(), IpcError>(())
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(IpcError::Timeout),
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +194,58 @@ mod tests {
             .expect_err("expected timeout");
 
         // Assert — falsifies hung read without Timeout
+        assert!(matches!(err, IpcError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn write_frame_times_out_when_peer_stops_reading() {
+        // Arrange — tiny duplex buffer (16 bytes) and a silent reader that never drains it
+        let (mut writer, _silent_reader) = tokio::io::duplex(16);
+        let payload = vec![b'x'; 256];
+
+        // Act
+        let err = write_frame_with_timeout(&mut writer, &payload, Duration::from_millis(20))
+            .await
+            .expect_err("stalled write must time out");
+
+        // Assert
+        assert!(matches!(err, IpcError::Timeout));
+    }
+
+    struct FlushStallWriter;
+
+    impl AsyncWrite for FlushStallWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<Result<usize, std::io::Error>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), std::io::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), std::io::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_write_frame_times_out_when_flush_stalls() {
+        let mut writer = FlushStallWriter;
+
+        let err = write_frame(&mut writer, br#"{"command":"get_status"}"#)
+            .await
+            .expect_err("stalled flush must trigger WRITE_FRAME_TIMEOUT");
+
         assert!(matches!(err, IpcError::Timeout));
     }
 }

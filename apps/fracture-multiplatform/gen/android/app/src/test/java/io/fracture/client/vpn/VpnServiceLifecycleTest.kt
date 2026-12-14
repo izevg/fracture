@@ -102,4 +102,34 @@ class VpnServiceLifecycleTest {
         assertFalse(VpnServiceLifecycle.shouldRunLifecycleTask(executorShutdown = false, destroyed = true))
         assertTrue(VpnServiceLifecycle.shouldRunLifecycleTask(executorShutdown = false, destroyed = false))
     }
+
+    @Test
+    fun duplicateNetworkLossDuringReconnecting_preservesWatchdogInsteadOfInvalidating() {
+        val action = VpnServiceLifecycle.networkLossAction(
+            hasTun = false,
+            state = VpnStatusStore.State.RECONNECTING,
+        )
+
+        assertEquals(VpnServiceLifecycle.NetworkLossAction.CANCEL_RETRY_KEEP_WATCHDOG, action)
+    }
+
+    @Test
+    fun networkLossWhileConnected_triggersTeardownAndReconnect() {
+        val action = VpnServiceLifecycle.networkLossAction(
+            hasTun = true,
+            state = VpnStatusStore.State.CONNECTED,
+        )
+
+        assertEquals(VpnServiceLifecycle.NetworkLossAction.TEARDOWN_AND_RECONNECT, action)
+    }
+
+    @Test
+    fun networkLossWhileDisconnectedWithoutTun_isIgnored() {
+        val action = VpnServiceLifecycle.networkLossAction(
+            hasTun = false,
+            state = VpnStatusStore.State.DISCONNECTED,
+        )
+
+        assertEquals(VpnServiceLifecycle.NetworkLossAction.IGNORE, action)
+    }
 }

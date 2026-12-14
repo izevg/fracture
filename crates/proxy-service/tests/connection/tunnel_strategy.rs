@@ -39,6 +39,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 struct FakeRoutes {
     log: Log,
     physical: Arc<Mutex<String>>,
+    gateway_v4: Arc<Mutex<Option<std::net::Ipv4Addr>>>,
     fail_add: Arc<AtomicBool>,
     fail_delete: Arc<AtomicBool>,
 }
@@ -51,7 +52,7 @@ impl TunnelRouteAdapter for FakeRoutes {
         ));
         Ok(PhysicalRoute {
             interface: self.physical.lock().unwrap().clone(),
-            gateway_v4: Some("192.168.1.1".parse().unwrap()),
+            gateway_v4: *self.gateway_v4.lock().unwrap(),
             gateway_v6: None,
         })
     }
@@ -143,6 +144,7 @@ struct Harness {
     log: Log,
     interface_up: Arc<AtomicBool>,
     physical: Arc<Mutex<String>>,
+    gateway_v4: Arc<Mutex<Option<std::net::Ipv4Addr>>>,
     fail_add: Arc<AtomicBool>,
     fail_delete: Arc<AtomicBool>,
     state_dir: PathBuf,
@@ -267,6 +269,7 @@ async fn harness(options: Options) -> Harness {
     let log: Log = Arc::default();
     let interface_up = Arc::new(AtomicBool::new(options.interface_up));
     let physical = Arc::new(Mutex::new("en0".to_string()));
+    let gateway_v4 = Arc::new(Mutex::new(Some("192.168.1.1".parse().unwrap())));
     let fail_add = Arc::new(AtomicBool::new(false));
     let fail_delete = Arc::new(AtomicBool::new(false));
 
@@ -305,6 +308,7 @@ async fn harness(options: Options) -> Harness {
     let routes: Arc<dyn TunnelRouteAdapter> = Arc::new(FakeRoutes {
         log: Arc::clone(&log),
         physical: Arc::clone(&physical),
+        gateway_v4: Arc::clone(&gateway_v4),
         fail_add: Arc::clone(&fail_add),
         fail_delete: Arc::clone(&fail_delete),
     });
@@ -330,6 +334,7 @@ async fn harness(options: Options) -> Harness {
         log,
         interface_up,
         physical,
+        gateway_v4,
         fail_add,
         fail_delete,
         state_dir,
@@ -588,6 +593,61 @@ async fn physical_interface_change_reapplies_routes_and_rebinds_xray() {
     assert!(config.contains("\"interface\":\"en1\""), "{config}");
     assert!(!config.contains("\"interface\":\"en0\""), "{config}");
     h.interface_up.store(true, Ordering::SeqCst);
+    h.handle.shutdown().await;
+}
+
+async fn connect_and_move_gateway_on_same_interface(
+    new_gw: std::net::Ipv4Addr,
+) -> (Harness, IpcResponse, usize) {
+    let h = harness(Options::default()).await;
+    let initial_connect = h.connect(None).await;
+    let added = h.count("routes:add:");
+
+    // Switch Wi-Fi gateway on the same `en0` interface.
+    *h.gateway_v4.lock().unwrap() = Some(new_gw);
+    h.wait_for("re-apply routes for new gateway on en0", |h| {
+        h.count("routes:delete:") >= added
+            && h.count("routes:add:") >= added * 2
+            && proxy_os::load_tunnel_snapshot(&h.snapshot_path())
+                .ok()
+                .flatten()
+                .is_some_and(|snap| snap.physical.gateway_v4 == Some(new_gw))
+    })
+    .await;
+    (h, initial_connect, added)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_interface_gateway_change_reapplies_routes_with_new_gateway() {
+    let new_gw: std::net::Ipv4Addr = "172.20.10.1".parse().unwrap();
+    let (h, initial_connect, _added) = connect_and_move_gateway_on_same_interface(new_gw).await;
+
+    let snapshot = proxy_os::load_tunnel_snapshot(&h.snapshot_path())
+        .expect("read snapshot")
+        .expect("snapshot exists");
+    let server_route = snapshot
+        .added_routes
+        .iter()
+        .find(|entry| entry.destination.addr().to_string() == SERVER_IP)
+        .expect("server host route persisted");
+    assert!(is_ok(&initial_connect));
+    assert_eq!(server_route.gateway, Some(std::net::IpAddr::V4(new_gw)));
+    assert_eq!(snapshot.physical.interface, "en0");
+    h.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_interface_gateway_change_does_not_retrigger_after_commit() {
+    let new_gw: std::net::Ipv4Addr = "172.20.10.1".parse().unwrap();
+    let (h, initial_connect, _added) = connect_and_move_gateway_on_same_interface(new_gw).await;
+    let adds_after_commit = h.count("routes:add:");
+
+    // Wait past several physical-poll ticks (20ms interval in harness).
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let adds_after_quiet_polls = h.count("routes:add:");
+
+    assert!(is_ok(&initial_connect));
+    assert_eq!(adds_after_quiet_polls, adds_after_commit);
     h.handle.shutdown().await;
 }
 

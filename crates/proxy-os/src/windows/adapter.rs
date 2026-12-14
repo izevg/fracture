@@ -95,41 +95,64 @@ impl SystemProxyAdapter for WindowsProxyAdapter {
     }
 
     fn disable_owned(&self, host: &str, port: u16) -> Result<(), OsProxyError> {
+        self.clear_owned(host, port).map(|_| ())
+    }
+
+    fn clear_loopback_orphan(&self, host: &str, port: u16) -> Result<bool, OsProxyError> {
+        self.clear_owned(host, port)
+    }
+}
+
+impl WindowsProxyAdapter {
+    fn clear_owned(&self, host: &str, port: u16) -> Result<bool, OsProxyError> {
         let mut errors = Vec::new();
+        let mut cleared = false;
 
         if self.manage_user_proxy {
-            match self.wininet.read() {
-                Ok(snapshot) => {
-                    let layer = wininet::layer_status_from_snapshot(&snapshot);
-                    if layer_is_owned(&layer, host, port) {
-                        if let Err(error) = self.wininet.disable() {
-                            errors.push(format!("wininet: {error}"));
-                        }
-                    }
-                }
-                Err(error) => errors.push(format!("wininet read: {error}")),
+            match self.clear_owned_wininet(host, port) {
+                Ok(did_clear) => cleared |= did_clear,
+                Err(error) => errors.push(error),
             }
         }
 
         if self.manage_winhttp {
-            match winhttp::show_proxy(self.runner.as_ref()) {
-                Ok(snapshot) => {
-                    let layer = winhttp::layer_status_from_snapshot(&snapshot);
-                    if layer_is_owned(&layer, host, port) {
-                        if let Err(error) = winhttp::reset_proxy(self.runner.as_ref()) {
-                            errors.push(format!("winhttp: {error}"));
-                        }
-                    }
-                }
-                Err(error) => errors.push(format!("winhttp read: {error}")),
+            match self.clear_owned_winhttp(host, port) {
+                Ok(did_clear) => cleared |= did_clear,
+                Err(error) => errors.push(error),
             }
         }
 
         if errors.is_empty() {
-            Ok(())
+            Ok(cleared)
         } else {
             Err(OsProxyError::OperationFailed(errors.join("; ")))
         }
+    }
+
+    fn clear_owned_wininet(&self, host: &str, port: u16) -> Result<bool, String> {
+        let snapshot = self
+            .wininet
+            .read()
+            .map_err(|error| format!("wininet read: {error}"))?;
+        let layer = wininet::layer_status_from_snapshot(&snapshot);
+        if !layer_is_owned(&layer, host, port) {
+            return Ok(false);
+        }
+        self.wininet
+            .disable()
+            .map_err(|error| format!("wininet: {error}"))?;
+        Ok(true)
+    }
+
+    fn clear_owned_winhttp(&self, host: &str, port: u16) -> Result<bool, String> {
+        let snapshot = winhttp::show_proxy(self.runner.as_ref())
+            .map_err(|error| format!("winhttp read: {error}"))?;
+        let layer = winhttp::layer_status_from_snapshot(&snapshot);
+        if !layer_is_owned(&layer, host, port) {
+            return Ok(false);
+        }
+        winhttp::reset_proxy(self.runner.as_ref()).map_err(|error| format!("winhttp: {error}"))?;
+        Ok(true)
     }
 }
 
@@ -190,19 +213,29 @@ mod tests {
     }
 
     struct MockRunner {
+        calls: Mutex<Vec<(String, Vec<String>)>>,
         responses: Mutex<VecDeque<Result<String, OsProxyError>>>,
     }
 
     impl MockRunner {
         fn new(responses: Vec<Result<String, OsProxyError>>) -> Self {
             Self {
+                calls: Mutex::new(Vec::new()),
                 responses: Mutex::new(responses.into()),
             }
+        }
+
+        fn calls(&self) -> Vec<(String, Vec<String>)> {
+            self.calls.lock().unwrap().clone()
         }
     }
 
     impl CommandRunner for MockRunner {
-        fn run(&self, _program: &str, _args: &[&str]) -> Result<String, OsProxyError> {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, OsProxyError> {
+            self.calls.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|arg| (*arg).to_string()).collect(),
+            ));
             self.responses
                 .lock()
                 .unwrap()
@@ -279,6 +312,93 @@ mod tests {
         assert_eq!(
             wininet.calls.lock().unwrap().clone(),
             vec!["disable".to_string()]
+        );
+    }
+
+    #[test]
+    fn clear_loopback_orphan_returns_false_when_proxy_is_disabled() {
+        let wininet = Arc::new(MockWinInetStore::disabled());
+        let runner = Arc::new(MockRunner::new(vec![]));
+        let adapter =
+            WindowsProxyAdapter::with_deps(vec![], true, false, None, wininet.clone(), runner);
+
+        let cleared = adapter
+            .clear_loopback_orphan("127.0.0.1", TEST_PORT)
+            .unwrap();
+
+        assert!(!cleared);
+        assert!(wininet.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_loopback_orphan_disables_owned_wininet_layer() {
+        let wininet = Arc::new(MockWinInetStore::disabled());
+        wininet.enable("127.0.0.1", TEST_PORT, &[]).unwrap();
+        wininet.calls.lock().unwrap().clear();
+        let runner = Arc::new(MockRunner::new(vec![]));
+        let adapter =
+            WindowsProxyAdapter::with_deps(vec![], true, false, None, wininet.clone(), runner);
+
+        let cleared = adapter
+            .clear_loopback_orphan("127.0.0.1", TEST_PORT)
+            .unwrap();
+
+        assert!(cleared);
+        assert_eq!(
+            wininet.calls.lock().unwrap().clone(),
+            vec!["disable".to_string()]
+        );
+    }
+
+    #[test]
+    fn clear_loopback_orphan_resets_russian_locale_owned_winhttp_proxy() {
+        let wininet = Arc::new(MockWinInetStore::disabled());
+        let ru_show = format!(
+            "Текущие параметры прокси-сервера WinHTTP:\n\n    Прокси-сервер(ы) :  127.0.0.1:{TEST_PORT}\n    Список обхода    :  <local>\n"
+        );
+        let runner = Arc::new(MockRunner::new(vec![Ok(ru_show), Ok(String::new())]));
+        let adapter =
+            WindowsProxyAdapter::with_deps(vec![], false, true, None, wininet, runner.clone());
+
+        let cleared = adapter
+            .clear_loopback_orphan("127.0.0.1", TEST_PORT)
+            .unwrap();
+
+        assert!(cleared);
+        assert_eq!(
+            runner.calls(),
+            vec![
+                (
+                    "netsh".to_string(),
+                    vec!["winhttp".into(), "show".into(), "proxy".into()]
+                ),
+                (
+                    "netsh".to_string(),
+                    vec!["winhttp".into(), "reset".into(), "proxy".into()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_loopback_orphan_leaves_russian_locale_foreign_winhttp_proxy_untouched() {
+        let wininet = Arc::new(MockWinInetStore::disabled());
+        let ru_foreign = "Текущие параметры прокси-сервера WinHTTP:\n\n    Прокси-сервер(ы) :  10.0.0.5:8080\n    Список обхода    :  <local>\n".to_string();
+        let runner = Arc::new(MockRunner::new(vec![Ok(ru_foreign)]));
+        let adapter =
+            WindowsProxyAdapter::with_deps(vec![], false, true, None, wininet, runner.clone());
+
+        let cleared = adapter
+            .clear_loopback_orphan("127.0.0.1", TEST_PORT)
+            .unwrap();
+
+        assert!(!cleared);
+        assert_eq!(
+            runner.calls(),
+            vec![(
+                "netsh".to_string(),
+                vec!["winhttp".into(), "show".into(), "proxy".into()]
+            )]
         );
     }
 }
