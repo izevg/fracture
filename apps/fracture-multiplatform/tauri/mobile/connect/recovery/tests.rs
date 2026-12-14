@@ -92,7 +92,7 @@ fn upgraded_vk_binding(binding: &BindingV1, expires_at: i64) -> BindingV1 {
 }
 
 fn write_sealed_vk_token(data_dir: &Path, access_token: &str) -> PathBuf {
-    let sealed_path = data_dir.join(SEALED_VK_AUTH_REL_PATH);
+    let sealed_path = data_dir.join(crate::relay_auth::mobile::SEALED_VK_AUTH_REL_PATH);
     fs::create_dir_all(sealed_path.parent().expect("sealed auth parent dir")).unwrap();
     let plaintext = serde_json::json!({ "access_token": access_token }).to_string();
     let envelope = TestSecretBox.seal(&plaintext).unwrap();
@@ -632,7 +632,9 @@ async fn run_initial_mobile_sealed_upgrade(
     let (storage, snapshot, grant, now) = recovery_fixture();
     let sealed_path = match sealed_token {
         Some(token) => write_sealed_vk_token(&storage.0, token),
-        None => storage.0.join(SEALED_VK_AUTH_REL_PATH),
+        None => storage
+            .0
+            .join(crate::relay_auth::mobile::SEALED_VK_AUTH_REL_PATH),
     };
     let wall = u64::try_from(now).unwrap() * 1_000;
     let candidate =
@@ -644,17 +646,13 @@ async fn run_initial_mobile_sealed_upgrade(
     let observed_token = Arc::new(Mutex::new(None));
     let observed_write = Arc::clone(&observed_token);
 
-    let result = relay_auth::adapter::upgrade_sealed_vk_binding(
+    let result = crate::relay_auth::mobile::upgrade_mobile_vk_binding_with(
         &binding,
         now,
         &sealed_path,
-        move |format, iv_b64, ciphertext_b64| async move {
+        move |envelope| async move {
             secrets
-                .unseal(&SealedManifestEnvelope {
-                    format,
-                    iv_b64,
-                    ciphertext_b64,
-                })
+                .unseal(&envelope)
                 .map_err(|msg| ProxyError::new(IpcErrorKind::Io, "vk_auth.unseal_failed", msg))
         },
         move |token| async move {

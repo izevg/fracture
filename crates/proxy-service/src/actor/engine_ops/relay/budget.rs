@@ -1,14 +1,18 @@
 //! Per-candidate relay budget planning and isolated prepare/egress sequencing.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
-use proxy_core::relay::{ProviderTimingPolicy, RelayProvider};
+use proxy_core::relay::{
+    BindingV1, PreparedBinding, ProviderTimingPolicy, RelayProvider, SessionResource,
+};
 use proxy_core::{IpcErrorKind, ProxyError};
 use tokio::time::{timeout_at, Instant};
 
-use crate::runtime::relay::{probe, SidecarError};
+use crate::runtime::relay::{probe, SessionKey, SidecarError};
+use crate::subscription::fetch::cancelled_error;
 
 use super::relay_error;
 
@@ -105,6 +109,82 @@ where
     }
 }
 
+fn record_prepare_failure(binding_id: &str, code: &str, started_at: Instant) {
+    let prep = u32::try_from(started_at.elapsed().as_millis()).ok();
+    crate::telemetry::paths::record_probe_failure(
+        binding_id,
+        code,
+        prep,
+        chrono::Utc::now().timestamp_millis(),
+    );
+}
+
+pub(super) struct PrepareStageContext<'a> {
+    pub(super) executable: &'a Path,
+    pub(super) session: SessionKey,
+    pub(super) binding_id: &'a str,
+    pub(super) deadlines: CandidateDeadlines,
+    pub(super) started_at: Instant,
+}
+
+pub(super) async fn prepare_candidate_stage<
+    TimeoutFn,
+    TimeoutFut,
+    BindFut,
+    SidecarFn,
+    SidecarFut,
+    R,
+>(
+    ctx: PrepareStageContext<'_>,
+    apply_timeout: TimeoutFn,
+    prepare_binding: BindFut,
+    prepare_sidecar: SidecarFn,
+) -> Result<(R, Option<Box<dyn SessionResource>>), CandidateOutcome>
+where
+    BindFut: Future<Output = Option<Result<PreparedBinding, ProxyError>>>,
+    TimeoutFn: FnOnce(Instant, BindFut) -> TimeoutFut,
+    TimeoutFut: Future<Output = Result<Option<Result<PreparedBinding, ProxyError>>, ()>>,
+    SidecarFn: FnOnce(PathBuf, BindingV1, SessionKey, Instant) -> SidecarFut,
+    SidecarFut: Future<Output = Option<Result<R, SidecarError>>>,
+{
+    let executable = ctx.executable.to_path_buf();
+    let session = ctx.session;
+    let stage = run_prepare_stage_with_timeout(
+        ctx.deadlines,
+        apply_timeout,
+        prepare_binding,
+        |prepared_binding, prepare_deadline| async move {
+            let result = prepare_sidecar(
+                executable,
+                prepared_binding.binding.clone(),
+                session,
+                prepare_deadline,
+            )
+            .await;
+            (prepared_binding, result)
+        },
+    )
+    .await;
+    match stage {
+        Ok((prepared_binding, relay)) => Ok((relay, prepared_binding.resource)),
+        Err(PrepareStageError::Binding(error)) => {
+            record_prepare_failure(ctx.binding_id, &error.code, ctx.started_at);
+            Err(CandidateOutcome::Failed(error))
+        }
+        Err(PrepareStageError::Sidecar { binding, error }) => {
+            crate::relay_auth::release_session_resource(binding.resource).await;
+            record_prepare_failure(ctx.binding_id, "relay.prepare_failed", ctx.started_at);
+            Err(CandidateOutcome::Failed(relay_error(error)))
+        }
+        Err(PrepareStageError::Cancelled(binding)) => {
+            if let Some(binding) = binding {
+                crate::relay_auth::release_session_resource(binding.resource).await;
+            }
+            Err(CandidateOutcome::Fatal(cancelled_error()))
+        }
+    }
+}
+
 /// Waits for the local Xray listener under `listen_deadline`, then starts the
 /// egress probe clock clamped to `candidate_deadline`, while keeping relay loss
 /// active across both phases.
@@ -155,44 +235,6 @@ pub(super) struct VerifyAttachTiming<NowFn> {
     pub(super) candidate_deadline: Instant,
     pub(super) egress_probe_timeout: Duration,
     pub(super) now: NowFn,
-}
-
-pub(super) async fn run_verify_with_cancel<
-    NowFn,
-    CancelFut,
-    LossFut,
-    ListenFut,
-    VerifyFn,
-    VerifyFut,
->(
-    timing: VerifyAttachTiming<NowFn>,
-    cancel: CancelFut,
-    relay_loss: LossFut,
-    wait_listener: ListenFut,
-    verify: VerifyFn,
-) -> Option<Result<(), ProxyError>>
-where
-    NowFn: Fn() -> Instant,
-    CancelFut: Future<Output = ()>,
-    LossFut: Future<Output = SidecarError>,
-    ListenFut: Future<Output = bool>,
-    VerifyFn: FnOnce(Instant) -> VerifyFut,
-    VerifyFut: Future<Output = Result<(), ProxyError>>,
-{
-    let proof = verify_relay_egress_with_clock(
-        timing.listen_deadline,
-        timing.candidate_deadline,
-        timing.egress_probe_timeout,
-        timing.now,
-        relay_loss,
-        wait_listener,
-        verify,
-    );
-    tokio::select! {
-        biased;
-        () = cancel => None,
-        result = proof => Some(result),
-    }
 }
 
 pub(super) async fn finalize_verify_outcome<
@@ -320,4 +362,74 @@ where
         attempt,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VK_TIMING: ProviderTimingPolicy = ProviderTimingPolicy {
+        connect_budget_secs: 35,
+        prepare_budget_ms: 15_000,
+        egress_probe_timeout_ms: 20_000,
+        use_serial_bulk_probe: true,
+    };
+
+    #[test]
+    fn plan_candidate_deadlines_caps_prepare_budget_below_candidate_deadline() {
+        let now = Instant::now();
+        let deadlines = plan_candidate_deadlines(now, now + Duration::from_secs(75), VK_TIMING, 1)
+            .expect("valid budget should plan deadlines");
+        assert_eq!(deadlines.candidate_deadline, now + Duration::from_secs(35));
+        assert_eq!(deadlines.prepare_deadline, now + Duration::from_secs(15));
+        assert_eq!(deadlines.egress_probe_timeout, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn plan_candidate_deadlines_returns_none_when_global_deadline_expired() {
+        let now = Instant::now();
+        assert_eq!(plan_candidate_deadlines(now, now, VK_TIMING, 1), None);
+    }
+
+    #[test]
+    fn plan_candidate_deadlines_returns_none_when_no_candidates_remain() {
+        let now = Instant::now();
+        assert_eq!(
+            plan_candidate_deadlines(now, now + Duration::from_secs(75), VK_TIMING, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_candidate_deadlines_clamps_short_global_window_and_reserves_egress_headroom() {
+        let now = Instant::now();
+        let deadlines = plan_candidate_deadlines(now, now + Duration::from_secs(10), VK_TIMING, 1)
+            .expect("short positive window should plan deadlines");
+        assert_eq!(deadlines.candidate_deadline, now + Duration::from_secs(10));
+        assert_eq!(deadlines.prepare_deadline, now + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn plan_candidate_deadlines_preserves_egress_headroom_and_later_candidate_budget() {
+        let now = Instant::now();
+        let global_deadline = now + Duration::from_secs(75);
+        let timing = ProviderTimingPolicy {
+            connect_budget_secs: 65,
+            prepare_budget_ms: 30_000,
+            egress_probe_timeout_ms: 25_000,
+            use_serial_bulk_probe: false,
+        };
+        let deadlines = plan_candidate_deadlines(now, global_deadline, timing, 2)
+            .expect("multi-candidate budget should plan deadlines");
+        assert_eq!(
+            deadlines.candidate_deadline,
+            now + Duration::from_millis(37_500)
+        );
+        assert_eq!(
+            deadlines.prepare_deadline,
+            now + Duration::from_millis(18_750)
+        );
+        assert!(deadlines.candidate_deadline < global_deadline);
+        assert!(deadlines.prepare_deadline < deadlines.candidate_deadline);
+    }
 }

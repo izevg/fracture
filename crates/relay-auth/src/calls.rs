@@ -1169,9 +1169,7 @@ mod tests {
         stages: &mut Vec<(&'static str, StageHandler)>,
         hangups: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         finishes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        done_tx: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
-        let mut done_tx = done_tx;
         stages.push((
             "vchat.hangupConversation",
             Box::new(move |conv_id| {
@@ -1186,13 +1184,7 @@ mod tests {
             "calls.forceFinish",
             Box::new(move |call_id| {
                 finishes.lock().unwrap().push(call_id.expect("call_id"));
-                let tx = done_tx.take();
-                Box::pin(async move {
-                    if let Some(tx) = tx {
-                        let _ = tx.send(());
-                    }
-                    Ok(serde_json::json!({ "response": 1 }))
-                })
+                Box::pin(async { Ok(serde_json::json!({ "response": 1 })) })
             }),
         ));
     }
@@ -1229,12 +1221,7 @@ mod tests {
                 })
             }),
         ));
-        record_cleanup_stages(
-            &mut stages,
-            Arc::clone(&hangups),
-            Arc::clone(&finishes),
-            None,
-        );
+        record_cleanup_stages(&mut stages, Arc::clone(&hangups), Arc::clone(&finishes));
         let transport = ScriptedCallsTransport::new(stages);
 
         let (creds, active_call) = start_and_acquire_turn_with(&transport, "vk1.a.test-token")

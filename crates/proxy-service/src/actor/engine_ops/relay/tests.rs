@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -12,271 +12,45 @@ use proxy_core::relay::{
     BindingV1, Digest256, PreparedBinding, ProviderParameters, ProviderTimingPolicy, PublisherId,
     RelayProvider, TelemostSfuParameters, BINDING_WIRE_VERSION_V1,
 };
-use proxy_core::ProxyError;
+use proxy_core::{AppConfig, ProxyError};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::actor::{desktop_relay_executable, set_test_relay_resolver, TEST_RELAY_RESOLVER_LOCK};
+use crate::actor::ServiceActor;
+use crate::runtime::engine::XrayEngine;
 use crate::runtime::relay::{SessionKey, SidecarError};
+use crate::state::InnerState;
 
 use super::budget::{
-    finalize_verify_outcome, plan_candidate_deadlines, run_verify_with_cancel,
-    try_candidates_with_budgets_at, verify_relay_egress_with_clock, CandidateOutcome,
-    VerifyAttachTiming,
+    finalize_verify_outcome, try_candidates_with_budgets_at, verify_relay_egress_with_clock,
+    CandidateOutcome, PrepareStageContext, VerifyAttachTiming,
 };
-use super::executable::{
-    filter_existing_relay_file, relay_executable_for_linux_service,
-    relay_executable_for_macos_service, relay_executable_for_windows_service,
-};
-use super::{prepare_candidate_stage, PrepareStageContext};
 
-#[test]
-fn macos_unsigned_service_resolves_privileged_relay_helper() {
-    let resolved = relay_executable_for_macos_service(Path::new("/usr/local/bin/fracture-service"));
-
-    assert_eq!(
-        resolved,
-        Some(PathBuf::from(
-            "/Library/PrivilegedHelperTools/io.fracture.relay"
-        ))
-    );
-}
-
-#[test]
-fn macos_app_bundle_service_resolves_sibling_relay() {
-    let resolved = relay_executable_for_macos_service(Path::new(
-        "/Applications/Fracture.app/Contents/Resources/fracture-service",
-    ));
-
-    assert_eq!(
-        resolved,
-        Some(PathBuf::from(
-            "/Applications/Fracture.app/Contents/Resources/fracture-relay"
-        ))
-    );
-}
-
-#[test]
-fn macos_relay_resolution_rejects_untrusted_tmp_path() {
-    let resolved = relay_executable_for_macos_service(Path::new("/tmp/fracture-service"));
-
-    assert_eq!(resolved, None);
-}
-
-#[test]
-fn windows_relay_resolution_accepts_service_exe_case_insensitively() {
-    let resolved = relay_executable_for_windows_service(Path::new(
-        r"C:\Program Files\Fracture\bin\Fracture-Service.EXE",
-    ));
-
-    assert_eq!(
-        resolved,
-        Some(PathBuf::from(
-            r"C:\Program Files\Fracture\bin\fracture-relay.exe"
-        ))
-    );
-}
-
-#[test]
-fn windows_relay_resolution_rejects_non_service_executable_name() {
-    let resolved =
-        relay_executable_for_windows_service(Path::new(r"C:\Program Files\Fracture\bin\other.exe"));
-
-    assert_eq!(resolved, None);
-}
-
-#[test]
-fn windows_relay_resolution_rejects_relative_path() {
-    let resolved = relay_executable_for_windows_service(Path::new(r"bin\fracture-service.exe"));
-
-    assert_eq!(resolved, None);
-}
-
-#[test]
-fn linux_relay_resolution_accepts_systemd_install_directory() {
-    let resolved =
-        relay_executable_for_linux_service(Path::new("/usr/lib/fracture/fracture-service"));
-
-    assert_eq!(
-        resolved,
-        Some(PathBuf::from("/usr/lib/fracture/fracture-relay"))
-    );
-}
-
-#[test]
-fn linux_relay_resolution_accepts_usr_bin() {
-    let resolved = relay_executable_for_linux_service(Path::new("/usr/bin/fracture-service"));
-
-    assert_eq!(resolved, Some(PathBuf::from("/usr/bin/fracture-relay")));
-}
-
-#[test]
-fn linux_relay_resolution_accepts_usr_libexec_fracture() {
-    let resolved =
-        relay_executable_for_linux_service(Path::new("/usr/libexec/fracture/fracture-service"));
-
-    assert_eq!(
-        resolved,
-        Some(PathBuf::from("/usr/libexec/fracture/fracture-relay"))
-    );
-}
-
-#[test]
-fn linux_relay_resolution_accepts_usr_local_bin() {
-    let resolved = relay_executable_for_linux_service(Path::new("/usr/local/bin/fracture-service"));
-
-    assert_eq!(
-        resolved,
-        Some(PathBuf::from("/usr/local/bin/fracture-relay"))
-    );
-}
-
-#[test]
-fn linux_relay_resolution_rejects_tmp_directory() {
-    let resolved = relay_executable_for_linux_service(Path::new("/tmp/fracture-service"));
-
-    assert_eq!(resolved, None);
-}
-
-#[test]
-fn linux_relay_resolution_rejects_non_service_binary_name() {
-    let resolved = relay_executable_for_linux_service(Path::new("/usr/lib/fracture/not-service"));
-
-    assert_eq!(resolved, None);
-}
-
-#[test]
-fn filter_existing_relay_file_refreshes_when_sidecar_is_installed_later() {
+fn make_test_actor() -> (
+    tempfile::TempDir,
+    ServiceActor,
+    watch::Sender<u64>,
+    watch::Sender<bool>,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let relay_path = dir.path().join("fracture-relay");
-
-    let before_install = filter_existing_relay_file(Some(relay_path.clone()));
-    std::fs::write(&relay_path, b"relay-binary").expect("write relay placeholder");
-    let after_install = filter_existing_relay_file(Some(relay_path.clone()));
-
-    assert_eq!(before_install, None);
-    assert_eq!(after_install, Some(relay_path));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn slow_blocking_relay_lookup_does_not_stall_independent_executor_task() {
-    let _guard = TEST_RELAY_RESOLVER_LOCK.lock().await;
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let expected = PathBuf::from("/usr/lib/fracture/fracture-relay");
-    let returned = expected.clone();
-    set_test_relay_resolver(move || {
-        let _ = started_tx.send(());
-        release_rx
-            .recv_timeout(Duration::from_millis(200))
-            .ok()
-            .map(|()| returned)
-    });
-
-    let lookup = tokio::spawn(desktop_relay_executable());
-    let release = tokio::spawn(async move {
-        let _ = started_rx.await;
-        let _ = release_tx.send(());
-        42u8
-    });
-    let (resolved, independent) = tokio::join!(lookup, release);
-
-    assert_eq!(independent.expect("task joins"), 42);
-    assert_eq!(resolved.expect("lookup task joins"), Some(expected));
-}
-
-#[test]
-fn plan_candidate_deadlines_caps_prepare_budget_below_candidate_deadline() {
-    let now = Instant::now();
-    let global_deadline = now + Duration::from_secs(75);
-    let timing = ProviderTimingPolicy {
-        connect_budget_secs: 35,
-        prepare_budget_ms: 15_000,
-        egress_probe_timeout_ms: 20_000,
-        use_serial_bulk_probe: true,
-    };
-
-    let deadlines = plan_candidate_deadlines(now, global_deadline, timing, 1)
-        .expect("valid budget should plan deadlines");
-
-    assert_eq!(deadlines.candidate_deadline, now + Duration::from_secs(35));
-    assert_eq!(deadlines.prepare_deadline, now + Duration::from_secs(15));
-    assert_eq!(deadlines.egress_probe_timeout, Duration::from_secs(20));
-}
-
-#[test]
-fn plan_candidate_deadlines_returns_none_when_global_deadline_expired() {
-    let now = Instant::now();
-    let timing = ProviderTimingPolicy {
-        connect_budget_secs: 35,
-        prepare_budget_ms: 15_000,
-        egress_probe_timeout_ms: 20_000,
-        use_serial_bulk_probe: true,
-    };
-
-    let deadlines = plan_candidate_deadlines(now, now, timing, 1);
-
-    assert_eq!(deadlines, None);
-}
-
-#[test]
-fn plan_candidate_deadlines_returns_none_when_no_candidates_remain() {
-    let now = Instant::now();
-    let global_deadline = now + Duration::from_secs(75);
-    let timing = ProviderTimingPolicy {
-        connect_budget_secs: 35,
-        prepare_budget_ms: 15_000,
-        egress_probe_timeout_ms: 20_000,
-        use_serial_bulk_probe: true,
-    };
-
-    let deadlines = plan_candidate_deadlines(now, global_deadline, timing, 0);
-
-    assert_eq!(deadlines, None);
-}
-
-#[test]
-fn plan_candidate_deadlines_clamps_short_global_window_and_reserves_egress_headroom() {
-    let now = Instant::now();
-    let global_deadline = now + Duration::from_secs(10);
-    let timing = ProviderTimingPolicy {
-        connect_budget_secs: 35,
-        prepare_budget_ms: 15_000,
-        egress_probe_timeout_ms: 20_000,
-        use_serial_bulk_probe: true,
-    };
-
-    let deadlines = plan_candidate_deadlines(now, global_deadline, timing, 1)
-        .expect("short positive window should plan deadlines");
-
-    assert_eq!(deadlines.candidate_deadline, now + Duration::from_secs(10));
-    assert_eq!(deadlines.prepare_deadline, now + Duration::from_secs(5));
-}
-
-#[test]
-fn plan_candidate_deadlines_preserves_egress_headroom_and_later_candidate_budget() {
-    let now = Instant::now();
-    let global_deadline = now + Duration::from_secs(75);
-    let timing = ProviderTimingPolicy {
-        connect_budget_secs: 65,
-        prepare_budget_ms: 30_000,
-        egress_probe_timeout_ms: 25_000,
-        use_serial_bulk_probe: false,
-    };
-
-    let deadlines = plan_candidate_deadlines(now, global_deadline, timing, 2)
-        .expect("multi-candidate budget should plan deadlines");
-
-    assert_eq!(
-        deadlines.candidate_deadline,
-        now + Duration::from_millis(37_500)
+    let config_path = dir.path().join("config.json");
+    let xray_config_path = dir.path().join("xray.json");
+    let state = InnerState::with_paths(
+        AppConfig::default(),
+        config_path,
+        XrayEngine::new(dir.path().join("xray"), xray_config_path),
+        dir.path().to_path_buf(),
     );
-    assert_eq!(
-        deadlines.prepare_deadline,
-        now + Duration::from_millis(18_750)
-    );
-    assert!(deadlines.candidate_deadline < global_deadline);
-    assert!(deadlines.prepare_deadline < deadlines.candidate_deadline);
+    let (actor, abort_tx, shutdown_tx) = ServiceActor::new_test_actor(state);
+    (dir, actor, abort_tx, shutdown_tx)
 }
+
+const VK_TIMING: ProviderTimingPolicy = ProviderTimingPolicy {
+    connect_budget_secs: 35,
+    prepare_budget_ms: 15_000,
+    egress_probe_timeout_ms: 20_000,
+    use_serial_bulk_probe: true,
+};
 
 async fn observe_egress_deadline_after_4s_listener(
     start: Instant,
@@ -384,17 +158,14 @@ where
     VerifyFn: FnOnce(Instant) -> VerifyFut,
     VerifyFut: Future<Output = Result<(), ProxyError>>,
 {
+    let (_dir, actor, abort_tx, _shutdown_tx) = make_test_actor();
     let start = Instant::now();
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    let verify_task = run_verify_with_cancel(
+    let verify_task = actor.verify_relay_with_actor_cancel(
         VerifyAttachTiming {
             listen_deadline: start + Duration::from_secs(5),
             candidate_deadline: start + Duration::from_secs(30),
             egress_probe_timeout: Duration::from_secs(20),
             now: Instant::now,
-        },
-        async move {
-            let _ = cancel_rx.await;
         },
         std::future::pending::<SidecarError>(),
         wait_listener,
@@ -402,9 +173,13 @@ where
     );
     let disconnect = async move {
         let _ = entered_rx.await;
-        let _ = cancel_tx.send(());
+        let _ = abort_tx.send(1);
     };
-    let (raw_outcome, ()) = tokio::join!(verify_task, disconnect);
+    let (raw_outcome, ()) = tokio::time::timeout(Duration::from_millis(500), async move {
+        tokio::join!(verify_task, disconnect)
+    })
+    .await
+    .expect("actor abort watch must cancel verification promptly");
     let (mut attached, mut torn_down, mut xray_stopped) = (false, false, false);
     let final_outcome = finalize_verify_outcome(
         raw_outcome,
@@ -481,70 +256,96 @@ fn sample_prepared_binding(id: &str) -> PreparedBinding {
     }
 }
 
-type ScriptedBindFuture =
-    Pin<Box<dyn Future<Output = Option<Result<PreparedBinding, ProxyError>>> + Send>>;
-type ScriptedTimeout = Box<
-    dyn FnOnce(
-            Instant,
-            ScriptedBindFuture,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<Option<Result<PreparedBinding, ProxyError>>, ()>> + Send,
-            >,
-        > + Send,
+type ScriptedBindFuture = Pin<Box<dyn Future<Output = Result<PreparedBinding, ProxyError>> + Send>>;
+type BoxedBindOut<'a> =
+    Pin<Box<dyn Future<Output = Option<Result<PreparedBinding, ProxyError>>> + Send + 'a>>;
+type BoxedTimeoutOut<'a> = Pin<
+    Box<dyn Future<Output = Result<Option<Result<PreparedBinding, ProxyError>>, ()>> + Send + 'a>,
 >;
+
+trait ScriptedTimeout: Send {
+    fn apply<'a>(self: Box<Self>, deadline: Instant, fut: BoxedBindOut<'a>) -> BoxedTimeoutOut<'a>;
+}
+
+struct TimeoutDeadlineHit {
+    id: &'static str,
+    clock: Arc<Mutex<Instant>>,
+    recorded: Arc<Mutex<HashMap<&'static str, Instant>>>,
+}
+
+impl ScriptedTimeout for TimeoutDeadlineHit {
+    fn apply<'a>(
+        self: Box<Self>,
+        deadline: Instant,
+        _fut: BoxedBindOut<'a>,
+    ) -> BoxedTimeoutOut<'a> {
+        Box::pin(async move {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(self.id, deadline);
+            *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = deadline;
+            Err(())
+        })
+    }
+}
+
+struct TimeoutAdvance {
+    id: &'static str,
+    advance: Duration,
+    clock: Arc<Mutex<Instant>>,
+    recorded: Arc<Mutex<HashMap<&'static str, Instant>>>,
+}
+
+impl ScriptedTimeout for TimeoutAdvance {
+    fn apply<'a>(self: Box<Self>, deadline: Instant, fut: BoxedBindOut<'a>) -> BoxedTimeoutOut<'a> {
+        Box::pin(async move {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(self.id, deadline);
+            let out = fut.await;
+            *self.clock.lock().unwrap_or_else(|p| p.into_inner()) += self.advance;
+            Ok(out)
+        })
+    }
+}
+
+type TimeoutMap = HashMap<&'static str, Box<dyn ScriptedTimeout>>;
+type BindMap = HashMap<&'static str, ScriptedBindFuture>;
 
 fn scripted_prepare_candidates(
     clock: &Arc<Mutex<Instant>>,
-    recorded_timeouts: &Arc<Mutex<HashMap<&'static str, Instant>>>,
-) -> (
-    HashMap<&'static str, ScriptedTimeout>,
-    HashMap<&'static str, ScriptedBindFuture>,
-) {
-    let clock_cand1 = Arc::clone(clock);
-    let clock_cand2 = Arc::clone(clock);
-    let timeouts_cand1 = Arc::clone(recorded_timeouts);
-    let timeouts_cand2 = Arc::clone(recorded_timeouts);
-    let timeouts: HashMap<&'static str, ScriptedTimeout> = HashMap::from([
+    recorded: &Arc<Mutex<HashMap<&'static str, Instant>>>,
+) -> (TimeoutMap, BindMap) {
+    let timeouts: TimeoutMap = HashMap::from([
         (
             "cand-1",
-            Box::new(move |deadline: Instant, _fut: ScriptedBindFuture| {
-                Box::pin(async move {
-                    timeouts_cand1
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert("cand-1", deadline);
-                    *clock_cand1.lock().unwrap_or_else(|p| p.into_inner()) = deadline;
-                    Err(())
-                }) as Pin<Box<dyn Future<Output = _> + Send>>
-            }) as ScriptedTimeout,
+            Box::new(TimeoutDeadlineHit {
+                id: "cand-1",
+                clock: Arc::clone(clock),
+                recorded: Arc::clone(recorded),
+            }) as Box<dyn ScriptedTimeout>,
         ),
         (
             "cand-2",
-            Box::new(move |deadline: Instant, fut: ScriptedBindFuture| {
-                Box::pin(async move {
-                    timeouts_cand2
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert("cand-2", deadline);
-                    let out = fut.await;
-                    let mut now = clock_cand2.lock().unwrap_or_else(|p| p.into_inner());
-                    *now += Duration::from_secs(6);
-                    Ok(out)
-                }) as Pin<Box<dyn Future<Output = _> + Send>>
-            }) as ScriptedTimeout,
+            Box::new(TimeoutAdvance {
+                id: "cand-2",
+                advance: Duration::from_secs(6),
+                clock: Arc::clone(clock),
+                recorded: Arc::clone(recorded),
+            }) as Box<dyn ScriptedTimeout>,
         ),
     ]);
     let bindings: HashMap<&'static str, ScriptedBindFuture> = HashMap::from([
         (
             "cand-1",
-            Box::pin(std::future::pending::<
-                Option<Result<PreparedBinding, ProxyError>>,
-            >()) as ScriptedBindFuture,
+            Box::pin(std::future::pending::<Result<PreparedBinding, ProxyError>>())
+                as ScriptedBindFuture,
         ),
         (
             "cand-2",
-            Box::pin(async { Some(Ok(sample_prepared_binding("cand-2"))) }) as ScriptedBindFuture,
+            Box::pin(async { Ok(sample_prepared_binding("cand-2")) }) as ScriptedBindFuture,
         ),
     ]);
     (timeouts, bindings)
@@ -553,20 +354,12 @@ fn scripted_prepare_candidates(
 #[tokio::test]
 async fn prepare_stage_forwards_remaining_prepare_deadline_to_sidecar_and_advances_to_second_candidate(
 ) {
+    let (_dir, mut actor, _abort_tx, _shutdown_tx) = make_test_actor();
     let start = Instant::now();
     let clock = Arc::new(Mutex::new(start));
-    let clock_read = Arc::clone(&clock);
-    let clock_sidecar = Arc::clone(&clock);
-    let recorded_timeouts: Arc<Mutex<HashMap<&'static str, Instant>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let vk_timing = ProviderTimingPolicy {
-        connect_budget_secs: 35,
-        prepare_budget_ms: 15_000,
-        egress_probe_timeout_ms: 20_000,
-        use_serial_bulk_probe: true,
-    };
-    let (mut timeout_scripts, mut binding_scripts) =
-        scripted_prepare_candidates(&clock, &recorded_timeouts);
+    let (clock_read, clock_sidecar) = (Arc::clone(&clock), Arc::clone(&clock));
+    let recorded: Arc<Mutex<HashMap<&'static str, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (mut timeouts, mut bindings) = scripted_prepare_candidates(&clock, &recorded);
     let (mut attempted_ids, mut sidecar_dl, mut sidecar_rem) = (Vec::new(), None, None);
     let session = SessionKey {
         generation: 1,
@@ -574,14 +367,19 @@ async fn prepare_stage_forwards_remaining_prepare_deadline_to_sidecar_and_advanc
     };
 
     let connected = try_candidates_with_budgets_at(
-        &mut (&mut attempted_ids, &mut sidecar_dl, &mut sidecar_rem),
+        &mut (
+            &mut actor,
+            &mut attempted_ids,
+            &mut sidecar_dl,
+            &mut sidecar_rem,
+        ),
         vec!["cand-1", "cand-2"],
         start + Duration::from_secs(75),
         move || *clock_read.lock().unwrap_or_else(|p| p.into_inner()),
-        |_| vk_timing,
-        |(attempted, dl_slot, rem_slot), candidate_id, deadlines| {
-            let timeout_fn = timeout_scripts.remove(candidate_id).expect("timeout");
-            let bind_fut = binding_scripts.remove(candidate_id).expect("binding");
+        |_| VK_TIMING,
+        |(actor, attempted, dl_slot, rem_slot), candidate_id, deadlines| {
+            let timeout = timeouts.remove(candidate_id).expect("timeout");
+            let bind_fut = bindings.remove(candidate_id).expect("binding");
             let clock_sidecar = Arc::clone(&clock_sidecar);
             Box::pin(async move {
                 attempted.push(candidate_id);
@@ -593,18 +391,19 @@ async fn prepare_stage_forwards_remaining_prepare_deadline_to_sidecar_and_advanc
                     deadlines,
                     started_at: start,
                 };
-                let stage = prepare_candidate_stage(
-                    ctx,
-                    timeout_fn,
-                    bind_fut,
-                    |_exe, _binding, _sess, prepare_deadline| {
-                        let now = *clock_sidecar.lock().unwrap_or_else(|p| p.into_inner());
-                        captured_dl = Some(prepare_deadline);
-                        captured_rem = Some(prepare_deadline.saturating_duration_since(now));
-                        async { Some(Ok::<_, SidecarError>("sidecar-ready")) }
-                    },
-                )
-                .await;
+                let stage = actor
+                    .prepare_relay_candidate_with_sidecar(
+                        ctx,
+                        move |deadline, fut| timeout.apply(deadline, fut),
+                        bind_fut,
+                        |_exe, _binding, _sess, prepare_deadline| {
+                            let now = *clock_sidecar.lock().unwrap_or_else(|p| p.into_inner());
+                            captured_dl = Some(prepare_deadline);
+                            captured_rem = Some(prepare_deadline.saturating_duration_since(now));
+                            async { Ok::<_, SidecarError>("sidecar-ready") }
+                        },
+                    )
+                    .await;
                 stage.map_or_else(
                     |outcome| outcome,
                     |_| {
@@ -619,15 +418,15 @@ async fn prepare_stage_forwards_remaining_prepare_deadline_to_sidecar_and_advanc
     .await
     .expect("second candidate should connect after cand-1 prepare times out");
 
-    let timeouts = recorded_timeouts.lock().unwrap_or_else(|p| p.into_inner());
+    let recorded = recorded.lock().unwrap_or_else(|p| p.into_inner());
     assert!(connected);
     assert_eq!(attempted_ids, vec!["cand-1", "cand-2"]);
     assert_eq!(
-        timeouts.get("cand-1"),
+        recorded.get("cand-1"),
         Some(&(start + Duration::from_secs(15)))
     );
     assert_eq!(
-        timeouts.get("cand-2"),
+        recorded.get("cand-2"),
         Some(&(start + Duration::from_secs(30)))
     );
     assert_eq!(sidecar_dl, Some(start + Duration::from_secs(30)));

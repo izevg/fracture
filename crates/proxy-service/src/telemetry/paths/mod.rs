@@ -614,7 +614,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let expected = PathBuf::from("/usr/lib/fracture/fracture-relay");
         let returned = expected.clone();
-        set_test_relay_resolver(move || {
+        let _resolver_guard = set_test_relay_resolver(move || {
             let _ = started_tx.send(());
             release_rx
                 .recv_timeout(Duration::from_millis(200))
@@ -624,13 +624,19 @@ mod tests {
 
         let lookup = tokio::spawn(desktop_relay_executable());
         let release = tokio::spawn(async move {
-            let _ = started_rx.await;
+            let started = tokio::time::timeout(Duration::from_millis(200), started_rx)
+                .await
+                .is_ok_and(|res| res.is_ok());
             let _ = release_tx.send(());
-            42u8
+            started
         });
-        let (resolved, independent) = tokio::join!(lookup, release);
+        let (resolved, started) = tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::join!(lookup, release)
+        })
+        .await
+        .expect("lookup and independent task must complete within 500ms");
 
-        assert_eq!(independent.expect("independent task joins"), 42);
+        assert!(started.expect("independent task joins"));
         assert_eq!(resolved.expect("lookup task joins"), Some(expected));
     }
 
@@ -642,10 +648,11 @@ mod tests {
         let check_before = relay_path.clone();
         let check_after = relay_path.clone();
 
-        set_test_relay_resolver(move || check_before.is_file().then_some(check_before));
+        let _g1 = set_test_relay_resolver(move || check_before.is_file().then_some(check_before));
         let before = desktop_relay_executable().await;
+        drop(_g1);
         std::fs::write(&relay_path, b"relay-binary").expect("write relay placeholder");
-        set_test_relay_resolver(move || check_after.is_file().then_some(check_after));
+        let _g2 = set_test_relay_resolver(move || check_after.is_file().then_some(check_after));
         let after = desktop_relay_executable().await;
 
         assert_eq!(before, None);

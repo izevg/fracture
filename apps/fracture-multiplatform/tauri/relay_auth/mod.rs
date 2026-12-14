@@ -2,7 +2,7 @@
 
 #[cfg(desktop)]
 mod desktop;
-#[cfg(mobile)]
+#[cfg(any(mobile, test))]
 pub(crate) mod mobile;
 
 use proxy_core::{VkAuthStatus, VkTurnTestResult};

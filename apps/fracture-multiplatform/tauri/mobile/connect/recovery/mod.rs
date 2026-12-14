@@ -15,52 +15,13 @@ use proxy_core::relay::{
     TransportPolicy, VkTurnCredentials,
 };
 use proxy_core::{IpcErrorKind, ProxyError};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::mobile::discovery::keystore::SealedManifestEnvelope;
 use crate::mobile::discovery::{canonical_url_digest, plan, LoadedDiscoveryState};
 use crate::mobile::persistence::{RelayRecoveryGrant, RelaySessionIntent};
 use crate::mobile::{build_android_session_spec_for, AndroidRouting};
-
-const SEALED_VK_AUTH_REL_PATH: &str = "mobile-foundation/vk-auth.sealed.json";
-
-#[derive(Deserialize)]
-struct SealedVkAccountRecord {
-    access_token: String,
-}
-
-fn load_sealed_vk_token_with<UnsealFn>(
-    data_dir: &Path,
-    unseal: UnsealFn,
-) -> Option<Zeroizing<String>>
-where
-    UnsealFn: FnOnce(&SealedManifestEnvelope) -> Result<String, String>,
-{
-    let bytes = std::fs::read(data_dir.join(SEALED_VK_AUTH_REL_PATH)).ok()?;
-    let envelope: SealedManifestEnvelope = serde_json::from_slice(&bytes).ok()?;
-    if !envelope.is_valid_format() {
-        return None;
-    }
-    let plaintext = Zeroizing::new(unseal(&envelope).ok()?);
-    let record: SealedVkAccountRecord = serde_json::from_str(&plaintext).ok()?;
-    (!record.access_token.trim().is_empty()).then(|| Zeroizing::new(record.access_token))
-}
-
-fn load_vk_token_if_upgrade_needed<UnsealFn>(
-    binding: &BindingV1,
-    now: i64,
-    data_dir: &Path,
-    unseal: UnsealFn,
-) -> Option<Zeroizing<String>>
-where
-    UnsealFn: FnOnce(&SealedManifestEnvelope) -> Result<String, String>,
-{
-    if !relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
-        return None;
-    }
-    load_sealed_vk_token_with(data_dir, unseal)
-}
 
 struct RecoveryPlanRequest<'a> {
     data_dir: &'a Path,
@@ -84,10 +45,12 @@ where
     IssueFut: Future<Output = Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError>>,
     AuthFn: FnOnce(&mut Ctx, &str) -> bool,
 {
-    let vk_token =
-        load_vk_token_if_upgrade_needed(&req.candidate.binding, req.now, req.data_dir, |env| {
-            unseal(ctx, env)
-        });
+    let vk_token = crate::relay_auth::mobile::load_vk_token_if_upgrade_needed_sync(
+        &req.candidate.binding,
+        req.now,
+        req.data_dir,
+        |env| unseal(ctx, env),
+    );
     plan_and_register_recovery(
         req.candidate,
         req.generation,
