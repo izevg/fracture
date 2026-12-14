@@ -146,7 +146,21 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> WaitOutcome {
 
 trait ReapableChild: Sized + Send + 'static {
     fn try_reap(&mut self) -> std::io::Result<bool>;
-    fn wait_reap(&mut self);
+    fn wait_reap(&mut self) -> std::io::Result<()>;
+}
+
+fn wait_until_reaped<F>(mut wait_once: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    loop {
+        match wait_once() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if is_already_reaped_error(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 impl ReapableChild for Child {
@@ -154,15 +168,8 @@ impl ReapableChild for Child {
         self.try_wait().map(|status| status.is_some())
     }
 
-    fn wait_reap(&mut self) {
-        loop {
-            match self.wait() {
-                Ok(_) => return,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) if is_already_reaped_error(&error) => return,
-                Err(_) => return,
-            }
-        }
+    fn wait_reap(&mut self) -> std::io::Result<()> {
+        wait_until_reaped(|| self.wait().map(|_| ()))
     }
 }
 
@@ -176,27 +183,23 @@ fn is_already_reaped_error(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::InvalidInput
 }
 
-fn reap_with_budget<C, Spawn>(mut child: C, budget: Duration, spawn_reaper: Spawn)
-where
-    C: ReapableChild,
-    Spawn: FnOnce(C) -> Result<(), C>,
-{
+fn is_collected(outcome: std::io::Result<bool>) -> bool {
+    matches!(outcome, Ok(true)) || matches!(outcome, Err(ref e) if is_already_reaped_error(e))
+}
+
+fn reap_with_budget<C: ReapableChild, Spawn: FnOnce(C) -> Result<(), C>>(
+    mut child: C,
+    budget: Duration,
+    spawn_reaper: Spawn,
+) -> std::io::Result<()> {
     let deadline = Instant::now() + budget;
     loop {
-        let collected = match child.try_reap() {
-            Ok(true) => true,
-            Err(error) if is_already_reaped_error(&error) => true,
-            Ok(false) | Err(_) => false,
-        };
-        if collected {
-            return;
+        if is_collected(child.try_reap()) {
+            return Ok(());
         }
         let now = Instant::now();
         if now >= deadline {
-            if let Err(mut unspawned) = spawn_reaper(child) {
-                unspawned.wait_reap();
-            }
-            return;
+            return spawn_reaper(child).or_else(|mut c| c.wait_reap());
         }
         std::thread::sleep(POLL_INTERVAL.min(deadline - now));
     }
@@ -208,8 +211,11 @@ fn spawn_background_reaper<C: ReapableChild>(child: C) -> Result<(), C> {
     let spawned = std::thread::Builder::new()
         .name("os-child-reaper".into())
         .spawn(move || {
-            if let Some(mut owned) = worker_arc.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                owned.wait_reap();
+            let owned = worker_arc.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(mut owned) = owned {
+                if let Err(error) = owned.wait_reap() {
+                    tracing::error!(%error, "background OS child reaper failed");
+                }
             }
         });
     if spawned.is_ok() {
@@ -221,7 +227,9 @@ fn spawn_background_reaper<C: ReapableChild>(child: C) -> Result<(), C> {
 
 fn terminate_and_reap(mut child: Child) {
     let _ = child.kill();
-    reap_with_budget(child, KILL_REAP_BUDGET, spawn_background_reaper);
+    if let Err(error) = reap_with_budget(child, KILL_REAP_BUDGET, spawn_background_reaper) {
+        tracing::error!(%error, "failed to reap timed-out OS child process");
+    }
 }
 
 #[cfg(test)]
@@ -558,21 +566,66 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct UnixPidCleanupGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for UnixPidCleanupGuard {
+        fn drop(&mut self) {
+            if let Ok(raw) = std::fs::read_to_string(&self.0) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-9", pid])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_alive(pid_file: &Path) -> bool {
+        let raw = std::fs::read_to_string(pid_file).expect("descendant pid file must exist");
+        let pid = raw.trim();
+        Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill -0")
+            .success()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn inherited_pipe_descendant_cancels_both_readers_on_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desc_pid_file = dir.path().join("desc.pid");
+        let _cleanup = UnixPidCleanupGuard(desc_pid_file.clone());
+        let script = format!(
+            "(/bin/sh -c 'echo $$ > \"{}\"; exec /bin/sleep 10') & exec /bin/sleep 30",
+            desc_pid_file.display()
+        );
         let started_at = Instant::now();
+
         let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
             run_os_process_with_budgets(
                 "/bin/sh",
-                &["-c", "/bin/sleep 1 & exec /bin/sleep 30"],
-                Duration::from_millis(80),
+                &["-c", &script],
+                Duration::from_millis(120),
                 Duration::from_millis(60),
                 Duration::from_millis(60),
             )
         });
+        let elapsed = started_at.elapsed();
+        let descendant_still_holding_pipes = unix_pid_alive(&desc_pid_file);
         let error = outcome.expect_err("timed-out process with background descendant must fail");
 
-        assert!(started_at.elapsed() < Duration::from_secs(2));
+        assert!(elapsed < Duration::from_millis(750), "elapsed={elapsed:?}");
+        assert!(descendant_still_holding_pipes);
         assert_eq!(started_readers, 2);
         assert_eq!(active_readers, 0);
         assert!(matches!(
@@ -587,20 +640,31 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn normal_exit_with_both_pipes_inherited_cancels_both_readers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desc_pid_file = dir.path().join("desc.pid");
+        let _cleanup = UnixPidCleanupGuard(desc_pid_file.clone());
+        let script = format!(
+            "(/bin/sh -c 'echo $$ > \"{}\"; exec /bin/sleep 10') & exit 0",
+            desc_pid_file.display()
+        );
         let started_at = Instant::now();
+
         let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
             run_os_process_with_budgets(
                 "/bin/sh",
-                &["-c", "/bin/sleep 1 & exit 0"],
+                &["-c", &script],
                 Duration::from_secs(2),
                 Duration::from_millis(60),
-                Duration::from_millis(80),
+                Duration::from_millis(120),
             )
         });
+        let elapsed = started_at.elapsed();
+        let descendant_still_holding_pipes = unix_pid_alive(&desc_pid_file);
         let error =
             outcome.expect_err("normal exit with inherited stdout and stderr must time out");
 
-        assert!(started_at.elapsed() < Duration::from_secs(2));
+        assert!(elapsed < Duration::from_millis(750), "elapsed={elapsed:?}");
+        assert!(descendant_still_holding_pipes);
         assert_eq!(started_readers, 2);
         assert_eq!(active_readers, 0);
         assert!(matches!(
@@ -613,24 +677,52 @@ mod tests {
     }
 
     #[cfg(windows)]
+    struct WindowsPidCleanupGuard(std::path::PathBuf);
+
+    #[cfg(windows)]
+    impl Drop for WindowsPidCleanupGuard {
+        fn drop(&mut self) {
+            if let Ok(raw) = std::fs::read_to_string(&self.0) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/PID", pid])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_inherited_pipe_descendant_cancels_both_readers_on_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desc_pid_file = dir.path().join("desc.pid");
+        let _cleanup = WindowsPidCleanupGuard(desc_pid_file.clone());
+        // Spawn a background descendant inheriting BOTH stdout and stderr (no >nul redirection)
+        // for 10s, then wait in the parent so timeout triggers cancellation before natural EOF.
+        let ps = format!(
+            "$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 10' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 20",
+            desc_pid_file.display()
+        );
         let started_at = Instant::now();
+
         let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
             run_os_process_with_budgets(
-                "cmd",
-                &[
-                    "/C",
-                    "start /B ping -n 3 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul",
-                ],
+                "powershell",
+                &["-NoProfile", "-Command", &ps],
+                Duration::from_millis(600),
                 Duration::from_millis(120),
-                Duration::from_millis(80),
-                Duration::from_millis(80),
+                Duration::from_millis(120),
             )
         });
+        let elapsed = started_at.elapsed();
         let error = outcome.expect_err("windows timed-out process with descendant must fail");
 
-        assert!(started_at.elapsed() < Duration::from_secs(3));
+        assert!(elapsed < Duration::from_secs(3), "elapsed={elapsed:?}");
         assert_eq!(started_readers, 2);
         assert_eq!(active_readers, 0);
         assert!(matches!(
@@ -645,20 +737,29 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_normal_exit_with_both_pipes_inherited_cancels_both_readers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desc_pid_file = dir.path().join("desc.pid");
+        let _cleanup = WindowsPidCleanupGuard(desc_pid_file.clone());
+        let ps = format!(
+            "$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 10' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value $p.Id; exit 0",
+            desc_pid_file.display()
+        );
         let started_at = Instant::now();
+
         let (outcome, started_readers, active_readers) = with_reader_metrics(|| {
             run_os_process_with_budgets(
-                "cmd",
-                &["/C", "start /B ping -n 3 127.0.0.1 >nul & exit /B 0"],
-                Duration::from_secs(2),
-                Duration::from_millis(80),
-                Duration::from_millis(100),
+                "powershell",
+                &["-NoProfile", "-Command", &ps],
+                Duration::from_secs(5),
+                Duration::from_millis(120),
+                Duration::from_millis(150),
             )
         });
+        let elapsed = started_at.elapsed();
         let error =
             outcome.expect_err("windows normal exit with inherited pipes must time out cleanly");
 
-        assert!(started_at.elapsed() < Duration::from_secs(3));
+        assert!(elapsed < Duration::from_secs(3), "elapsed={elapsed:?}");
         assert_eq!(started_readers, 2);
         assert_eq!(active_readers, 0);
         assert!(matches!(
@@ -672,6 +773,7 @@ mod tests {
 
     struct ScriptedChild {
         outcomes: std::collections::VecDeque<std::io::Result<bool>>,
+        wait_outcome: Option<std::io::Result<()>>,
         observed_calls: Arc<std::sync::atomic::AtomicUsize>,
         waited: Arc<AtomicBool>,
     }
@@ -682,8 +784,9 @@ mod tests {
             self.outcomes.pop_front().unwrap_or(Ok(false))
         }
 
-        fn wait_reap(&mut self) {
+        fn wait_reap(&mut self) -> std::io::Result<()> {
             self.waited.store(true, Ordering::SeqCst);
+            self.wait_outcome.take().unwrap_or(Ok(()))
         }
     }
 
@@ -694,15 +797,17 @@ mod tests {
         let mut spawn_called = false;
         let child = ScriptedChild {
             outcomes: std::collections::VecDeque::from([Ok(false), Ok(false), Ok(true)]),
+            wait_outcome: None,
             observed_calls: Arc::clone(&calls),
             waited: Arc::clone(&waited),
         };
 
-        reap_with_budget(child, Duration::from_millis(200), |c| {
+        let result = reap_with_budget(child, Duration::from_millis(200), |c| {
             spawn_called = true;
             Err(c)
         });
 
+        assert!(result.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(!spawn_called);
         assert!(!waited.load(Ordering::SeqCst));
@@ -721,15 +826,17 @@ mod tests {
                 )),
                 Ok(true),
             ]),
+            wait_outcome: None,
             observed_calls: Arc::clone(&calls),
             waited: Arc::clone(&waited),
         };
 
-        reap_with_budget(child, Duration::from_millis(200), |c| {
+        let result = reap_with_budget(child, Duration::from_millis(200), |c| {
             spawn_called = true;
             Err(c)
         });
 
+        assert!(result.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(!spawn_called);
         assert!(!waited.load(Ordering::SeqCst));
@@ -745,38 +852,97 @@ mod tests {
                 std::io::ErrorKind::InvalidInput,
                 "already reaped",
             ))]),
+            wait_outcome: None,
             observed_calls: Arc::clone(&calls),
             waited: Arc::clone(&waited),
         };
 
-        reap_with_budget(child, Duration::from_millis(200), |c| {
+        let result = reap_with_budget(child, Duration::from_millis(200), |c| {
             spawn_called = true;
             Err(c)
         });
 
+        assert!(result.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!spawn_called);
         assert!(!waited.load(Ordering::SeqCst));
     }
 
     #[test]
-    fn reap_with_budget_falls_back_to_blocking_wait_when_reaper_spawn_fails() {
+    fn reap_with_budget_surfaces_unexpected_error_from_blocking_wait_fallback() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let waited = Arc::new(AtomicBool::new(false));
         let mut spawn_attempted = false;
         let child = ScriptedChild {
             outcomes: std::collections::VecDeque::new(),
+            wait_outcome: Some(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "wait failed",
+            ))),
             observed_calls: Arc::clone(&calls),
             waited: Arc::clone(&waited),
         };
 
-        reap_with_budget(child, Duration::from_millis(20), |unspawned| {
+        let error = reap_with_budget(child, Duration::from_millis(20), |unspawned| {
             spawn_attempted = true;
             Err(unspawned)
-        });
+        })
+        .expect_err("unexpected fallback wait error must surface");
 
         assert!(spawn_attempted);
         assert!(waited.load(Ordering::SeqCst));
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn wait_until_reaped_retries_interrupted_and_succeeds() {
+        let mut outcomes = std::collections::VecDeque::from([
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "EINTR",
+            )),
+            Ok(()),
+        ]);
+        let mut calls = 0usize;
+
+        let result = wait_until_reaped(|| {
+            calls += 1;
+            outcomes.pop_front().expect("queued wait outcome")
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_until_reaped_treats_raw_unix_echild_as_collected() {
+        let mut calls = 0usize;
+
+        let result = wait_until_reaped(|| {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ECHILD))
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn wait_until_reaped_surfaces_unexpected_terminal_wait_error() {
+        let mut calls = 0usize;
+
+        let error = wait_until_reaped(|| {
+            calls += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EACCES",
+            ))
+        })
+        .expect_err("unexpected wait error must propagate");
+
+        assert_eq!(calls, 1);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[cfg(unix)]

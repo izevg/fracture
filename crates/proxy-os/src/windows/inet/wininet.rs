@@ -14,6 +14,19 @@ pub trait WinInetStore: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealWinInetStore;
 
+fn read_reg_value_or_default<T: Default>(
+    result: std::io::Result<T>,
+    value_name: &str,
+) -> Result<T, OsProxyError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(OsProxyError::ReadFailed(format!(
+            "failed to read {value_name} from Internet Settings: {error}"
+        ))),
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl WinInetStore for RealWinInetStore {
     fn read(&self) -> Result<WinInetSnapshot, OsProxyError> {
@@ -25,9 +38,12 @@ impl WinInetStore for RealWinInetStore {
             OsProxyError::ReadFailed(format!("failed to open Internet Settings: {error}"))
         })?;
 
-        let proxy_enable: u32 = settings.get_value("ProxyEnable").unwrap_or(0);
-        let proxy_server: String = settings.get_value("ProxyServer").unwrap_or_default();
-        let proxy_override: String = settings.get_value("ProxyOverride").unwrap_or_default();
+        let proxy_enable: u32 =
+            read_reg_value_or_default(settings.get_value("ProxyEnable"), "ProxyEnable")?;
+        let proxy_server: String =
+            read_reg_value_or_default(settings.get_value("ProxyServer"), "ProxyServer")?;
+        let proxy_override: String =
+            read_reg_value_or_default(settings.get_value("ProxyOverride"), "ProxyOverride")?;
 
         Ok(WinInetSnapshot {
             proxy_enable,
@@ -324,5 +340,29 @@ mod tests {
                 "read".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn reg_value_helper_defaults_only_missing_entries() {
+        let missing = read_reg_value_or_default::<u32>(
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+            "ProxyEnable",
+        );
+
+        assert_eq!(missing.expect("missing value defaults to 0"), 0);
+    }
+
+    #[test]
+    fn reg_value_helper_propagates_non_missing_registry_errors_as_read_failed() {
+        let err = read_reg_value_or_default::<u32>(
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "access denied",
+            )),
+            "ProxyEnable",
+        )
+        .expect_err("permission denied must not default to disabled");
+
+        assert!(matches!(err, OsProxyError::ReadFailed(_)));
     }
 }

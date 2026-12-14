@@ -17,6 +17,8 @@ mod command;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod inet;
 mod route;
+#[cfg(all(target_os = "windows", test))]
+mod tests;
 
 #[cfg(target_os = "windows")]
 pub use command::{CommandRunner, RealCommandRunner};
@@ -126,24 +128,44 @@ impl WindowsProxyAdapter {
         })
     }
 
+    fn load_or_capture_baseline(&self) -> Result<ProxySnapshot, OsProxyError> {
+        match self.saved_snapshot_state_inner()? {
+            SavedSnapshotState::Loaded(mut snapshot) => {
+                self.reconcile_pending_against_live(&mut snapshot)?;
+                Ok(*snapshot)
+            }
+            SavedSnapshotState::Absent => self.capture_snapshot(),
+            SavedSnapshotState::Unreadable(reason) => Err(OsProxyError::OperationFailed(format!(
+                "refusing to overwrite unreadable proxy snapshot: {reason}"
+            ))),
+        }
+    }
+
+    fn reconcile_pending_against_live(
+        &self,
+        snapshot: &mut ProxySnapshot,
+    ) -> Result<(), OsProxyError> {
+        let Some(wininet) = snapshot.wininet.as_mut() else {
+            return Ok(());
+        };
+        if !self.manage_user_proxy || wininet.pending_endpoint.is_none() {
+            return Ok(());
+        }
+        let live = self.wininet.read()?;
+        let live_layer = inet::wininet::layer_status_from_snapshot(&live);
+        reconcile_live_pending_endpoint(wininet, &live_layer);
+        Ok(())
+    }
+
     /// Stages the pre-Fracture baseline and records `pending_endpoint` atomically on disk
-    /// BEFORE mutating WinINET, preserving the original baseline and any previously committed
-    /// endpoint across crashes or partial registry writes.
+    /// BEFORE mutating WinINET, reconciling any prior pending endpoint against live HKCU
+    /// so a retry from A → partial B → C never drops ownership of live B.
     pub(crate) fn stage_pending_endpoint(&self, host: &str, port: u16) -> Result<(), OsProxyError> {
         let _io_guard = self
             .snapshot_io_lock
             .lock()
             .map_err(|_| OsProxyError::OperationFailed("snapshot io lock poisoned".into()))?;
-        let current = self.saved_snapshot_state_inner()?;
-        let mut candidate = match current {
-            SavedSnapshotState::Loaded(snapshot) => *snapshot,
-            SavedSnapshotState::Absent => self.capture_snapshot()?,
-            SavedSnapshotState::Unreadable(reason) => {
-                return Err(OsProxyError::OperationFailed(format!(
-                    "refusing to overwrite unreadable proxy snapshot: {reason}"
-                )));
-            }
-        };
+        let mut candidate = self.load_or_capture_baseline()?;
         if let Some(wininet) = candidate.wininet.as_mut() {
             wininet.pending_endpoint = Some(ProxyEndpointSnapshot {
                 enabled: true,
@@ -299,6 +321,25 @@ impl WindowsProxyAdapter {
             Err(OsProxyError::RestoreFailed(errors.join("; ")))
         } else {
             Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn reconcile_live_pending_endpoint(
+    wininet: &mut crate::model::snapshot::WinInetSnapshot,
+    live_layer: &crate::model::adapter::ProxyLayerStatus,
+) {
+    let Some(prev_pending) = wininet.pending_endpoint.as_ref() else {
+        return;
+    };
+    if let (true, Some(host), Some(port)) = (
+        prev_pending.enabled,
+        prev_pending.host.as_deref(),
+        prev_pending.port,
+    ) {
+        if crate::model::adapter::layer_matches_strict_loopback(live_layer, host, port) {
+            wininet.applied_endpoint = Some(prev_pending.clone());
         }
     }
 }

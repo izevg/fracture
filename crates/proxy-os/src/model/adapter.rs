@@ -166,11 +166,14 @@ fn endpoint_matches_strict_loopback(
             == Some(expected_canonical_host)
 }
 
-fn layer_matches_strict_loopback(
+pub(crate) fn layer_matches_strict_loopback(
     layer: &ProxyLayerStatus,
-    expected_canonical_host: &str,
+    expected_host: &str,
     expected_port: u16,
 ) -> bool {
+    let Some(expected_canonical_host) = canonical_loopback_host(expected_host) else {
+        return false;
+    };
     let endpoints = [&layer.http, &layer.https, &layer.socks];
     layer.enabled
         && endpoints.iter().any(|endpoint| endpoint.enabled)

@@ -697,20 +697,31 @@ pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn apply_offline_user_proxy_inspection(
+    snapshot: &mut proxy_core::StatusSnapshot,
+    outcome: Result<bool, String>,
+) -> Option<String> {
+    match outcome {
+        Ok(true) => {
+            snapshot.proxy.user_proxy_enabled = true;
+            snapshot.proxy.enabled = true;
+            None
+        }
+        Ok(false) => None,
+        Err(error) => {
+            log::warn!("[fracture] offline HKCU proxy inspection failed: {error}");
+            Some(error)
+        }
+    }
+}
+
 /// Enriches an offline status snapshot (when the service is unreachable) only if Fracture owns
 /// the active Windows HKCU proxy, so stale-proxy recovery fires without touching foreign proxies.
 #[cfg(target_os = "windows")]
 pub(crate) async fn enrich_offline_user_proxy_status(snapshot: &mut proxy_core::StatusSnapshot) {
-    match inspect_offline_user_proxy_owned().await {
-        Ok(true) => {
-            snapshot.proxy.user_proxy_enabled = true;
-            snapshot.proxy.enabled = true;
-        }
-        Ok(false) => {}
-        Err(error) => {
-            log::warn!("[fracture] offline HKCU proxy inspection failed: {error}");
-        }
-    }
+    let outcome = inspect_offline_user_proxy_owned().await;
+    let _ = apply_offline_user_proxy_inspection(snapshot, outcome);
 }
 
 #[cfg(target_os = "windows")]
@@ -984,5 +995,33 @@ mod tests {
 
         assert!(!owned_restore_called);
         assert_eq!(result, Err("permission denied".to_string()));
+    }
+
+    #[test]
+    fn offline_status_inspection_enables_stale_flags_when_owned() {
+        let mut snapshot = proxy_core::StatusSnapshot::default();
+
+        let warning = apply_offline_user_proxy_inspection(&mut snapshot, Ok(true));
+
+        assert_eq!(warning, None);
+        assert!(snapshot.proxy.user_proxy_enabled);
+        assert!(snapshot.proxy.enabled);
+    }
+
+    #[test]
+    fn offline_status_inspection_surfaces_error_without_marking_proxy_enabled() {
+        let mut snapshot = proxy_core::StatusSnapshot::default();
+
+        let warning = apply_offline_user_proxy_inspection(
+            &mut snapshot,
+            Err("saved proxy snapshot is unreadable".to_string()),
+        );
+
+        assert_eq!(
+            warning,
+            Some("saved proxy snapshot is unreadable".to_string())
+        );
+        assert!(!snapshot.proxy.user_proxy_enabled);
+        assert!(!snapshot.proxy.enabled);
     }
 }
