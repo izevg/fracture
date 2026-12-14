@@ -43,6 +43,22 @@ if [[ -z "${WINTUN_VERSION}" || -z "${WINTUN_URL}" || -z "${WINTUN_SHA256}" ]]; 
   exit 1
 fi
 
+extract_wintun_zip() {
+  local archive="$1" dest="$2"
+  local member="wintun/bin/${WINTUN_ARCH}/wintun.dll"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q -o "${archive}" "${member}" -d "${dest}"
+  elif command -v tar >/dev/null 2>&1 && tar -xf "${archive}" -C "${dest}" "${member}" 2>/dev/null; then
+    :
+  else
+    local win_zip win_dest
+    win_zip="$(cygpath -w "${archive}" 2>/dev/null || printf '%s' "${archive}")"
+    win_dest="$(cygpath -w "${dest}" 2>/dev/null || printf '%s' "${dest}")"
+    powershell.exe -NoLogo -NoProfile -NonInteractive -Command \
+      "Expand-Archive -LiteralPath '${win_zip}' -DestinationPath '${win_dest}' -Force"
+  fi
+}
+
 stage_wintun() {
   local tmp zip
   tmp="$(mktemp -d)"
@@ -54,7 +70,7 @@ stage_wintun() {
     rm -rf "${tmp}"
     exit 1
   fi
-  unzip -q -o "${zip}" "wintun/bin/${WINTUN_ARCH}/wintun.dll" -d "${tmp}"
+  extract_wintun_zip "${zip}" "${tmp}"
   mkdir -p "${STAGING}"
   cp -f "${tmp}/wintun/bin/${WINTUN_ARCH}/wintun.dll" "${STAGING}/wintun.dll"
   rm -rf "${tmp}"

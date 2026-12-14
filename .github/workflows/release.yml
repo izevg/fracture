@@ -73,7 +73,13 @@ jobs:
           pnpm: 'true'
           tauri-cli: 'true'
           linux-gui-deps: ${{ matrix.platform == 'linux' }}
-          cache-key: release-${{ matrix.platform }}
+          cache-key: ${{ matrix.platform }}
+      - name: Cache pinned Xray (${{ matrix.platform }})
+        id: xray-cache
+        uses: actions/cache@v4
+        with:
+          path: target/xray/${{ matrix.platform == 'windows' && 'x86_64-pc-windows-msvc' || 'x86_64-unknown-linux-gnu' }}
+          key: xray-${{ matrix.platform }}-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
       - name: Apply version from semantic-release
         if: inputs.version != ''
         run: |
@@ -99,6 +105,7 @@ jobs:
       - name: Stage application and service
         env:
           PLATFORM: ${{ matrix.platform }}
+          FRACTURE_USE_CACHED_XRAY: ${{ steps.xray-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           "./scripts/release/stage/$PLATFORM.sh"
           ./build/xray/generate-manifest.sh
@@ -144,7 +151,13 @@ jobs:
         with:
           pnpm: 'true'
           tauri-cli: 'true'
-          cache-key: release-macos
+          cache-key: macos
+      - name: Cache pinned Xray (macos)
+        id: xray-cache
+        uses: actions/cache@v4
+        with:
+          path: target/xray/aarch64-apple-darwin
+          key: xray-macos-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
       - name: Apply version from semantic-release
         if: inputs.version != ''
         shell: bash
@@ -168,6 +181,7 @@ jobs:
         shell: bash
         env:
           FRACTURE_MACOS_NOTARIZE: ${{ steps.signing.outputs.notarize }}
+          FRACTURE_USE_CACHED_XRAY: ${{ steps.xray-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           umask 022
           ./scripts/release/verify-submodule.sh
@@ -237,7 +251,25 @@ jobs:
           pnpm: 'true'
           tauri-cli: 'true'
           rust-targets: aarch64-linux-android,armv7-linux-androideabi
-          cache-key: release-android
+          cache-key: android
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('apps/fracture-multiplatform/gen/android/**/*.gradle*', 'apps/fracture-multiplatform/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
+      - name: Cache Android libXray AAR
+        id: aar-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/xray/android/libXray.aar
+            target/xray/android/manifest.json
+            apps/fracture-multiplatform/gen/android/app/libs/libXray.aar
+          key: android-libxray-aar-${{ hashFiles('build/xray/pins/**', 'build/xray/android/**', 'build/relay/**', 'adapters/relay/**') }}
       - name: Apply version from semantic-release
         if: inputs.version != ''
         run: |
@@ -253,6 +285,7 @@ jobs:
           FRACTURE_ANDROID_REQUIRE_RELEASE_SIGNING: 'true'
           FRACTURE_ANDROID_TARGET: aarch64,armv7
           FRACTURE_ANDROID_SPLIT_APK: 'true'
+          FRACTURE_USE_CACHED_AAR: ${{ steps.aar-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           test -n "$FRACTURE_ANDROID_KEYSTORE_BASE64"
           FRACTURE_ANDROID_KEYSTORE_PATH=$(mktemp "$RUNNER_TEMP/fracture-keystore.XXXXXX")
@@ -323,7 +356,7 @@ jobs:
         with:
           go: 'false'
           tauri-cli: 'true'
-          cache-key: release-metadata
+          rust-cache: 'false'
       - uses: actions/download-artifact@v8
         if: github.event_name != 'workflow_dispatch'
         with:

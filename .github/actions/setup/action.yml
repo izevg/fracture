@@ -23,8 +23,11 @@ inputs:
   tools:
     description: Extra tools for taiki-e/install-action (comma-separated, e.g. git-cliff)
     default: ""
+  rust-cache:
+    description: "Enable Swatinem/rust-cache ('true' | 'false')"
+    default: "true"
   cache-key:
-    description: Extra Swatinem/rust-cache key (distinguishes jobs that build different targets)
+    description: Shared Swatinem/rust-cache key (allows CI and release jobs on the same OS/target to reuse warm crate builds)
     default: ""
 
 runs:
@@ -45,9 +48,10 @@ runs:
         components: ${{ inputs.rust-components }}
 
     - name: Rust cache
+      if: inputs.rust-cache == 'true'
       uses: Swatinem/rust-cache@v2
       with:
-        key: ${{ inputs.cache-key }}
+        shared-key: ${{ inputs.cache-key != '' && format('fracture-{0}', inputs.cache-key) || 'fracture-default' }}
 
     - name: Go (pinned)
       if: inputs.go == 'true'
