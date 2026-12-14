@@ -45,11 +45,11 @@ An asterisk (*) denotes that a network service is disabled.
 ";
 
 const ROUTE_HOST_203_EN0: &str =
-    "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
+    "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,STATIC>\n";
 const ROUTE_HOST_203_EN5: &str =
-    "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en5\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
+    "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en5\n      flags: <UP,GATEWAY,HOST,DONE,STATIC>\n";
 const ROUTE_HOST_203_CONFLICT: &str =
-    "destination: 203.0.113.5\n    gateway: 10.9.9.1\n  interface: en1\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
+    "destination: 203.0.113.5\n    gateway: 10.9.9.1\n  interface: en1\n      flags: <UP,GATEWAY,HOST,DONE,STATIC>\n";
 const ROUTE_BYPASS_10_EN0: &str =
     "destination: 10.0.0.0\n       mask: 255.0.0.0\n    gateway: 192.168.1.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
 const ROUTE_V4_LOWER_UTUN10: &str =
@@ -515,13 +515,36 @@ fn route_get_exact_returns_none_for_covering_default() {
 
 #[test]
 fn route_get_exact_parses_host_route_without_mask() {
-    let host = "destination: 203.0.113.5\n    gateway: 10.0.0.1\n  interface: en0\n";
+    let host = "destination: 203.0.113.5\n    gateway: 10.0.0.1\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,STATIC>\n";
     let found = parse_route_get_exact(host, "203.0.113.5/32".parse().unwrap())
         .unwrap()
         .unwrap();
 
     assert_eq!(found.gateway, Some("10.0.0.1".parse().unwrap()));
     assert_eq!(found.interface.as_deref(), Some("en0"));
+}
+
+#[test]
+fn route_get_exact_rejects_malformed_flags_syntax() {
+    let unclosed = parse_route_get_exact(
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en1\n      flags: <UP,GATE\n",
+        "10.0.0.0/8".parse().unwrap(),
+    )
+    .unwrap_err();
+    let empty = parse_route_get_exact(
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en1\n      flags: <>\n",
+        "10.0.0.0/8".parse().unwrap(),
+    )
+    .unwrap_err();
+    let unbracketed = parse_route_get_exact(
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en1\n      flags: UP,DONE\n",
+        "10.0.0.0/8".parse().unwrap(),
+    )
+    .unwrap_err();
+
+    assert_eq!(unclosed.route_error_kind(), Some(RouteErrorKind::Parse));
+    assert_eq!(empty.route_error_kind(), Some(RouteErrorKind::Parse));
+    assert_eq!(unbracketed.route_error_kind(), Some(RouteErrorKind::Parse));
 }
 
 #[test]
@@ -1652,13 +1675,100 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_invalid_link_gateway(
 
 #[test]
 fn route_get_exact_accepts_scoped_ipv6_gateway() {
-    let host = "destination: 2001:db8::5\n    gateway: fe80::1%en0\n  interface: en0\n";
+    let host = "destination: 2001:db8::5\n    gateway: fe80::1%en0\n  interface: en0\n      flags: <UP,GATEWAY,HOST,DONE,STATIC>\n";
     let found = parse_route_get_exact(host, "2001:db8::5/128".parse().unwrap())
         .unwrap()
         .unwrap();
 
     assert_eq!(found.gateway, Some("fe80::1".parse().unwrap()));
     assert_eq!(found.interface.as_deref(), Some("en0"));
+}
+
+#[test]
+fn snapshot_restore_retains_ipv4_network_when_post_delete_get_omits_mask() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = sample_bypass_entry();
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-net", "10.0.0.0/8"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-net", "10.0.0.0/8"],
+            "destination: 10.0.0.0\n  interface: en0\n      flags: <UP,DONE,STATIC>\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_ipv6_network_when_post_delete_get_omits_mask() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = RouteEntry {
+        destination: "2001:db8::/32".parse().unwrap(),
+        gateway: Some("fe80::1".parse().unwrap()),
+        interface: Some("en0".into()),
+        metric: None,
+        preexisting: false,
+        blackhole: false,
+        step: RouteStep::Done,
+    };
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(
+            ROUTE,
+            &["-n", "delete", "-inet6", "-net", "2001:db8::/32"],
+            "",
+        ),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "-net", "2001:db8::/32"],
+            "destination: 2001:db8::\n  interface: en0\n      flags: <UP,DONE,STATIC>\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_truncated_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = sample_bypass_entry();
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-net", "10.0.0.0/8"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-net", "10.0.0.0/8"],
+            "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en1\n      flags: <UP,GATE\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
@@ -1922,7 +2032,8 @@ fn apply_leaves_dns_empty_when_active_uplink_has_no_network_service() {
             NETWORK_SERVICE_ORDER,
         ),
     ];
-    let host_en9 = "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en9\n";
+    let host_en9 =
+        "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en9\n      flags: <UP,GATEWAY,HOST,DONE,STATIC>\n";
     steps.extend(minimal_v4_apply_route_steps(host_en9));
     let expected_calls = step_commands(&steps);
 
@@ -2397,4 +2508,95 @@ fn apply_eexist_persist_failure_and_host_delete_failure_reinstates_only_owned_ho
     assert!(!path.exists());
     assert_eq!(recovery_runner.calls(), expected_recovery_calls);
     assert_eq!(recovery_runner.remaining(), 0);
+}
+
+#[test]
+fn apply_rollback_surfaces_obstructed_checkpoint_cleanup_while_preserving_leftovers() {
+    type StepAction = (
+        OsCommand,
+        Box<dyn FnOnce() -> Result<CommandOutput, OsProxyError> + Send>,
+    );
+    struct HookedRunner(Mutex<VecDeque<StepAction>>);
+    impl CommandRunner for HookedRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, OsProxyError> {
+            self.run_with_stderr(program, args).map(|o| o.stdout)
+        }
+        fn run_with_stderr(
+            &self,
+            program: &str,
+            args: &[&str],
+        ) -> Result<CommandOutput, OsProxyError> {
+            let actual = OsCommand::new(program, args.iter().copied());
+            let (expected, action) = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected extra command: {actual:?}"));
+            assert_eq!(actual, expected, "unexpected command");
+            action()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let tmp_path = path.with_extension("json.tmp");
+    let pre_path = path.with_extension("json.pre");
+    let obstruct_tmp = tmp_path.clone();
+    let obstruct_pre = pre_path.clone();
+
+    let mut steps: Vec<StepAction> = vec![
+        ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
+        err_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "default"],
+            no_v6_default_err(),
+        ),
+    ]
+    .into_iter()
+    .chain(host_add_steps(ROUTE_HOST_203_EN0))
+    .chain([absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"])])
+    .map(|(cmd, res)| -> StepAction { (cmd, Box::new(move || res)) })
+    .collect();
+    steps.push((
+        OsCommand::new(
+            ROUTE,
+            ["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun10"],
+        ),
+        Box::new(move || {
+            std::fs::create_dir(&obstruct_tmp).unwrap();
+            Ok(CommandOutput {
+                stdout: String::new(),
+                stderr: "route: writing to routing socket: File exists\n".into(),
+            })
+        }),
+    ));
+    steps.push((
+        OsCommand::new(ROUTE, ["-n", "delete", "-host", "203.0.113.5"]),
+        Box::new(move || {
+            // Obstruct the consumed checkpoint path with a directory so checkpoint cleanup fails.
+            std::fs::create_dir(&obstruct_pre).unwrap();
+            Err(OsProxyError::OperationFailed(
+                "injected host delete failure".into(),
+            ))
+        }),
+    ));
+    let runner = Arc::new(HookedRunner(Mutex::new(steps.into())));
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+    let plan = minimal_v4_plan(vec![], vec![]);
+
+    let error = apply_tunnel_routes(&adapter, &plan, &path).unwrap_err();
+    let leftover = error.leftover().expect("RouteLeftover").to_vec();
+
+    assert!(
+        error.to_string().contains("checkpoint cleanup"),
+        "expected checkpoint cleanup failure in cause: {error}"
+    );
+    assert!(
+        error.to_string().contains("injected host delete failure"),
+        "{error}"
+    );
+    assert_eq!(leftover.len(), 1);
+    assert_eq!(leftover[0].destination, "203.0.113.5/32".parse().unwrap());
+    assert_eq!(runner.0.lock().unwrap().len(), 0);
 }

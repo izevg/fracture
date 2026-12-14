@@ -49,11 +49,13 @@ impl ParsedGateway {
 #[derive(Default)]
 struct ParsedRouteGet {
     destination: Option<IpAddr>,
+    destination_is_default: bool,
     mask: Option<ParsedMask>,
     gateway: Option<ParsedGateway>,
     interface: Option<String>,
     flags_seen: bool,
     has_gateway_flag: bool,
+    has_host_flag: bool,
     blackhole: bool,
 }
 
@@ -64,27 +66,49 @@ impl ParsedRouteGet {
         };
         let value = raw_value.trim();
         match key.trim() {
-            "destination" => self.destination = Some(parse_destination_value(value, wanted)?),
+            "destination" => {
+                self.destination_is_default = value.eq_ignore_ascii_case("default");
+                self.destination = Some(parse_destination_value(value, wanted)?);
+            }
             "mask" => self.mask = Some(parse_mask_value(value)?),
             "gateway" => self.gateway = Some(parse_gateway_value(value)?),
             "interface" => self.interface = (!value.is_empty()).then(|| value.to_string()),
-            "flags" => self.apply_flags(value),
+            "flags" => self.apply_flags(value)?,
             _ => {}
         }
         Ok(())
     }
 
-    fn apply_flags(&mut self, value: &str) {
-        let upper = value.to_ascii_uppercase();
-        let inner = upper.trim_matches(|ch| ch == '<' || ch == '>');
-        if inner.is_empty() {
-            return;
+    fn apply_flags(&mut self, value: &str) -> Result<(), OsProxyError> {
+        let Some(inner) = value.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+            return Err(OsProxyError::route_kind(
+                RouteOperation::Parse,
+                RouteErrorKind::Parse,
+                format!("malformed route flags {value}"),
+            ));
+        };
+        for raw_token in inner.split(',') {
+            let token = raw_token.trim();
+            let valid = !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+            if !valid {
+                return Err(OsProxyError::route_kind(
+                    RouteOperation::Parse,
+                    RouteErrorKind::Parse,
+                    format!("malformed route flag token in {value}"),
+                ));
+            }
+            match token {
+                "GATEWAY" => self.has_gateway_flag = true,
+                "HOST" => self.has_host_flag = true,
+                "BLACKHOLE" | "REJECT" => self.blackhole = true,
+                _ => {}
+            }
         }
         self.flags_seen = true;
-        self.has_gateway_flag = inner.split(',').any(|flag| flag.trim() == "GATEWAY");
-        self.blackhole = inner
-            .split(',')
-            .any(|flag| matches!(flag.trim(), "BLACKHOLE" | "REJECT"));
+        Ok(())
     }
 
     fn has_complete_identity(&self) -> bool {
@@ -173,24 +197,36 @@ fn validate_route_identity(
     Ok(())
 }
 
-fn resolve_prefix(destination: IpAddr, mask: Option<ParsedMask>) -> Result<u8, OsProxyError> {
-    match mask {
-        // Host routes print no mask line.
-        None => Ok(match destination {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        }),
+fn host_prefix_len(destination: IpAddr) -> u8 {
+    match destination {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    }
+}
+
+fn resolve_prefix(
+    destination: IpAddr,
+    parsed: &ParsedRouteGet,
+    wanted: ipnet::IpNet,
+) -> Result<u8, OsProxyError> {
+    match &parsed.mask {
+        // Only default routes and explicit `HOST`-flagged routes omit `mask:`.
+        None if parsed.destination_is_default => Ok(0),
+        None if parsed.has_host_flag => Ok(host_prefix_len(destination)),
+        None => Err(OsProxyError::route_kind(
+            RouteOperation::Parse,
+            RouteErrorKind::Parse,
+            format!("indeterminate route get output for {wanted}: missing mask for non-host route"),
+        )),
         Some(ParsedMask::Default) => Ok(0),
-        Some(ParsedMask::Addr(mask_ip)) => {
-            if destination.is_ipv4() != mask_ip.is_ipv4() {
-                return Err(OsProxyError::route_kind(
-                    RouteOperation::Parse,
-                    RouteErrorKind::Parse,
-                    format!("route mask {mask_ip} does not match destination family {destination}"),
-                ));
-            }
-            mask_prefix_len(mask_ip)
+        Some(ParsedMask::Addr(mask_ip)) if destination.is_ipv4() != mask_ip.is_ipv4() => {
+            Err(OsProxyError::route_kind(
+                RouteOperation::Parse,
+                RouteErrorKind::Parse,
+                format!("route mask {mask_ip} does not match destination family {destination}"),
+            ))
         }
+        Some(ParsedMask::Addr(mask_ip)) => mask_prefix_len(*mask_ip),
     }
 }
 
@@ -220,7 +256,7 @@ pub fn parse_route_get_exact_streams(
         ));
     };
     validate_route_identity(destination, &parsed, wanted)?;
-    let prefix = resolve_prefix(destination, parsed.mask)?;
+    let prefix = resolve_prefix(destination, &parsed, wanted)?;
     if destination != wanted.addr() || prefix != wanted.prefix_len() {
         return Ok(None);
     }
