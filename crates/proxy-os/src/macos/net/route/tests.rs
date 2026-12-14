@@ -1844,6 +1844,56 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_unknown_closed_flag_t
 }
 
 #[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_dead_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let entry = sample_bypass_entry();
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+    let malformed =
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en1\n      flags: <UP,DEAD>\n";
+
+    let parse_error = parse_route_get_exact(malformed, "10.0.0.0/8".parse().unwrap()).unwrap_err();
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-net", "10.0.0.0/8"], ""),
+        ok_step(ROUTE, &["-n", "get", "-net", "10.0.0.0/8"], malformed),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+    let restore_error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(parse_error.route_error_kind(), Some(RouteErrorKind::Parse));
+    assert_eq!(restore_error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn route_get_exact_accepts_apple_route_c_pinned_and_bit_flags() {
+    let pinned = parse_route_get_exact(
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en0\n      flags: <UP,PINNED>\n",
+        "10.0.0.0/8".parse().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let b016 = parse_route_get_exact(
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en0\n      flags: <UP,b016>\n",
+        "10.0.0.0/8".parse().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let b024 = parse_route_get_exact(
+        "destination: 10.0.0.0\n       mask: 255.0.0.0\n  interface: en0\n      flags: <UP,b024>\n",
+        "10.0.0.0/8".parse().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(pinned.interface.as_deref(), Some("en0"));
+    assert_eq!(b016.interface.as_deref(), Some("en0"));
+    assert_eq!(b024.interface.as_deref(), Some("en0"));
+}
+
+#[test]
 fn snapshot_restore_clears_file_when_post_delete_ipv6_get_returns_covering_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot.json");

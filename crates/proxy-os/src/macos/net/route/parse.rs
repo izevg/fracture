@@ -27,7 +27,9 @@ pub fn parse_route_get(output: &str) -> Result<(Option<IpAddr>, Option<String>),
     Ok((gateway, interface))
 }
 
-/// Complete set of BSD/macOS `route.c` flag names printed inside `flags: <...>`.
+/// Exact macOS `/sbin/route` output flag table from Apple `network_cmds/route.tproj/route.c`
+/// (`routeflags` printed inside `flags: <...>`). Note that `RTF_DEAD` is omitted by `route.c`
+/// while `PINNED`, `b016`, and `b024` are present verbatim.
 const KNOWN_MACOS_ROUTE_FLAGS: &[&str] = &[
     "UP",
     "GATEWAY",
@@ -42,11 +44,13 @@ const KNOWN_MACOS_ROUTE_FLAGS: &[&str] = &[
     "LLINFO",
     "STATIC",
     "BLACKHOLE",
-    "PROTO1",
+    "b016",
     "PROTO2",
-    "PROTO3",
-    "WASCLONED",
+    "PROTO1",
     "PRCLONING",
+    "WASCLONED",
+    "PROTO3",
+    "PINNED",
     "LOCAL",
     "BROADCAST",
     "MULTICAST",
@@ -55,7 +59,7 @@ const KNOWN_MACOS_ROUTE_FLAGS: &[&str] = &[
     "IFREF",
     "PROXY",
     "ROUTER",
-    "DEAD",
+    "b024",
     "GLOBAL",
 ];
 
