@@ -5,13 +5,14 @@ mod android;
 #[cfg(any(target_os = "android", test))]
 pub(in crate::mobile) mod tracked;
 
+use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
 use proxy_core::config::mobile::XraySessionSpec;
 use proxy_core::relay::{
-    subscription_digest, BindingPreparer, BindingV1, PreparedBinding, PreparedRelay, RelayPath,
-    RelayProvider, SessionResource, TransportPolicy,
+    subscription_digest, BindingV1, PreparedBinding, PreparedRelay, RelayPath, SessionResource,
+    TransportPolicy, VkTurnCredentials,
 };
 use proxy_core::{IpcErrorKind, ProxyError};
 use serde::{Deserialize, Serialize};
@@ -43,30 +44,74 @@ fn load_sealed_vk_token_at(
     (!record.access_token.trim().is_empty()).then(|| Zeroizing::new(record.access_token))
 }
 
-fn prepare_recovery_binding_at(
+fn prepare_recovery_binding_with_token<IssueFn, IssueFut>(
+    binding: &BindingV1,
+    vk_token: Option<Zeroizing<String>>,
+    now: i64,
+    budget_ms: u64,
+    issue: IssueFn,
+) -> Result<PreparedBinding, ProxyError>
+where
+    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
+    IssueFut: Future<Output = Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError>>,
+{
+    let (effective_binding, resource) = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(
+            Duration::from_millis(budget_ms),
+            relay_auth::adapter::prepare_vk_binding_with(binding, now, || Ok(vk_token), issue),
+        )
+        .await
+        .map_err(|_| {
+            ProxyError::new(
+                IpcErrorKind::EgressUnreachable,
+                "relay.deadline_exceeded",
+                "ICE signaling credential issuance timed out",
+            )
+        })?
+    })?;
+    Ok(PreparedBinding {
+        binding: effective_binding,
+        resource,
+    })
+}
+
+#[cfg(test)]
+fn prepare_recovery_binding_with<IssueFn, IssueFut>(
     data_dir: &Path,
     secrets: &dyn RelaySecretBox,
     binding: &BindingV1,
+    now: i64,
+    budget_ms: u64,
+    issue: IssueFn,
+) -> Result<PreparedBinding, ProxyError>
+where
+    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
+    IssueFut: Future<Output = Result<(VkTurnCredentials, Box<dyn SessionResource>), ProxyError>>,
+{
+    let vk_token = if relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
+        load_sealed_vk_token_at(data_dir, secrets)
+    } else {
+        None
+    };
+    prepare_recovery_binding_with_token(binding, vk_token, now, budget_ms, issue)
+}
+
+#[cfg(target_os = "android")]
+fn prepare_recovery_binding_live(
+    binding: &BindingV1,
+    vk_token: Option<Zeroizing<String>>,
+    now: i64,
     budget_ms: u64,
 ) -> Result<PreparedBinding, ProxyError> {
-    if binding.provider != RelayProvider::VkTurn {
-        return Ok(PreparedBinding {
-            binding: binding.clone(),
-            resource: None,
-        });
-    }
-    let vk_token = load_sealed_vk_token_at(data_dir, secrets);
-    let preparer = relay_auth::VkTurnPreparer::new(vk_token);
-    tauri::async_runtime::block_on(async {
-        tokio::time::timeout(Duration::from_millis(budget_ms), preparer.prepare(binding))
+    prepare_recovery_binding_with_token(binding, vk_token, now, budget_ms, |token| async move {
+        let client = relay_auth::VkCallsClient::new().map_err(relay_auth::map_vk_error)?;
+        let (issued, active_call) = client
+            .start_and_acquire_turn(token.as_str())
             .await
-            .map_err(|_| {
-                ProxyError::new(
-                    IpcErrorKind::EgressUnreachable,
-                    "relay.deadline_exceeded",
-                    "ICE signaling credential issuance timed out",
-                )
-            })?
+            .map_err(relay_auth::map_vk_error)?;
+        let resource: Box<dyn SessionResource> =
+            Box::new(relay_auth::VkCallResource::new(active_call));
+        Ok((issued.to_relay_credentials(now), resource))
     })
 }
 

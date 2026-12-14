@@ -6,12 +6,15 @@ mod op;
 
 pub use handle::ServiceHandle;
 
-pub(crate) fn desktop_relay_executable() -> Option<std::path::PathBuf> {
-    engine_ops::relay_executable()
+pub(crate) async fn desktop_relay_executable() -> Option<std::path::PathBuf> {
+    tokio::task::spawn_blocking(engine_ops::relay_executable)
+        .await
+        .ok()
+        .flatten()
 }
 
-pub(crate) fn relay_executable_available() -> bool {
-    desktop_relay_executable().is_some()
+pub(crate) async fn relay_executable_available() -> bool {
+    desktop_relay_executable().await.is_some()
 }
 
 use op::{ActorOp, ActorRequest};

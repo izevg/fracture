@@ -1,9 +1,13 @@
 //! Trusted platform-specific resolution of the `fracture-relay` sidecar binary.
+//!
+//! Async callers always run resolution on a blocking worker via
+//! [`resolve_relay_executable_async`] so `current_exe()` and Windows/Linux
+//! `Path::is_file()` never stall the Tokio executor. Absence is not permanently
+//! cached, so installing or repairing a sidecar takes effect on the next check.
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 #[cfg(any(target_os = "linux", test))]
 const LINUX_TRUSTED_RELAY_DIRS: &[&str] = &[
@@ -17,26 +21,19 @@ const LINUX_TRUSTED_RELAY_DIRS: &[&str] = &[
     "/opt/fracture/bin",
 ];
 
-static CACHED_RELAY_EXECUTABLE: OnceLock<Option<PathBuf>> = OnceLock::new();
-
 pub(crate) fn relay_executable() -> Option<PathBuf> {
-    CACHED_RELAY_EXECUTABLE
-        .get_or_init(resolve_relay_executable_sync)
-        .clone()
+    resolve_relay_executable_sync()
+}
+
+pub(super) async fn resolve_relay_executable_with<F>(resolve: F) -> Option<PathBuf>
+where
+    F: FnOnce() -> Option<PathBuf> + Send + 'static,
+{
+    tokio::task::spawn_blocking(resolve).await.ok().flatten()
 }
 
 pub(super) async fn resolve_relay_executable_async() -> Option<PathBuf> {
-    if let Some(cached) = CACHED_RELAY_EXECUTABLE.get() {
-        return cached.clone();
-    }
-    tokio::task::spawn_blocking(|| {
-        CACHED_RELAY_EXECUTABLE
-            .get_or_init(resolve_relay_executable_sync)
-            .clone()
-    })
-    .await
-    .ok()
-    .flatten()
+    resolve_relay_executable_with(resolve_relay_executable_sync).await
 }
 
 #[cfg(target_os = "macos")]

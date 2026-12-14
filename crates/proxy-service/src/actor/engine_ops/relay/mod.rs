@@ -22,8 +22,8 @@ use crate::runtime::relay::{
 use crate::subscription::fetch::cancelled_error;
 
 use self::budget::{
-    prepare_binding_with_deadline, try_candidates_with_budgets, verify_relay_egress,
-    CandidateDeadlines, CandidateOutcome,
+    run_prepare_stage, try_candidates_with_budgets, verify_relay_egress, CandidateDeadlines,
+    CandidateOutcome, PrepareStageError,
 };
 pub(crate) use self::executable::relay_executable;
 
@@ -123,29 +123,34 @@ impl ServiceActor {
         executable: &Path,
         session: SessionKey,
         candidate: &RelayCandidate,
-        prepare_deadline: Instant,
+        deadlines: CandidateDeadlines,
     ) -> Result<(ActiveRelay, Option<Box<dyn SessionResource>>, Option<u32>), CandidateOutcome>
     {
         let started_at = Instant::now();
         let vk_token = self.vk_auth.access_token();
-        let Some(prepared_binding) = self
-            .until_aborted(prepare_binding_with_deadline(
-                prepare_deadline,
-                crate::relay_auth::prepare_binding(
-                    &candidate.binding,
-                    vk_token.as_deref().map(String::as_str),
-                ),
-            ))
-            .await
-        else {
-            return Err(CandidateOutcome::Fatal(cancelled_error()));
-        };
-        let proxy_core::relay::PreparedBinding {
-            binding: effective_binding,
-            resource,
-        } = match prepared_binding {
-            Ok(pb) => pb,
-            Err(error) => {
+        let actor: &ServiceActor = self;
+        let stage = run_prepare_stage(
+            deadlines,
+            actor.until_aborted(crate::relay_auth::prepare_binding(
+                &candidate.binding,
+                vk_token.as_deref().map(String::as_str),
+            )),
+            |prepared_binding, prepare_deadline| async move {
+                let result = actor
+                    .until_aborted(ActiveRelay::prepare(
+                        executable,
+                        &prepared_binding.binding,
+                        session,
+                        prepare_deadline,
+                    ))
+                    .await;
+                (prepared_binding, result)
+            },
+        )
+        .await;
+        let (prepared_binding, relay) = match stage {
+            Ok(ready) => ready,
+            Err(PrepareStageError::Binding(error)) => {
                 record_prepare_failure(
                     candidate.binding.binding_id.as_str(),
                     &error.code,
@@ -153,29 +158,20 @@ impl ServiceActor {
                 );
                 return Err(CandidateOutcome::Failed(error));
             }
-        };
-        let Some(prepared) = self
-            .until_aborted(ActiveRelay::prepare(
-                executable,
-                &effective_binding,
-                session,
-                prepare_deadline,
-            ))
-            .await
-        else {
-            crate::relay_auth::release_session_resource(resource).await;
-            return Err(CandidateOutcome::Fatal(cancelled_error()));
-        };
-        let relay = match prepared {
-            Ok(relay) => relay,
-            Err(error) => {
-                crate::relay_auth::release_session_resource(resource).await;
+            Err(PrepareStageError::Sidecar { binding, error }) => {
+                crate::relay_auth::release_session_resource(binding.resource).await;
                 record_prepare_failure(
                     candidate.binding.binding_id.as_str(),
                     "relay.prepare_failed",
                     started_at,
                 );
                 return Err(CandidateOutcome::Failed(relay_error(error)));
+            }
+            Err(PrepareStageError::Cancelled(binding)) => {
+                if let Some(binding) = binding {
+                    crate::relay_auth::release_session_resource(binding.resource).await;
+                }
+                return Err(CandidateOutcome::Fatal(cancelled_error()));
             }
         };
         let prepare_ms = u32::try_from(started_at.elapsed().as_millis()).ok();
@@ -184,7 +180,7 @@ impl ServiceActor {
             elapsed_ms = started_at.elapsed().as_millis() as u64,
             "relay prepared"
         );
-        Ok((relay, resource, prepare_ms))
+        Ok((relay, prepared_binding.resource, prepare_ms))
     }
 
     async fn try_relay_candidate(
@@ -196,7 +192,7 @@ impl ServiceActor {
         deadlines: CandidateDeadlines,
     ) -> CandidateOutcome {
         let (relay, resource, prepare_ms) = match self
-            .prepare_relay_candidate(executable, session, &candidate, deadlines.prepare_deadline)
+            .prepare_relay_candidate(executable, session, &candidate, deadlines)
             .await
         {
             Ok(ready) => ready,

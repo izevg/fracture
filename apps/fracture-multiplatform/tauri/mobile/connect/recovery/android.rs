@@ -12,8 +12,8 @@ use crate::mobile::discovery::{load_recovery_state_at, plan::boottime_ms};
 use crate::mobile::persistence::{self, RelayRecoveryGrant};
 
 use super::{
-    plan_and_register_recovery, prepare_recovery_binding_at, recovery_candidate, tracked,
-    RecoveryCandidate,
+    load_sealed_vk_token_at, plan_and_register_recovery, prepare_recovery_binding_live,
+    recovery_candidate, tracked, RecoveryCandidate,
 };
 
 struct ServiceSecretBox<'env, 'local> {
@@ -113,18 +113,22 @@ extern "system" fn Java_io_fracture_client_vpn_relay_recovery_RelayRecoveryNativ
     let result = (|| {
         let (resolved_dir, consent, candidate, boot) =
             authorize(&mut env, &owner, &data_dir, &grant)?;
+        let now = chrono::Utc::now().timestamp();
+        let vk_token = if relay_auth::adapter::vk_turn_needs_upgrade(&candidate.binding, now) {
+            let secrets = ServiceSecretBox {
+                env: RefCell::new(&mut env),
+                owner: &owner,
+            };
+            load_sealed_vk_token_at(&resolved_dir, &secrets)
+        } else {
+            None
+        };
         let plan = plan_and_register_recovery(
             &candidate,
             generation,
             consent,
             boot,
-            |binding, budget_ms| {
-                let secrets = ServiceSecretBox {
-                    env: RefCell::new(&mut env),
-                    owner: &owner,
-                };
-                prepare_recovery_binding_at(&resolved_dir, &secrets, binding, budget_ms)
-            },
+            |binding, budget_ms| prepare_recovery_binding_live(binding, vk_token, now, budget_ms),
             |session_id| still_authorized(&mut env, &owner, &data_dir, &grant, session_id),
         )?;
         let json = match serde_json::to_string(&plan) {

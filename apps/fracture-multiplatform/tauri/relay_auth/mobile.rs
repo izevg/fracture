@@ -3,10 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use proxy_core::relay::{
-    BindingV1, ProviderParameters, RelayProvider, VkTurnParameters,
-    VK_TURN_CREDENTIALS_WIRE_VERSION,
-};
+use proxy_core::relay::BindingV1;
 use proxy_core::{VkAuthStatus, VkTurnTestResult};
 use relay_auth::{ActiveVkCall, VkCallsClient};
 use serde::{Deserialize, Serialize};
@@ -19,7 +16,6 @@ use crate::mobile::discovery::keystore::{
 };
 
 const SEALED_VK_AUTH_REL_PATH: &str = "mobile-foundation/vk-auth.sealed.json";
-const REFRESH_MARGIN_SECS: i64 = 60;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredMobileVkAccount {
@@ -121,38 +117,28 @@ pub(crate) async fn upgrade_mobile_vk_binding_if_needed(
     app: &AppHandle,
     binding: &BindingV1,
 ) -> Result<(BindingV1, Option<ActiveVkCall>), String> {
-    if binding.provider != RelayProvider::VkTurn {
-        return Ok((binding.clone(), None));
-    }
-    let ProviderParameters::VkTurn(ref params) = binding.parameters else {
-        return Ok((binding.clone(), None));
-    };
     let now = chrono::Utc::now().timestamp();
-    let has_fresh_creds = binding.wire_version == VK_TURN_CREDENTIALS_WIRE_VERSION
-        && params
-            .turn_credentials
-            .as_ref()
-            .is_some_and(|creds| creds.expires_at > now.saturating_add(REFRESH_MARGIN_SECS));
-    if has_fresh_creds {
+    if !relay_auth::adapter::vk_turn_needs_upgrade(binding, now) {
         return Ok((binding.clone(), None));
     }
-    let Some(account) = load_sealed_account(app).await? else {
-        return Err("Сначала авторизуйтесь в сигнальном канале".to_string());
-    };
-
-    let client = VkCallsClient::new().map_err(|error| error.to_string())?;
-    let (issued, active_call) = client
-        .start_and_acquire_turn(&account.access_token)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let mut upgraded = binding.clone();
-    upgraded.wire_version = VK_TURN_CREDENTIALS_WIRE_VERSION;
-    upgraded.parameters = ProviderParameters::VkTurn(Box::new(VkTurnParameters {
-        turnable_client: params.turnable_client.clone(),
-        turn_credentials: Some(issued.to_relay_credentials(now)),
-    }));
-    Ok((upgraded, Some(active_call)))
+    let token = load_sealed_account(app)
+        .await?
+        .map(|account| Zeroizing::new(account.access_token));
+    relay_auth::adapter::prepare_vk_binding_with(
+        binding,
+        now,
+        || Ok(token),
+        |token| async move {
+            let client = VkCallsClient::new().map_err(relay_auth::map_vk_error)?;
+            let (issued, active_call) = client
+                .start_and_acquire_turn(token.as_str())
+                .await
+                .map_err(relay_auth::map_vk_error)?;
+            Ok((issued.to_relay_credentials(now), active_call))
+        },
+    )
+    .await
+    .map_err(|error| error.user_message)
 }
 
 pub(crate) async fn finish_vk_call_best_effort(call: ActiveVkCall) {

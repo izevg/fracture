@@ -1,6 +1,7 @@
 //! Per-candidate relay budget planning and isolated prepare/egress sequencing.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use proxy_core::relay::ProviderTimingPolicy;
@@ -23,6 +24,12 @@ pub(super) enum CandidateOutcome {
     Failed(ProxyError),
     Fatal(ProxyError),
     Skip,
+}
+
+pub(super) enum PrepareStageError<B> {
+    Binding(ProxyError),
+    Sidecar { binding: B, error: SidecarError },
+    Cancelled(Option<B>),
 }
 
 pub(super) fn plan_candidate_deadlines(
@@ -58,21 +65,80 @@ pub(super) fn plan_candidate_deadlines(
     })
 }
 
-pub(super) async fn prepare_binding_with_deadline<F, T>(
-    prepare_deadline: Instant,
-    future: F,
-) -> Result<T, ProxyError>
+/// Applies the single shared `deadlines.prepare_deadline` to both binding
+/// credential issuance and sidecar startup.
+pub(super) async fn run_prepare_stage<BindFut, SidecarFn, SidecarFut, B, R>(
+    deadlines: CandidateDeadlines,
+    prepare_binding: BindFut,
+    prepare_sidecar: SidecarFn,
+) -> Result<(B, R), PrepareStageError<B>>
 where
-    F: Future<Output = Result<T, ProxyError>>,
+    BindFut: Future<Output = Option<Result<B, ProxyError>>>,
+    SidecarFn: FnOnce(B, Instant) -> SidecarFut,
+    SidecarFut: Future<Output = (B, Option<Result<R, SidecarError>>)>,
 {
-    timeout_at(prepare_deadline, future)
+    let binding_result = timeout_at(deadlines.prepare_deadline, prepare_binding)
         .await
-        .unwrap_or_else(|_| Err(relay_error(SidecarError::Deadline)))
+        .unwrap_or_else(|_| Some(Err(relay_error(SidecarError::Deadline))));
+    let Some(binding_result) = binding_result else {
+        return Err(PrepareStageError::Cancelled(None));
+    };
+    let binding = binding_result.map_err(PrepareStageError::Binding)?;
+    let (binding, sidecar_result) = prepare_sidecar(binding, deadlines.prepare_deadline).await;
+    let Some(sidecar_result) = sidecar_result else {
+        return Err(PrepareStageError::Cancelled(Some(binding)));
+    };
+    match sidecar_result {
+        Ok(relay) => Ok((binding, relay)),
+        Err(error) => Err(PrepareStageError::Sidecar { binding, error }),
+    }
 }
 
 /// Waits for the local Xray listener under `listen_deadline`, then starts the
 /// egress probe clock clamped to `candidate_deadline`, while keeping relay loss
 /// active across both phases.
+pub(super) async fn verify_relay_egress_with_clock<
+    LossFut,
+    ListenFut,
+    VerifyFut,
+    VerifyFn,
+    NowFn,
+    V,
+>(
+    listen_deadline: Instant,
+    candidate_deadline: Instant,
+    egress_probe_timeout: Duration,
+    now: NowFn,
+    relay_loss: LossFut,
+    wait_listener: ListenFut,
+    verify: VerifyFn,
+) -> Result<V, ProxyError>
+where
+    NowFn: Fn() -> Instant,
+    LossFut: Future<Output = SidecarError>,
+    ListenFut: Future<Output = bool>,
+    VerifyFn: FnOnce(Instant) -> VerifyFut,
+    VerifyFut: Future<Output = Result<V, ProxyError>>,
+{
+    let check = async {
+        let listening = timeout_at(listen_deadline, wait_listener)
+            .await
+            .unwrap_or(false);
+        if !listening {
+            return Err(relay_error(SidecarError::Deadline));
+        }
+        let egress_deadline = candidate_deadline.min(now() + egress_probe_timeout);
+        timeout_at(egress_deadline, verify(egress_deadline))
+            .await
+            .unwrap_or_else(|_| Err(relay_error(SidecarError::Deadline)))
+    };
+    tokio::select! {
+        biased;
+        error = relay_loss => Err(relay_error(error)),
+        result = check => result,
+    }
+}
+
 pub(super) async fn verify_relay_egress<LossFut, ListenFut, VerifyFut, VerifyFn, V>(
     listen_deadline: Instant,
     candidate_deadline: Instant,
@@ -87,23 +153,16 @@ where
     VerifyFn: FnOnce(Instant) -> VerifyFut,
     VerifyFut: Future<Output = Result<V, ProxyError>>,
 {
-    let check = async {
-        let listening = timeout_at(listen_deadline, wait_listener)
-            .await
-            .unwrap_or(false);
-        if !listening {
-            return Err(relay_error(SidecarError::Deadline));
-        }
-        let egress_deadline = candidate_deadline.min(Instant::now() + egress_probe_timeout);
-        timeout_at(egress_deadline, verify(egress_deadline))
-            .await
-            .unwrap_or_else(|_| Err(relay_error(SidecarError::Deadline)))
-    };
-    tokio::select! {
-        biased;
-        error = relay_loss => Err(relay_error(error)),
-        result = check => result,
-    }
+    verify_relay_egress_with_clock(
+        listen_deadline,
+        candidate_deadline,
+        egress_probe_timeout,
+        Instant::now,
+        relay_loss,
+        wait_listener,
+        verify,
+    )
+    .await
 }
 
 pub(super) async fn try_candidates_with_budgets<S, C, AttemptFn>(
@@ -118,9 +177,7 @@ where
         &'a mut S,
         C,
         CandidateDeadlines,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = CandidateOutcome> + Send + 'a>,
-    >,
+    ) -> Pin<Box<dyn Future<Output = CandidateOutcome> + Send + 'a>>,
 {
     let total_candidates = candidates.len();
     let mut last_error = None;

@@ -1,22 +1,27 @@
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 use proxy_core::relay::ProviderTimingPolicy;
-use proxy_core::{IpcErrorKind, ProxyError};
+use proxy_core::ProxyError;
 use tokio::time::Instant;
 
 use crate::runtime::relay::SidecarError;
 
 use super::budget::{
-    plan_candidate_deadlines, prepare_binding_with_deadline, try_candidates_with_budgets,
-    verify_relay_egress, CandidateOutcome,
+    plan_candidate_deadlines, run_prepare_stage, try_candidates_with_budgets,
+    verify_relay_egress_with_clock, CandidateOutcome, PrepareStageError,
 };
 use super::executable::{
     filter_existing_relay_file, relay_executable_for_linux_service,
     relay_executable_for_macos_service, relay_executable_for_windows_service,
+    resolve_relay_executable_with,
 };
 
 #[test]
@@ -135,24 +140,39 @@ fn linux_relay_resolution_rejects_non_service_binary_name() {
 }
 
 #[test]
-fn filter_existing_relay_file_returns_some_for_present_file() {
+fn filter_existing_relay_file_refreshes_when_sidecar_is_installed_later() {
     let dir = tempfile::tempdir().expect("tempdir");
     let relay_path = dir.path().join("fracture-relay");
+
+    let before_install = filter_existing_relay_file(Some(relay_path.clone()));
     std::fs::write(&relay_path, b"relay-binary").expect("write relay placeholder");
+    let after_install = filter_existing_relay_file(Some(relay_path.clone()));
 
-    let resolved = filter_existing_relay_file(Some(relay_path.clone()));
-
-    assert_eq!(resolved, Some(relay_path));
+    assert_eq!(before_install, None);
+    assert_eq!(after_install, Some(relay_path));
 }
 
-#[test]
-fn filter_existing_relay_file_returns_none_for_missing_file() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let missing_path = dir.path().join("fracture-relay");
+#[tokio::test(flavor = "current_thread")]
+async fn slow_blocking_relay_lookup_does_not_stall_independent_executor_task() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let expected = PathBuf::from("/usr/lib/fracture/fracture-relay");
+    let returned = expected.clone();
 
-    let resolved = filter_existing_relay_file(Some(missing_path));
+    let lookup = tokio::spawn(resolve_relay_executable_with(move || {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv();
+        Some(returned)
+    }));
+    started_rx
+        .await
+        .expect("blocking lookup worker should start");
+    let independent = tokio::spawn(async { 42u8 }).await.expect("task joins");
+    let _ = release_tx.send(());
+    let resolved = lookup.await.expect("lookup task joins");
 
-    assert_eq!(resolved, None);
+    assert_eq!(independent, 42);
+    assert_eq!(resolved, Some(expected));
 }
 
 #[test]
@@ -249,93 +269,180 @@ fn plan_candidate_deadlines_preserves_egress_headroom_and_later_candidate_budget
     assert!(deadlines.prepare_deadline < deadlines.candidate_deadline);
 }
 
-async fn run_delayed_listener_probe(
+async fn observe_egress_deadline_after_4s_listener(
     start: Instant,
-    candidate_budget_ms: u64,
-) -> Result<(), ProxyError> {
-    verify_relay_egress(
-        start + Duration::from_millis(120),
-        start + Duration::from_millis(candidate_budget_ms),
-        Duration::from_millis(200),
+    candidate_budget_secs: u64,
+) -> Option<Instant> {
+    let clock = Arc::new(Mutex::new(start));
+    let clock_read = Arc::clone(&clock);
+    let clock_advance = Arc::clone(&clock);
+    let mut received_deadline = None;
+
+    verify_relay_egress_with_clock(
+        start + Duration::from_secs(5),
+        start + Duration::from_secs(candidate_budget_secs),
+        Duration::from_secs(20),
+        move || *clock_read.lock().unwrap_or_else(|p| p.into_inner()),
         std::future::pending::<SidecarError>(),
-        async {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+        async move {
+            *clock_advance.lock().unwrap_or_else(|p| p.into_inner()) =
+                start + Duration::from_secs(4);
             true
         },
-        |_egress_deadline| async {
-            tokio::time::sleep(Duration::from_millis(180)).await;
-            Ok::<_, ProxyError>(())
+        |egress_deadline| {
+            received_deadline = Some(egress_deadline);
+            async { Ok::<_, ProxyError>(()) }
         },
     )
     .await
+    .expect("egress verification should succeed");
+    received_deadline
 }
 
 #[tokio::test]
-async fn delayed_listener_does_not_consume_egress_probe_timeout() {
+async fn egress_probe_clock_starts_after_listener_readiness() {
     let start = Instant::now();
 
-    let outcome = run_delayed_listener_probe(start, 350).await;
+    let received_deadline = observe_egress_deadline_after_4s_listener(start, 30).await;
 
-    assert!(outcome.is_ok());
-    assert!(start.elapsed() >= Duration::from_millis(210));
+    assert_eq!(received_deadline, Some(start + Duration::from_secs(24)));
 }
 
 #[tokio::test]
-async fn egress_probe_is_clamped_by_candidate_deadline() {
+async fn egress_probe_deadline_is_clamped_by_candidate_deadline() {
     let start = Instant::now();
 
-    let err = run_delayed_listener_probe(start, 150)
-        .await
-        .expect_err("probe exceeding candidate deadline must fail");
+    let received_deadline = observe_egress_deadline_after_4s_listener(start, 15).await;
 
-    assert_eq!(err.kind, IpcErrorKind::EgressUnreachable);
-    assert_eq!(err.code, "relay.deadline_exceeded");
-    assert!(start.elapsed() < Duration::from_millis(210));
+    assert_eq!(received_deadline, Some(start + Duration::from_secs(15)));
 }
 
 #[tokio::test]
-async fn hanging_prepare_binding_times_out_at_prepare_deadline_and_advances_to_second_candidate() {
-    type BindFuture = Pin<Box<dyn Future<Output = Result<(), ProxyError>> + Send>>;
+async fn relay_loss_during_listener_wait_aborts_before_probe() {
+    let start = Instant::now();
+    let verify_called = Arc::new(AtomicBool::new(false));
+    let verify_flag = Arc::clone(&verify_called);
+
+    let err = verify_relay_egress_with_clock(
+        start + Duration::from_secs(5),
+        start + Duration::from_secs(30),
+        Duration::from_secs(20),
+        Instant::now,
+        async { SidecarError::Expired },
+        std::future::pending::<bool>(),
+        move |_deadline| {
+            verify_flag.store(true, Ordering::SeqCst);
+            async { Ok::<_, ProxyError>(()) }
+        },
+    )
+    .await
+    .expect_err("relay loss during listener wait must abort verification");
+
+    assert_eq!(err.code, "relay.expired");
+    assert!(!verify_called.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn relay_loss_during_egress_probe_aborts_verification() {
+    let start = Instant::now();
+    let (loss_tx, loss_rx) = tokio::sync::oneshot::channel::<SidecarError>();
+
+    let err = verify_relay_egress_with_clock(
+        start + Duration::from_secs(5),
+        start + Duration::from_secs(30),
+        Duration::from_secs(20),
+        Instant::now,
+        async move { loss_rx.await.unwrap_or(SidecarError::Expired) },
+        async { true },
+        move |_deadline| {
+            let _ = loss_tx.send(SidecarError::Expired);
+            std::future::pending::<Result<(), ProxyError>>()
+        },
+    )
+    .await
+    .expect_err("relay loss during egress probe must abort verification");
+
+    assert_eq!(err.code, "relay.expired");
+}
+
+#[tokio::test]
+async fn prepare_stage_uses_prepare_deadline_for_binding_and_sidecar_and_advances_to_second_candidate(
+) {
+    type BindFuture =
+        Pin<Box<dyn Future<Output = Option<Result<&'static str, ProxyError>>> + Send>>;
 
     let start = Instant::now();
-    let global_deadline = start + Duration::from_secs(4);
+    let global_deadline = start + Duration::from_secs(75);
     let vk_timing = ProviderTimingPolicy {
-        connect_budget_secs: 2,
-        prepare_budget_ms: 80,
-        egress_probe_timeout_ms: 200,
+        connect_budget_secs: 35,
+        prepare_budget_ms: 40,
+        egress_probe_timeout_ms: 20_000,
         use_serial_bulk_probe: true,
     };
-    let mut scripted: VecDeque<BindFuture> = VecDeque::from([
-        Box::pin(std::future::pending::<Result<(), ProxyError>>()) as BindFuture,
-        Box::pin(async { Ok(()) }) as BindFuture,
+    let mut binding_futures: HashMap<&'static str, BindFuture> = HashMap::from([
+        (
+            "cand-1",
+            Box::pin(std::future::pending::<
+                Option<Result<&'static str, ProxyError>>,
+            >()) as BindFuture,
+        ),
+        (
+            "cand-2",
+            Box::pin(async { Some(Ok("cand-2-bound")) }) as BindFuture,
+        ),
     ]);
-    let mut attempts = 0usize;
+    let mut attempted_ids: Vec<&'static str> = Vec::new();
+    let mut observed_sidecar_deadline = None;
+    let mut observed_candidate_deadlines = None;
 
     let connected = tokio::time::timeout(
         Duration::from_secs(1),
         try_candidates_with_budgets(
-            &mut attempts,
-            vec![0u8, 1u8],
+            &mut (
+                &mut attempted_ids,
+                &mut observed_sidecar_deadline,
+                &mut observed_candidate_deadlines,
+            ),
+            vec!["cand-1", "cand-2"],
             global_deadline,
             |_| vk_timing,
-            |attempt_count, _candidate, deadlines| {
-                let bind_fut = scripted
-                    .pop_front()
-                    .expect("scripted prepare future for candidate");
+            |(attempted, sidecar_dl, cand_dl), candidate_id, deadlines| {
+                let bind_fut = binding_futures
+                    .remove(candidate_id)
+                    .expect("scripted binding future for candidate id");
                 Box::pin(async move {
-                    *attempt_count += 1;
-                    prepare_binding_with_deadline(deadlines.prepare_deadline, bind_fut)
-                        .await
-                        .map_or_else(CandidateOutcome::Failed, |()| CandidateOutcome::Connected)
+                    attempted.push(candidate_id);
+                    let mut captured_sidecar_deadline = None;
+                    let result =
+                        run_prepare_stage(deadlines, bind_fut, |bound, prepare_deadline| {
+                            captured_sidecar_deadline = Some(prepare_deadline);
+                            async move { (bound, Some(Ok::<_, SidecarError>("sidecar-ready"))) }
+                        })
+                        .await;
+                    match result {
+                        Ok((_bound, _sidecar)) => {
+                            **sidecar_dl = captured_sidecar_deadline;
+                            **cand_dl = Some(deadlines);
+                            CandidateOutcome::Connected
+                        }
+                        Err(PrepareStageError::Binding(error)) => CandidateOutcome::Failed(error),
+                        Err(PrepareStageError::Sidecar { .. })
+                        | Err(PrepareStageError::Cancelled(_)) => CandidateOutcome::Skip,
+                    }
                 })
             },
         ),
     )
     .await
-    .expect("candidate loop must not hang past prepare budget")
-    .expect("second candidate should connect after first prepare times out");
+    .expect("candidate loop must time out cand-1 at prepare_deadline, not candidate_deadline")
+    .expect("second candidate should connect after cand-1 prepare times out");
 
+    let cand2_deadlines = observed_candidate_deadlines.expect("cand-2 deadlines recorded");
     assert!(connected);
-    assert_eq!(attempts, 2);
-    assert!(start.elapsed() < Duration::from_millis(800));
+    assert_eq!(attempted_ids, vec!["cand-1", "cand-2"]);
+    assert_eq!(
+        observed_sidecar_deadline,
+        Some(cand2_deadlines.prepare_deadline)
+    );
+    assert!(cand2_deadlines.prepare_deadline < cand2_deadlines.candidate_deadline);
 }

@@ -4,11 +4,12 @@
 //! credential issuance and call teardown live in one place rather than being
 //! duplicated across platforms.
 
+use std::future::Future;
 use std::time::Duration;
 
 use proxy_core::relay::{
     BindingPreparer, BindingV1, BoxFuture, PreparedBinding, ProviderParameters, RelayProvider,
-    SessionResource, VkTurnParameters, VK_TURN_CREDENTIALS_WIRE_VERSION,
+    SessionResource, VkTurnCredentials, VkTurnParameters, VK_TURN_CREDENTIALS_WIRE_VERSION,
 };
 use proxy_core::{IpcErrorKind, ProxyError};
 use zeroize::Zeroizing;
@@ -16,8 +17,63 @@ use zeroize::Zeroizing;
 use crate::{ActiveVkCall, VkAuthError, VkCallsClient};
 
 /// Margin before TURN credential expiry at which we mint fresh credentials.
-const REFRESH_MARGIN_SECS: i64 = 120;
+pub const REFRESH_MARGIN_SECS: i64 = 120;
 const CALL_FINISH_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Returns `true` when `binding` is a `VkTurn` binding whose wire-2 TURN
+/// credentials are absent or within [`REFRESH_MARGIN_SECS`] of expiry at `now`.
+#[must_use]
+pub fn vk_turn_needs_upgrade(binding: &BindingV1, now: i64) -> bool {
+    if binding.provider != RelayProvider::VkTurn {
+        return false;
+    }
+    let ProviderParameters::VkTurn(ref params) = binding.parameters else {
+        return false;
+    };
+    let has_fresh_creds = binding.wire_version == VK_TURN_CREDENTIALS_WIRE_VERSION
+        && params
+            .turn_credentials
+            .as_ref()
+            .is_some_and(|creds| creds.expires_at > now.saturating_add(REFRESH_MARGIN_SECS));
+    !has_fresh_creds
+}
+
+/// Shared VK TURN binding upgrade decision used by Desktop, Android initial
+/// connect, and Android recovery.
+///
+/// Bypasses `load_token` and `issue` when `binding` is not `VkTurn` or already
+/// carries fresh wire-2 TURN credentials at `now`. Fails fast with
+/// [`VkAuthError::MissingToken`] when an upgrade is needed and no non-blank
+/// token is available.
+pub async fn prepare_vk_binding_with<LoadToken, IssueFn, IssueFut, R>(
+    binding: &BindingV1,
+    now: i64,
+    load_token: LoadToken,
+    issue: IssueFn,
+) -> Result<(BindingV1, Option<R>), ProxyError>
+where
+    LoadToken: FnOnce() -> Result<Option<Zeroizing<String>>, ProxyError>,
+    IssueFn: FnOnce(Zeroizing<String>) -> IssueFut,
+    IssueFut: Future<Output = Result<(VkTurnCredentials, R), ProxyError>>,
+{
+    if !vk_turn_needs_upgrade(binding, now) {
+        return Ok((binding.clone(), None));
+    }
+    let ProviderParameters::VkTurn(ref params) = binding.parameters else {
+        return Ok((binding.clone(), None));
+    };
+    let Some(token) = load_token()?.filter(|t| !t.trim().is_empty()) else {
+        return Err(map_vk_error(VkAuthError::MissingToken));
+    };
+    let (credentials, resource) = issue(token).await?;
+    let mut upgraded = binding.clone();
+    upgraded.wire_version = VK_TURN_CREDENTIALS_WIRE_VERSION;
+    upgraded.parameters = ProviderParameters::VkTurn(Box::new(VkTurnParameters {
+        turnable_client: params.turnable_client.clone(),
+        turn_credentials: Some(credentials),
+    }));
+    Ok((upgraded, Some(resource)))
+}
 
 /// Opaque [`SessionResource`] owning an active VK Calls conference room.
 pub struct VkCallResource {
@@ -66,6 +122,35 @@ impl VkTurnPreparer {
                 .map(|t| Zeroizing::new(t.to_owned())),
         }
     }
+
+    pub fn prepare_at<'a>(
+        &'a self,
+        binding: &'a BindingV1,
+        now: i64,
+    ) -> BoxFuture<'a, Result<PreparedBinding, ProxyError>> {
+        Box::pin(async move {
+            let (effective_binding, resource) = prepare_vk_binding_with(
+                binding,
+                now,
+                || Ok(self.access_token.clone()),
+                |token| async move {
+                    let client = VkCallsClient::new().map_err(map_vk_error)?;
+                    let (issued, active_call) = client
+                        .start_and_acquire_turn(token.as_str())
+                        .await
+                        .map_err(map_vk_error)?;
+                    let resource: Box<dyn SessionResource> =
+                        Box::new(VkCallResource::new(active_call));
+                    Ok((issued.to_relay_credentials(now), resource))
+                },
+            )
+            .await?;
+            Ok(PreparedBinding {
+                binding: effective_binding,
+                resource,
+            })
+        })
+    }
 }
 
 impl BindingPreparer for VkTurnPreparer {
@@ -77,56 +162,7 @@ impl BindingPreparer for VkTurnPreparer {
         &'a self,
         binding: &'a BindingV1,
     ) -> BoxFuture<'a, Result<PreparedBinding, ProxyError>> {
-        Box::pin(async move {
-            if binding.provider != RelayProvider::VkTurn {
-                return Ok(PreparedBinding {
-                    binding: binding.clone(),
-                    resource: None,
-                });
-            }
-            let ProviderParameters::VkTurn(ref params) = binding.parameters else {
-                return Ok(PreparedBinding {
-                    binding: binding.clone(),
-                    resource: None,
-                });
-            };
-            let now = chrono::Utc::now().timestamp();
-            let has_fresh_creds = binding.wire_version == VK_TURN_CREDENTIALS_WIRE_VERSION
-                && params.turn_credentials.as_ref().is_some_and(|creds| {
-                    creds.expires_at > now.saturating_add(REFRESH_MARGIN_SECS)
-                });
-            if has_fresh_creds {
-                return Ok(PreparedBinding {
-                    binding: binding.clone(),
-                    resource: None,
-                });
-            }
-            let Some(token) = self
-                .access_token
-                .as_deref()
-                .map(String::as_str)
-                .filter(|t| !t.trim().is_empty())
-            else {
-                return Err(map_vk_error(VkAuthError::MissingToken));
-            };
-
-            let client = VkCallsClient::new().map_err(map_vk_error)?;
-            let (issued, active_call) = client
-                .start_and_acquire_turn(token)
-                .await
-                .map_err(map_vk_error)?;
-
-            let mut upgraded = binding.clone();
-            upgraded.wire_version = VK_TURN_CREDENTIALS_WIRE_VERSION;
-            upgraded.parameters = ProviderParameters::VkTurn(Box::new(VkTurnParameters {
-                turnable_client: params.turnable_client.clone(),
-                turn_credentials: Some(issued.to_relay_credentials(now)),
-            }));
-            Ok(PreparedBinding {
-                binding: upgraded,
-                resource: Some(Box::new(VkCallResource::new(active_call))),
-            })
-        })
+        self.prepare_at(binding, chrono::Utc::now().timestamp())
     }
 }
 
@@ -163,17 +199,18 @@ mod tests {
     use proxy_core::IpcErrorKind;
     use zeroize::Zeroizing;
 
-    use super::VkTurnPreparer;
+    use super::{VkTurnPreparer, REFRESH_MARGIN_SECS};
+
+    const FIXED_NOW: i64 = 1_750_000_000;
 
     fn vk_turn_binding(
         wire_version: u32,
         turn_credentials: Option<VkTurnCredentials>,
     ) -> BindingV1 {
-        let now = chrono::Utc::now().timestamp();
         BindingV1 {
             binding_id: PublisherId::parse("vk-turn-test").expect("valid publisher id"),
             wire_version,
-            expires_at: now + 3_600,
+            expires_at: FIXED_NOW + 3_600,
             provider: RelayProvider::VkTurn,
             parameters: ProviderParameters::VkTurn(Box::new(VkTurnParameters {
                 turnable_client: TurnableRelayClientV087 {
@@ -272,37 +309,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_wire_v2_vk_turn_passes_through_without_token() {
-        let now = chrono::Utc::now().timestamp();
+    async fn credentials_one_second_above_refresh_cutoff_pass_through_without_token() {
         let binding = vk_turn_binding(
             VK_TURN_CREDENTIALS_WIRE_VERSION,
-            Some(sample_turn_credentials(now + 600)),
+            Some(sample_turn_credentials(FIXED_NOW + REFRESH_MARGIN_SECS + 1)),
         );
         let preparer = VkTurnPreparer::new(None);
 
         let prepared = preparer
-            .prepare(&binding)
+            .prepare_at(&binding, FIXED_NOW)
             .await
-            .expect("fresh wire-2 VK TURN credentials should pass through");
+            .expect("wire-2 credentials one second above refresh margin should pass through");
 
         assert_eq!(prepared.binding, binding);
         assert!(prepared.resource.is_none());
     }
 
     #[tokio::test]
-    async fn expiring_wire_v2_vk_turn_within_refresh_margin_without_token_fails_fast() {
-        let now = chrono::Utc::now().timestamp();
+    async fn credentials_at_exact_refresh_cutoff_without_token_fail_fast() {
         let binding = vk_turn_binding(
             VK_TURN_CREDENTIALS_WIRE_VERSION,
-            Some(sample_turn_credentials(now + 30)),
+            Some(sample_turn_credentials(FIXED_NOW + REFRESH_MARGIN_SECS)),
         );
         let preparer = VkTurnPreparer::new(None);
 
         let err = preparer
-            .prepare(&binding)
+            .prepare_at(&binding, FIXED_NOW)
             .await
             .err()
-            .expect("expiring wire-2 VK TURN without token must fail fast");
+            .expect("wire-2 credentials exactly at refresh margin must fail fast");
 
         assert_eq!(err.kind, IpcErrorKind::Unauthorized);
         assert_eq!(err.code, "vk_auth.not_connected");
@@ -310,15 +345,14 @@ mod tests {
 
     #[tokio::test]
     async fn expired_wire_v2_vk_turn_without_token_fails_fast_as_unauthorized() {
-        let now = chrono::Utc::now().timestamp();
         let binding = vk_turn_binding(
             VK_TURN_CREDENTIALS_WIRE_VERSION,
-            Some(sample_turn_credentials(now - 10)),
+            Some(sample_turn_credentials(FIXED_NOW - 10)),
         );
         let preparer = VkTurnPreparer::new(None);
 
         let err = preparer
-            .prepare(&binding)
+            .prepare_at(&binding, FIXED_NOW)
             .await
             .err()
             .expect("genuinely expired wire-2 VK TURN without token must fail fast");

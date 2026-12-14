@@ -564,7 +564,7 @@ pub async fn handle_get_transport_paths(
     allow_relay_fallback: Option<bool>,
 ) -> Vec<proxy_core::IpcResponse> {
     let allow = allow_relay_fallback.unwrap_or(false);
-    let relay_available = crate::actor::relay_executable_available();
+    let relay_available = crate::actor::relay_executable_available().await;
     let now_unix = Utc::now().timestamp();
     let snapshot = handle
         .with_state(move |state| build_snapshot(state, allow, relay_available, now_unix))
@@ -581,7 +581,7 @@ pub async fn handle_compare_transport_paths(
 ) -> Vec<proxy_core::IpcResponse> {
     let allow = allow_relay_fallback.unwrap_or(false);
     let listening = handle.status().engine.listening;
-    let relay_exe = crate::actor::desktop_relay_executable();
+    let relay_exe = crate::actor::desktop_relay_executable().await;
     let relay_available = relay_exe.is_some();
     let now_unix = Utc::now().timestamp();
     let mut plan = handle

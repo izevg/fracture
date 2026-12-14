@@ -156,35 +156,35 @@ impl<T, F: FnOnce(T)> Drop for AbandonGuard<T, F> {
     }
 }
 
-async fn acquire_with_cancellation_guard<R, C, E, Fut, OnErr, OnErrFut, OnDrop>(
+async fn acquire_with_cancellation_guard<R, C, E, Fut, OnAbandon>(
     resource: R,
     acquire: Fut,
-    on_err: OnErr,
-    on_drop: OnDrop,
+    on_abandon: OnAbandon,
 ) -> Result<(C, R), E>
 where
     Fut: std::future::Future<Output = Result<C, E>>,
-    OnErr: FnOnce(R) -> OnErrFut,
-    OnErrFut: std::future::Future<Output = ()>,
-    OnDrop: FnOnce(R),
+    OnAbandon: FnOnce(R),
 {
-    let guard = AbandonGuard::new(resource, on_drop);
-    match acquire.await {
-        Ok(credentials) => Ok((credentials, guard.disarm())),
-        Err(error) => {
-            let resource = guard.disarm();
-            on_err(resource).await;
-            Err(error)
-        }
+    let guard = AbandonGuard::new(resource, on_abandon);
+    let credentials = acquire.await?;
+    Ok((credentials, guard.disarm()))
+}
+
+fn spawn_bounded_cleanup<F>(timeout: Duration, cleanup: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(timeout, cleanup).await;
+        });
     }
 }
 
 fn spawn_finish_best_effort(client: VkCallsClient, call: ActiveVkCall) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _ = tokio::time::timeout(ABANDON_FINISH_TIMEOUT, call.finish(&client)).await;
-        });
-    }
+    spawn_bounded_cleanup(ABANDON_FINISH_TIMEOUT, async move {
+        call.finish(&client).await;
+    });
 }
 
 struct ApiSession {
@@ -232,8 +232,6 @@ impl VkCallsClient {
         self.verify_system_info(&creator).await?;
 
         let conversation_id = Uuid::new_v4().to_string();
-        self.start_conversation(&creator, &conversation_id).await?;
-
         let active_call = ActiveVkCall {
             api_url: creator.api_url.clone(),
             creator_session_key: creator.session_key.clone(),
@@ -245,6 +243,7 @@ impl VkCallsClient {
         acquire_with_cancellation_guard(
             active_call,
             async {
+                self.start_conversation(&creator, &conversation_id).await?;
                 let worker_device_id = Uuid::new_v4().to_string();
                 let worker_session = self.open_account_session(token, &worker_device_id).await?;
                 let params = self
@@ -252,7 +251,6 @@ impl VkCallsClient {
                     .await?;
                 parse_turn_credentials(&params)
             },
-            |call| async move { call.finish(self).await },
             move |call| spawn_finish_best_effort(cleanup_client, call),
         )
         .await
@@ -911,37 +909,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_after_room_creation_triggers_single_cleanup() {
+    async fn delayed_start_acknowledgement_cancelled_triggers_single_background_cleanup() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
         };
 
         let cleanups = Arc::new(AtomicUsize::new(0));
-        let drop_cleanups = Arc::clone(&cleanups);
-        let err_cleanups = Arc::clone(&cleanups);
+        let bg_cleanups = Arc::clone(&cleanups);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let outcome = tokio::time::timeout(
             Duration::from_millis(20),
             acquire_with_cancellation_guard(
-                "vk-room-1",
+                "vk-room-start-delayed",
                 std::future::pending::<Result<&str, VkAuthError>>(),
-                move |_room| async move {
-                    err_cleanups.fetch_add(1, Ordering::SeqCst);
-                },
                 move |_room| {
-                    drop_cleanups.fetch_add(1, Ordering::SeqCst);
-                    let _ = done_tx.send(());
+                    spawn_bounded_cleanup(ABANDON_FINISH_TIMEOUT, async move {
+                        bg_cleanups.fetch_add(1, Ordering::SeqCst);
+                        let _ = done_tx.send(());
+                    });
                 },
             ),
         )
         .await;
         done_rx
             .await
-            .expect("abandon cleanup must run when acquisition future is dropped");
+            .expect("background cleanup must run when start acknowledgement times out");
 
         assert!(outcome.is_err());
+        assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_failure_cleanup_completes_independently_after_caller_is_dropped() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let bg_cleanups = Arc::clone(&cleanups);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let outcome = acquire_with_cancellation_guard(
+            "vk-room-worker-failed",
+            async { Err::<&str, VkAuthError>(VkAuthError::Network) },
+            move |_room| {
+                spawn_bounded_cleanup(ABANDON_FINISH_TIMEOUT, async move {
+                    let _ = release_rx.await;
+                    bg_cleanups.fetch_add(1, Ordering::SeqCst);
+                    let _ = done_tx.send(());
+                });
+            },
+        )
+        .await;
+        let _ = release_tx.send(());
+        done_rx
+            .await
+            .expect("background cleanup must finish after caller exits");
+
+        assert!(matches!(outcome, Err(VkAuthError::Network)));
         assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     }
 
@@ -953,17 +982,15 @@ mod tests {
         };
 
         let cleanups = Arc::new(AtomicUsize::new(0));
-        let drop_cleanups = Arc::clone(&cleanups);
-        let err_cleanups = Arc::clone(&cleanups);
+        let bg_cleanups = Arc::clone(&cleanups);
 
         let (creds, room) = acquire_with_cancellation_guard(
             "vk-room-2",
             async { Ok::<_, VkAuthError>("issued-creds") },
-            move |_room| async move {
-                err_cleanups.fetch_add(1, Ordering::SeqCst);
-            },
             move |_room| {
-                drop_cleanups.fetch_add(1, Ordering::SeqCst);
+                spawn_bounded_cleanup(ABANDON_FINISH_TIMEOUT, async move {
+                    bg_cleanups.fetch_add(1, Ordering::SeqCst);
+                });
             },
         )
         .await
