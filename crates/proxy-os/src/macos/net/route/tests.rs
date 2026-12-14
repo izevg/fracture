@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::error::{CommandFailureKind, RouteErrorKind};
-use crate::macos::command::CommandRunner;
+use crate::macos::command::{CommandOutput, CommandRunner};
 use crate::route::{
     apply_tunnel_routes, load_tunnel_snapshot, restore_tunnel_snapshot_file, save_tunnel_snapshot,
     RouteStep, TunnelRouteSnapshot, TunnelSnapshotState, TUNNEL_SNAPSHOT_VERSION,
@@ -18,6 +18,7 @@ const DEFAULT_V4_EN9: &str =
     "   route to: default\ndestination: default\n       mask: default\n    gateway: 192.168.1.1\n  interface: en9\n";
 const DEFAULT_V6_SCOPED: &str =
     "   route to: default\ndestination: default\n       mask: default\n    gateway: fe80::1%en0\n  interface: en0\n";
+const NOT_IN_TABLE_STDERR: &str = "route: writing to routing socket: not in table\n";
 
 const NETSTAT_V4_TUN_FIRST: &str = "\
 Routing tables
@@ -52,61 +53,30 @@ const ROUTE_HOST_203_CONFLICT: &str =
 const ROUTE_BYPASS_10_EN0: &str =
     "destination: 10.0.0.0\n       mask: 255.0.0.0\n    gateway: 192.168.1.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC>\n";
 const ROUTE_V4_LOWER_UTUN10: &str =
-    "destination: 0.0.0.0\n       mask: 128.0.0.0\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    "destination: 0.0.0.0\n       mask: 128.0.0.0\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
 const ROUTE_V4_UPPER_UTUN10: &str =
-    "destination: 128.0.0.0\n       mask: 128.0.0.0\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    "destination: 128.0.0.0\n       mask: 128.0.0.0\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
 const ROUTE_V6_LOWER_UTUN10: &str =
-    "destination: ::\n       mask: 8000::\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    "destination: ::\n       mask: 8000::\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
 const ROUTE_V6_UPPER_UTUN10: &str =
-    "destination: 8000::\n       mask: 8000::\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
+    "destination: 8000::\n       mask: 8000::\n    gateway: link#18\n  interface: utun10\n      flags: <UP,DONE,STATIC>\n";
 const ROUTE_V6_LOWER_REJECT: &str =
     "destination: ::\n       mask: 8000::\n    gateway: ::1\n  interface: lo0\n      flags: <UP,GATEWAY,REJECT,DONE,STATIC>\n";
 const ROUTE_V6_UPPER_REJECT: &str =
     "destination: 8000::\n       mask: 8000::\n    gateway: ::1\n  interface: lo0\n      flags: <UP,GATEWAY,REJECT,DONE,STATIC>\n";
 
-struct MockRunner {
-    calls: Mutex<Vec<OsCommand>>,
-    responses: Mutex<VecDeque<Result<String, OsProxyError>>>,
-}
+type ScriptStep = (OsCommand, Result<CommandOutput, OsProxyError>);
 
-impl MockRunner {
-    fn new(responses: Vec<Result<String, OsProxyError>>) -> Arc<Self> {
-        Arc::new(Self {
-            calls: Mutex::new(Vec::new()),
-            responses: Mutex::new(responses.into()),
-        })
-    }
-
-    fn calls(&self) -> Vec<OsCommand> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl CommandRunner for MockRunner {
-    fn run(&self, program: &str, args: &[&str]) -> Result<String, OsProxyError> {
-        let command = OsCommand::new(program, args.iter().copied());
-        self.calls.lock().unwrap().push(command.clone());
-        self.responses
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| {
-                Err(OsProxyError::OperationFailed(format!(
-                    "unexpected command after mock script exhausted: {command:?}"
-                )))
-            })
-    }
-}
-
-/// Strict ordered command-keyed fixture runner: every command must match the next
-/// expected `(OsCommand, Result)` pair, and unexpected or extra commands fail.
+/// Strict ordered command-keyed fixture runner with zero branching: every command must
+/// match the next expected `(OsCommand, Result)` pair, and mismatch or exhaustion panics
+/// distinctively instead of returning an ordinary `OsProxyError`.
 struct ScriptedRunner {
     calls: Mutex<Vec<OsCommand>>,
-    steps: Mutex<VecDeque<(OsCommand, Result<String, OsProxyError>)>>,
+    steps: Mutex<VecDeque<ScriptStep>>,
 }
 
 impl ScriptedRunner {
-    fn new(steps: Vec<(OsCommand, Result<String, OsProxyError>)>) -> Arc<Self> {
+    fn new(steps: Vec<ScriptStep>) -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
             steps: Mutex::new(steps.into()),
@@ -124,39 +94,44 @@ impl ScriptedRunner {
 
 impl CommandRunner for ScriptedRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, OsProxyError> {
+        self.run_with_stderr(program, args)
+            .map(|output| output.stdout)
+    }
+
+    fn run_with_stderr(&self, program: &str, args: &[&str]) -> Result<CommandOutput, OsProxyError> {
         let actual = OsCommand::new(program, args.iter().copied());
         self.calls.lock().unwrap().push(actual.clone());
-        let Some((expected, response)) = self.steps.lock().unwrap().pop_front() else {
-            return Err(OsProxyError::OperationFailed(format!(
-                "unexpected extra command: {actual:?}"
-            )));
-        };
-        if actual != expected {
-            return Err(OsProxyError::OperationFailed(format!(
-                "unexpected command: expected {expected:?}, got {actual:?}"
-            )));
-        }
+        let (expected, response) = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| panic!("unexpected extra command: {actual:?}"));
+        assert_eq!(actual, expected, "unexpected command");
         response
     }
 }
 
-fn ok_step(
-    program: &str,
-    args: &[&str],
-    output: &str,
-) -> (OsCommand, Result<String, OsProxyError>) {
+fn ok_step(program: &str, args: &[&str], stdout: &str) -> ScriptStep {
+    ok_streams(program, args, stdout, "")
+}
+
+fn ok_streams(program: &str, args: &[&str], stdout: &str, stderr: &str) -> ScriptStep {
     (
         OsCommand::new(program, args.iter().copied()),
-        Ok(output.into()),
+        Ok(CommandOutput {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }),
     )
 }
 
-fn err_step(
-    program: &str,
-    args: &[&str],
-    error: OsProxyError,
-) -> (OsCommand, Result<String, OsProxyError>) {
+fn err_step(program: &str, args: &[&str], error: OsProxyError) -> ScriptStep {
     (OsCommand::new(program, args.iter().copied()), Err(error))
+}
+
+fn step_commands(steps: &[ScriptStep]) -> Vec<OsCommand> {
+    steps.iter().map(|(cmd, _)| cmd.clone()).collect()
 }
 
 fn route_exit_err(stderr: &str) -> OsProxyError {
@@ -236,33 +211,57 @@ fn snapshot_with_single_route(entry: RouteEntry) -> TunnelRouteSnapshot {
     }
 }
 
-type ScriptStep = (OsCommand, Result<String, OsProxyError>);
+/// Real macOS `/sbin/route -n get -net <split>` exits 0 with empty stdout and
+/// `"route: writing to routing socket: not in table\n"` on stderr when absent.
+fn absent_split_get(args: &[&str]) -> ScriptStep {
+    ok_streams(ROUTE, args, "", NOT_IN_TABLE_STDERR)
+}
 
-fn route_add_triplet(get_args: &[&str], add_args: &[&str], installed: &str) -> [ScriptStep; 3] {
+fn route_add_triplet(
+    preflight: ScriptStep,
+    add_args: &[&str],
+    get_args: &[&str],
+    installed: &str,
+) -> [ScriptStep; 3] {
     [
-        ok_step(ROUTE, get_args, DEFAULT_V4),
+        preflight,
         ok_step(ROUTE, add_args, ""),
         ok_step(ROUTE, get_args, installed),
     ]
 }
 
-fn route_delete_pair(del_args: &[&str], get_args: &[&str]) -> [ScriptStep; 2] {
-    [
-        ok_step(ROUTE, del_args, ""),
-        ok_step(ROUTE, get_args, DEFAULT_V4),
-    ]
+fn route_delete_pair(del_args: &[&str], post_get: ScriptStep) -> [ScriptStep; 2] {
+    [ok_step(ROUTE, del_args, ""), post_get]
+}
+
+fn host_add_steps(host_fixture: &str) -> [ScriptStep; 3] {
+    route_add_triplet(
+        ok_step(ROUTE, &["-n", "get", "-host", "203.0.113.5"], DEFAULT_V4),
+        &["-n", "add", "-host", "203.0.113.5", "192.168.1.1"],
+        &["-n", "get", "-host", "203.0.113.5"],
+        host_fixture,
+    )
+}
+
+fn host_delete_steps() -> [ScriptStep; 2] {
+    route_delete_pair(
+        &["-n", "delete", "-host", "203.0.113.5"],
+        ok_step(ROUTE, &["-n", "get", "-host", "203.0.113.5"], DEFAULT_V4),
+    )
 }
 
 fn v4_split_apply_steps() -> Vec<ScriptStep> {
     let mut steps = Vec::with_capacity(6);
     steps.extend(route_add_triplet(
-        &["-n", "get", "-net", "0.0.0.0/1"],
+        absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"]),
         &["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun10"],
+        &["-n", "get", "-net", "0.0.0.0/1"],
         ROUTE_V4_LOWER_UTUN10,
     ));
     steps.extend(route_add_triplet(
-        &["-n", "get", "-net", "128.0.0.0/1"],
+        absent_split_get(&["-n", "get", "-net", "128.0.0.0/1"]),
         &["-n", "add", "-net", "128.0.0.0/1", "-interface", "utun10"],
+        &["-n", "get", "-net", "128.0.0.0/1"],
         ROUTE_V4_UPPER_UTUN10,
     ));
     steps
@@ -276,13 +275,15 @@ fn v6_split_apply_steps(
 ) -> Vec<ScriptStep> {
     let mut steps = Vec::with_capacity(6);
     steps.extend(route_add_triplet(
-        &["-n", "get", "-inet6", "-net", "::/1"],
+        absent_split_get(&["-n", "get", "-inet6", "-net", "::/1"]),
         lower_add,
+        &["-n", "get", "-inet6", "-net", "::/1"],
         lower_get,
     ));
     steps.extend(route_add_triplet(
-        &["-n", "get", "-inet6", "-net", "8000::/1"],
+        absent_split_get(&["-n", "get", "-inet6", "-net", "8000::/1"]),
         upper_add,
+        &["-n", "get", "-inet6", "-net", "8000::/1"],
         upper_get,
     ));
     steps
@@ -292,44 +293,30 @@ fn split_restore_steps() -> Vec<ScriptStep> {
     let mut steps = Vec::with_capacity(8);
     steps.extend(route_delete_pair(
         &["-n", "delete", "-inet6", "-net", "8000::/1"],
-        &["-n", "get", "-inet6", "-net", "8000::/1"],
+        absent_split_get(&["-n", "get", "-inet6", "-net", "8000::/1"]),
     ));
     steps.extend(route_delete_pair(
         &["-n", "delete", "-inet6", "-net", "::/1"],
-        &["-n", "get", "-inet6", "-net", "::/1"],
+        absent_split_get(&["-n", "get", "-inet6", "-net", "::/1"]),
     ));
     steps.extend(route_delete_pair(
         &["-n", "delete", "-net", "128.0.0.0/1"],
-        &["-n", "get", "-net", "128.0.0.0/1"],
+        absent_split_get(&["-n", "get", "-net", "128.0.0.0/1"]),
     ));
     steps.extend(route_delete_pair(
         &["-n", "delete", "-net", "0.0.0.0/1"],
-        &["-n", "get", "-net", "0.0.0.0/1"],
+        absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"]),
     ));
     steps
-}
-
-fn host_add_steps(host_fixture: &str) -> [ScriptStep; 3] {
-    route_add_triplet(
-        &["-n", "get", "-host", "203.0.113.5"],
-        &["-n", "add", "-host", "203.0.113.5", "192.168.1.1"],
-        host_fixture,
-    )
-}
-
-fn host_delete_steps() -> [ScriptStep; 2] {
-    route_delete_pair(
-        &["-n", "delete", "-host", "203.0.113.5"],
-        &["-n", "get", "-host", "203.0.113.5"],
-    )
 }
 
 fn full_plan_apply_route_steps(host_fixture: &str) -> Vec<ScriptStep> {
     let mut steps = Vec::with_capacity(18);
     steps.extend(host_add_steps(host_fixture));
     steps.extend(route_add_triplet(
-        &["-n", "get", "-net", "10.0.0.0/8"],
+        ok_step(ROUTE, &["-n", "get", "-net", "10.0.0.0/8"], DEFAULT_V4),
         &["-n", "add", "-net", "10.0.0.0/8", "192.168.1.1"],
+        &["-n", "get", "-net", "10.0.0.0/8"],
         ROUTE_BYPASS_10_EN0,
     ));
     steps.extend(v4_split_apply_steps());
@@ -362,7 +349,7 @@ fn full_plan_restore_route_steps() -> Vec<ScriptStep> {
     let mut steps = split_restore_steps();
     steps.extend(route_delete_pair(
         &["-n", "delete", "-net", "10.0.0.0/8"],
-        &["-n", "get", "-net", "10.0.0.0/8"],
+        ok_step(ROUTE, &["-n", "get", "-net", "10.0.0.0/8"], DEFAULT_V4),
     ));
     steps.extend(host_delete_steps());
     steps
@@ -385,6 +372,19 @@ fn minimal_v4_restore_route_steps() -> Vec<ScriptStep> {
     let mut steps = split_restore_steps();
     steps.extend(host_delete_steps());
     steps
+}
+
+#[test]
+fn real_command_runner_preserves_stdout_and_stderr_on_exit_zero() {
+    let output = RealCommandRunner
+        .run_with_stderr(
+            "/bin/sh",
+            &["-c", "printf 'out-line'; printf 'err-line' >&2"],
+        )
+        .unwrap();
+
+    assert_eq!(output.stdout, "out-line");
+    assert_eq!(output.stderr, "err-line");
 }
 
 #[test]
@@ -467,6 +467,17 @@ fn route_get_exact_matches_same_prefix() {
 }
 
 #[test]
+fn route_get_exact_accepts_link_layer_gateway_for_interface_only_route() {
+    let found = parse_route_get_exact(ROUTE_V4_LOWER_UTUN10, "0.0.0.0/1".parse().unwrap())
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(found.gateway, None);
+    assert_eq!(found.interface.as_deref(), Some("utun10"));
+    assert!(!found.blackhole);
+}
+
+#[test]
 fn route_get_exact_returns_none_for_covering_default() {
     let default =
         "destination: default\n       mask: default\n    gateway: 10.0.0.1\n  interface: en0\n";
@@ -536,14 +547,47 @@ fn route_get_exact_returns_parse_error_for_non_contiguous_mask() {
 }
 
 #[test]
-fn route_get_exact_returns_none_for_explicit_not_in_table_output() {
-    let result = parse_route_get_exact(
-        "route: writing to routing socket: not in table\n",
+fn route_get_exact_returns_parse_error_for_wrong_family_mask() {
+    let error = parse_route_get_exact(
+        "destination: 10.0.0.0\n       mask: ffff::\n  interface: en0\n",
+        "10.0.0.0/8".parse().unwrap(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.route_error_kind(), Some(RouteErrorKind::Parse));
+}
+
+#[test]
+fn route_get_exact_returns_parse_error_for_malformed_gateway() {
+    let error = parse_route_get_exact(
+        "destination: 203.0.113.5\n    gateway: bogus-gw\n  interface: en0\n",
         "203.0.113.5/32".parse().unwrap(),
     )
-    .unwrap();
+    .unwrap_err();
 
-    assert_eq!(result, None);
+    assert_eq!(error.route_error_kind(), Some(RouteErrorKind::Parse));
+}
+
+#[test]
+fn route_get_exact_returns_parse_error_for_truncated_identity() {
+    let error = parse_route_get_exact(
+        "destination: 203.0.113.5\n",
+        "203.0.113.5/32".parse().unwrap(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.route_error_kind(), Some(RouteErrorKind::Parse));
+}
+
+#[test]
+fn route_get_exact_streams_accepts_empty_stdout_with_not_in_table_stderr() {
+    let v4 = parse_route_get_exact_streams("", NOT_IN_TABLE_STDERR, "0.0.0.0/1".parse().unwrap())
+        .unwrap();
+    let v6 =
+        parse_route_get_exact_streams("", NOT_IN_TABLE_STDERR, "::/1".parse().unwrap()).unwrap();
+
+    assert_eq!(v4, None);
+    assert_eq!(v6, None);
 }
 
 #[test]
@@ -588,7 +632,9 @@ fn apply_argv_golden() {
 }
 
 #[test]
-fn apply_and_restore_ipv4_and_ipv6_split_routes_with_scripted_runner() {
+fn apply_and_file_restore_handle_two_stream_not_in_table_for_ipv4_and_ipv6() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
     let mut steps = vec![
         ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
         err_step(
@@ -619,14 +665,16 @@ fn apply_and_restore_ipv4_and_ipv6_split_routes_with_scripted_runner() {
         &["-setdnsservers", "Wi-Fi", "Empty"],
         "",
     ));
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
-    let snap = adapter.apply(&sample_plan()).unwrap();
-    let restore = adapter.restore(&snap);
+    let snap = apply_tunnel_routes(&adapter, &sample_plan(), &path).unwrap();
+    let restore = restore_tunnel_snapshot_file(&adapter, &path);
 
     assert!(restore.is_ok(), "{restore:?}");
+    assert!(!path.exists());
     assert_eq!(snap.physical.interface, "en0");
     assert_eq!(
         snap.dns,
@@ -637,6 +685,7 @@ fn apply_and_restore_ipv4_and_ipv6_split_routes_with_scripted_runner() {
             }],
         }
     );
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
@@ -652,6 +701,7 @@ fn apply_and_restore_ipv4_only_with_ipv6_reject_routes() {
     ];
     steps.extend(minimal_v4_apply_route_steps(ROUTE_HOST_203_EN0));
     steps.extend(minimal_v4_restore_route_steps());
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -664,13 +714,13 @@ fn apply_and_restore_ipv4_only_with_ipv6_reject_routes() {
     assert_eq!(snap.added_routes.len(), 5);
     assert!(snap.added_routes[3].blackhole);
     assert!(snap.added_routes[4].blackhole);
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
 fn apply_twice_marks_existing_routes_preexisting_and_restores_cleanly() {
     let mut steps = vec![
-        // First apply
         ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
         err_step(
             ROUTE,
@@ -694,7 +744,6 @@ fn apply_twice_marks_existing_routes_preexisting_and_restores_cleanly() {
         &["-setdnsservers", "Wi-Fi", "1.1.1.1", "8.8.8.8"],
         "",
     ));
-    // Second apply sees all routes already installed
     steps.extend(vec![
         ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
         err_step(
@@ -748,7 +797,6 @@ fn apply_twice_marks_existing_routes_preexisting_and_restores_cleanly() {
             "",
         ),
     ]);
-    // Restore first snapshot deletes all owned routes and resets DNS to Empty
     steps.extend(full_plan_restore_route_steps());
     steps.push(ok_step(
         NETWORKSETUP,
@@ -778,7 +826,7 @@ fn apply_twice_marks_existing_routes_preexisting_and_restores_cleanly() {
 
 #[test]
 fn restore_empty_snapshot_is_noop() {
-    let runner = MockRunner::new(vec![]);
+    let runner = ScriptedRunner::new(vec![]);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     adapter
         .restore(&TunnelRouteSnapshot {
@@ -796,30 +844,58 @@ fn restore_empty_snapshot_is_noop() {
 
 #[test]
 fn restore_dns_continues_past_failure_and_skips_gone_service() {
-    let runner = MockRunner::new(vec![
-        Err(OsProxyError::OperationFailed("boom".into())),
-        Ok("Gone is not a recognized network service.".into()),
-        Ok(String::new()),
-    ]);
+    let steps = vec![
+        err_step(
+            NETWORKSETUP,
+            &["-setdnsservers", "A", "Empty"],
+            OsProxyError::OperationFailed("boom".into()),
+        ),
+        ok_step(
+            NETWORKSETUP,
+            &["-setdnsservers", "Gone", "Empty"],
+            "Gone is not a recognized network service.",
+        ),
+        ok_step(NETWORKSETUP, &["-setdnsservers", "B", "Empty"], ""),
+    ];
+    let expected_calls = step_commands(&steps);
+    let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let svc = |name: &str| MacosDnsServiceSnapshot {
         name: name.into(),
         servers: vec![],
     };
+
     let result = adapter.restore_dns(&DnsSnapshot::Macos {
         services: vec![svc("A"), svc("Gone"), svc("B")],
     });
-    assert!(result.is_err());
-    assert_eq!(runner.calls().len(), 3, "every service attempted");
+
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("boom"), "{error}");
+    assert_eq!(runner.calls(), expected_calls);
+    assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
 fn capture_skips_gone_service_and_apply_touches_only_captured() {
-    let runner = MockRunner::new(vec![
-        Ok("Ghost is not a recognized network service.".into()),
-        Ok("There aren't any DNS Servers set on Wi-Fi.\n".into()),
-        Ok(String::new()),
-    ]);
+    let steps = vec![
+        ok_step(
+            NETWORKSETUP,
+            &["-getdnsservers", "Ghost"],
+            "Ghost is not a recognized network service.",
+        ),
+        ok_step(
+            NETWORKSETUP,
+            &["-getdnsservers", "Wi-Fi"],
+            "There aren't any DNS Servers set on Wi-Fi.\n",
+        ),
+        ok_step(
+            NETWORKSETUP,
+            &["-setdnsservers", "Wi-Fi", "1.1.1.1", "8.8.8.8"],
+            "",
+        ),
+    ];
+    let expected_calls = step_commands(&steps);
+    let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let mut plan = sample_plan();
     plan.managed_services = vec!["Ghost".into(), "Wi-Fi".into()];
@@ -837,22 +913,13 @@ fn capture_skips_gone_service_and_apply_touches_only_captured() {
             }],
         }
     );
-    assert_eq!(
-        runner.calls(),
-        vec![
-            OsCommand::new(NETWORKSETUP, ["-getdnsservers", "Ghost"]),
-            OsCommand::new(NETWORKSETUP, ["-getdnsservers", "Wi-Fi"]),
-            OsCommand::new(
-                NETWORKSETUP,
-                ["-setdnsservers", "Wi-Fi", "1.1.1.1", "8.8.8.8"]
-            ),
-        ]
-    );
+    assert_eq!(runner.calls(), expected_calls);
+    assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
 fn capture_is_empty_without_dns_servers() {
-    let runner = MockRunner::new(vec![]);
+    let runner = ScriptedRunner::new(vec![]);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let mut plan = sample_plan();
     plan.managed_services = vec!["Wi-Fi".into()];
@@ -863,18 +930,25 @@ fn capture_is_empty_without_dns_servers() {
 
 #[test]
 fn capture_is_empty_when_all_services_gone() {
-    let runner = MockRunner::new(vec![
-        Ok("Ghost is not a recognized network service.".into()),
-        Ok("Phantom is not a recognized network service.".into()),
+    let runner = ScriptedRunner::new(vec![
+        ok_step(
+            NETWORKSETUP,
+            &["-getdnsservers", "Ghost"],
+            "Ghost is not a recognized network service.",
+        ),
+        ok_step(
+            NETWORKSETUP,
+            &["-getdnsservers", "Phantom"],
+            "Phantom is not a recognized network service.",
+        ),
     ]);
-    let adapter = MacOsTunnelRouteAdapter::with_runner(runner);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let mut plan = sample_plan();
     plan.managed_services = vec!["Ghost".into(), "Phantom".into()];
     assert_eq!(adapter.capture_dns(&plan).unwrap(), DnsSnapshot::Empty);
+    assert_eq!(runner.remaining(), 0);
 }
 
-/// Canon proxy-no-net window C: IPsec VPN unscoped default, en0 interface-scoped,
-/// bridge100 a scoped reject route of a VM bridge.
 const NETSTAT_V4_IPSEC_BRIDGE: &str = "\
 Routing tables
 
@@ -904,46 +978,77 @@ fn physical_default_falls_back_to_en0_without_vpn() {
 
 #[test]
 fn ipv6_default_uses_the_selected_uplinks_scoped_gateway() {
-    let runner = MockRunner::new(vec![
-        Ok(DEFAULT_V4.into()),
-        Ok("gateway: fe80::8%utun8\ninterface: utun8\n".into()),
-        Ok("default fe80::8%utun8 UGScg utun8\ndefault fe80::1%en0 UGScIg en0\n".into()),
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "default"],
+            "gateway: fe80::8%utun8\ninterface: utun8\n",
+        ),
+        ok_step(
+            NETSTAT,
+            &["-rn", "-f", "inet6"],
+            "default fe80::8%utun8 UGScg utun8\ndefault fe80::1%en0 UGScIg en0\n",
+        ),
     ]);
-    let adapter = MacOsTunnelRouteAdapter::with_runner(runner);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
     let physical = adapter.physical_default(Some("utun10")).unwrap();
 
     assert_eq!(physical.interface, "en0");
     assert_eq!(physical.gateway_v6, Some("fe80::1".parse().unwrap()));
+    assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
 fn ipv6_default_on_another_interface_leaves_the_selected_vpn_gateway_empty() {
-    let runner = MockRunner::new(vec![
-        Ok("destination: default\ninterface: ipsec0\n".into()),
-        Ok("gateway: fe80::8%utun8\ninterface: utun8\n".into()),
-        Ok("default fe80::8%utun8 UGScg utun8\ndefault fe80::1%en0 UGScIg en0\n".into()),
+    let runner = ScriptedRunner::new(vec![
+        ok_step(
+            ROUTE,
+            &["-n", "get", "default"],
+            "destination: default\ninterface: ipsec0\n",
+        ),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "default"],
+            "gateway: fe80::8%utun8\ninterface: utun8\n",
+        ),
+        ok_step(
+            NETSTAT,
+            &["-rn", "-f", "inet6"],
+            "default fe80::8%utun8 UGScg utun8\ndefault fe80::1%en0 UGScIg en0\n",
+        ),
     ]);
-    let adapter = MacOsTunnelRouteAdapter::with_runner(runner);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
     let physical = adapter.physical_default(Some("utun10")).unwrap();
 
     assert_eq!(physical.interface, "ipsec0");
     assert_eq!(physical.gateway_v6, None);
+    assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
 fn ipv6_default_on_the_selected_vpn_is_preserved() {
-    let runner = MockRunner::new(vec![
-        Ok("destination: default\ninterface: ipsec0\n".into()),
-        Ok("gateway: fe80::1%ipsec0\ninterface: ipsec0\n".into()),
+    let runner = ScriptedRunner::new(vec![
+        ok_step(
+            ROUTE,
+            &["-n", "get", "default"],
+            "destination: default\ninterface: ipsec0\n",
+        ),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "default"],
+            "gateway: fe80::1%ipsec0\ninterface: ipsec0\n",
+        ),
     ]);
-    let adapter = MacOsTunnelRouteAdapter::with_runner(runner);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
     let physical = adapter.physical_default(Some("utun10")).unwrap();
 
     assert_eq!(physical.interface, "ipsec0");
     assert_eq!(physical.gateway_v6, Some("fe80::1".parse().unwrap()));
+    assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
@@ -959,14 +1064,16 @@ fn non_physical_families_are_rejected_even_without_flags() {
 
 #[test]
 fn add_route_fails_when_exit_zero_leaves_route_absent() {
-    let runner = ScriptedRunner::new(vec![
+    let steps = vec![
         ok_step(
             ROUTE,
             &["-n", "add", "-host", "203.0.113.5", "192.168.1.1"],
             "",
         ),
         ok_step(ROUTE, &["-n", "get", "-host", "203.0.113.5"], DEFAULT_V4),
-    ]);
+    ];
+    let expected_calls = step_commands(&steps);
+    let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
     let error = adapter.add_route(&sample_host_entry()).unwrap_err();
@@ -978,12 +1085,13 @@ fn add_route_fails_when_exit_zero_leaves_route_absent() {
             ..
         }
     ));
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
 fn add_route_fails_when_exit_zero_finds_conflicting_route() {
-    let runner = ScriptedRunner::new(vec![
+    let steps = vec![
         ok_step(
             ROUTE,
             &["-n", "add", "-host", "203.0.113.5", "192.168.1.1"],
@@ -994,7 +1102,9 @@ fn add_route_fails_when_exit_zero_finds_conflicting_route() {
             &["-n", "get", "-host", "203.0.113.5"],
             ROUTE_HOST_203_CONFLICT,
         ),
-    ]);
+    ];
+    let expected_calls = step_commands(&steps);
+    let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
     let error = adapter.add_route(&sample_host_entry()).unwrap_err();
@@ -1007,6 +1117,7 @@ fn add_route_fails_when_exit_zero_finds_conflicting_route() {
         }
     ));
     assert!(error.to_string().contains("10.9.9.1"), "{error}");
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
@@ -1033,7 +1144,7 @@ fn add_route_succeeds_when_exit_zero_is_confirmed_by_query() {
 }
 
 #[test]
-fn apply_and_restore_treats_exit_zero_file_exists_race_as_unowned_preexisting() {
+fn apply_and_restore_treats_exit_zero_stderr_file_exists_race_as_unowned_preexisting() {
     let mut steps = vec![
         ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
         err_step(
@@ -1041,90 +1152,30 @@ fn apply_and_restore_treats_exit_zero_file_exists_race_as_unowned_preexisting() 
             &["-n", "get", "-inet6", "default"],
             no_v6_default_err(),
         ),
-        // Preflight sees no route; another process installs it before our add;
-        // macOS `route add` exits 0 with visible "File exists" output.
         ok_step(ROUTE, &["-n", "get", "-host", "203.0.113.5"], DEFAULT_V4),
-        ok_step(
+        ok_streams(
             ROUTE,
             &["-n", "add", "-host", "203.0.113.5", "192.168.1.1"],
+            "",
             "route: writing to routing socket: File exists\n",
         ),
+        // Single confirmation query in confirm_preexisting_entry.
         ok_step(
             ROUTE,
             &["-n", "get", "-host", "203.0.113.5"],
             ROUTE_HOST_203_EN0,
-        ),
-        // apply_entry confirms the preexisting route once more.
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-host", "203.0.113.5"],
-            ROUTE_HOST_203_EN0,
-        ),
-        // Remaining split routes are installed normally.
-        ok_step(ROUTE, &["-n", "get", "-net", "0.0.0.0/1"], DEFAULT_V4),
-        ok_step(
-            ROUTE,
-            &["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun10"],
-            "",
-        ),
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-net", "0.0.0.0/1"],
-            ROUTE_V4_LOWER_UTUN10,
-        ),
-        ok_step(ROUTE, &["-n", "get", "-net", "128.0.0.0/1"], DEFAULT_V4),
-        ok_step(
-            ROUTE,
-            &["-n", "add", "-net", "128.0.0.0/1", "-interface", "utun10"],
-            "",
-        ),
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-net", "128.0.0.0/1"],
-            ROUTE_V4_UPPER_UTUN10,
-        ),
-        ok_step(ROUTE, &["-n", "get", "-inet6", "-net", "::/1"], DEFAULT_V4),
-        ok_step(
-            ROUTE,
-            &["-n", "add", "-inet6", "-net", "::/1", "::1", "-reject"],
-            "",
-        ),
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-inet6", "-net", "::/1"],
-            ROUTE_V6_LOWER_REJECT,
-        ),
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-inet6", "-net", "8000::/1"],
-            DEFAULT_V4,
-        ),
-        ok_step(
-            ROUTE,
-            &["-n", "add", "-inet6", "-net", "8000::/1", "::1", "-reject"],
-            "",
-        ),
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-inet6", "-net", "8000::/1"],
-            ROUTE_V6_UPPER_REJECT,
         ),
     ];
-    // Restore deletes the four owned split routes and MUST NOT delete 203.0.113.5.
-    steps.extend(vec![
-        ok_step(ROUTE, &["-n", "delete", "-inet6", "-net", "8000::/1"], ""),
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-inet6", "-net", "8000::/1"],
-            DEFAULT_V4,
-        ),
-        ok_step(ROUTE, &["-n", "delete", "-inet6", "-net", "::/1"], ""),
-        ok_step(ROUTE, &["-n", "get", "-inet6", "-net", "::/1"], DEFAULT_V4),
-        ok_step(ROUTE, &["-n", "delete", "-net", "128.0.0.0/1"], ""),
-        ok_step(ROUTE, &["-n", "get", "-net", "128.0.0.0/1"], DEFAULT_V4),
-        ok_step(ROUTE, &["-n", "delete", "-net", "0.0.0.0/1"], ""),
-        ok_step(ROUTE, &["-n", "get", "-net", "0.0.0.0/1"], DEFAULT_V4),
-    ]);
+    steps.extend(v4_split_apply_steps());
+    steps.extend(v6_split_apply_steps(
+        &["-n", "add", "-inet6", "-net", "::/1", "::1", "-reject"],
+        ROUTE_V6_LOWER_REJECT,
+        &["-n", "add", "-inet6", "-net", "8000::/1", "::1", "-reject"],
+        ROUTE_V6_UPPER_REJECT,
+    ));
+    // Restore deletes only the four owned split routes; 203.0.113.5 is NOT deleted.
+    steps.extend(split_restore_steps());
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1135,49 +1186,42 @@ fn apply_and_restore_treats_exit_zero_file_exists_race_as_unowned_preexisting() 
 
     assert!(restore.is_ok(), "{restore:?}");
     assert!(snap.added_routes[0].preexisting);
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
-fn apply_fails_on_nonzero_eexist_when_route_is_absent_without_deleting() {
-    let steps = vec![
+fn apply_eexist_with_absent_confirmation_unwinds_owned_routes_without_touching_competitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let mut steps = vec![
         ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
         err_step(
             ROUTE,
             &["-n", "get", "-inet6", "default"],
             no_v6_default_err(),
         ),
-        // First route (host 203.0.113.5) succeeds.
-        ok_step(ROUTE, &["-n", "get", "-host", "203.0.113.5"], DEFAULT_V4),
-        ok_step(
-            ROUTE,
-            &["-n", "add", "-host", "203.0.113.5", "192.168.1.1"],
-            "",
-        ),
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-host", "203.0.113.5"],
-            ROUTE_HOST_203_EN0,
-        ),
-        // Second route (0.0.0.0/1) returns nonzero EEXIST, but lookup finds no exact route.
-        ok_step(ROUTE, &["-n", "get", "-net", "0.0.0.0/1"], DEFAULT_V4),
+    ];
+    steps.extend(host_add_steps(ROUTE_HOST_203_EN0));
+    steps.extend(vec![
+        // Second route (0.0.0.0/1): absent on preflight, nonzero EEXIST on add, absent on confirm.
+        absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"]),
         err_step(
             ROUTE,
             &["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun10"],
             route_exit_err("File exists"),
         ),
-        ok_step(ROUTE, &["-n", "get", "-net", "0.0.0.0/1"], DEFAULT_V4),
-        // Rollback checks pending 0.0.0.0/1 (absent -> no delete), then deletes owned 203.0.113.5.
-        ok_step(ROUTE, &["-n", "get", "-net", "0.0.0.0/1"], DEFAULT_V4),
-        ok_step(ROUTE, &["-n", "delete", "-host", "203.0.113.5"], ""),
-        ok_step(ROUTE, &["-n", "get", "-host", "203.0.113.5"], DEFAULT_V4),
-    ];
+        absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"]),
+        // Rollback MUST NOT query or delete 0.0.0.0/1; it only unwinds owned 203.0.113.5.
+    ]);
+    steps.extend(host_delete_steps());
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let plan = minimal_v4_plan(vec![], vec![]);
 
-    let error = adapter.apply(&plan).unwrap_err();
+    let error = apply_tunnel_routes(&adapter, &plan, &path).unwrap_err();
 
     assert!(matches!(
         error,
@@ -1186,11 +1230,63 @@ fn apply_fails_on_nonzero_eexist_when_route_is_absent_without_deleting() {
             ..
         }
     ));
+    assert!(error.to_string().contains("0.0.0.0/1"), "{error}");
+    assert!(!path.exists());
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
-fn apply_fails_on_nonzero_eexist_conflict_without_deleting_competing_route() {
+fn apply_eexist_with_conflict_or_failed_confirmation_never_deletes_or_retains_competitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let mut steps = vec![
+        ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
+        err_step(
+            ROUTE,
+            &["-n", "get", "-inet6", "default"],
+            no_v6_default_err(),
+        ),
+    ];
+    steps.extend(host_add_steps(ROUTE_HOST_203_EN0));
+    steps.extend(vec![
+        // Second route (0.0.0.0/1): explicit EEXIST, then confirmation query itself fails.
+        absent_split_get(&["-n", "get", "-net", "0.0.0.0/1"]),
+        ok_streams(
+            ROUTE,
+            &["-n", "add", "-net", "0.0.0.0/1", "-interface", "utun10"],
+            "",
+            "route: writing to routing socket: File exists\n",
+        ),
+        err_step(
+            ROUTE,
+            &["-n", "get", "-net", "0.0.0.0/1"],
+            OsProxyError::OperationFailed("injected confirm query failure".into()),
+        ),
+        // Rollback skips 0.0.0.0/1 completely (marked preexisting before confirm) and unwinds 203.0.113.5.
+    ]);
+    steps.extend(host_delete_steps());
+    let expected_calls = step_commands(&steps);
+
+    let runner = ScriptedRunner::new(steps);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+    let plan = minimal_v4_plan(vec![], vec![]);
+
+    let error = apply_tunnel_routes(&adapter, &plan, &path).unwrap_err();
+
+    assert!(
+        error.to_string().contains("injected confirm query failure"),
+        "{error}"
+    );
+    assert!(!path.exists());
+    assert_eq!(runner.calls(), expected_calls);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn apply_eexist_with_conflicting_owner_fails_without_deleting_competitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
     let steps = vec![
         ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4),
         err_step(
@@ -1198,50 +1294,49 @@ fn apply_fails_on_nonzero_eexist_conflict_without_deleting_competing_route() {
             &["-n", "get", "-inet6", "default"],
             no_v6_default_err(),
         ),
-        // Preflight absent, then nonzero EEXIST, then lookup shows another owner.
         ok_step(ROUTE, &["-n", "get", "-host", "203.0.113.5"], DEFAULT_V4),
         err_step(
             ROUTE,
             &["-n", "add", "-host", "203.0.113.5", "192.168.1.1"],
             route_exit_err("File exists"),
         ),
-        ok_step(
-            ROUTE,
-            &["-n", "get", "-host", "203.0.113.5"],
-            ROUTE_HOST_203_CONFLICT,
-        ),
-        // Rollback inspects pending entry, sees conflicting route, and does NOT delete it.
+        // Confirm sees conflicting owner; rollback performs ZERO further queries or deletes.
         ok_step(
             ROUTE,
             &["-n", "get", "-host", "203.0.113.5"],
             ROUTE_HOST_203_CONFLICT,
         ),
     ];
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let plan = minimal_v4_plan(vec![], vec![]);
 
-    let error = adapter.apply(&plan).unwrap_err();
+    let error = apply_tunnel_routes(&adapter, &plan, &path).unwrap_err();
 
     assert!(
         matches!(error, OsProxyError::RouteConflict { .. }),
         "{error:?}"
     );
     assert!(error.to_string().contains("10.9.9.1"), "{error}");
+    assert!(!path.exists());
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
 fn delete_route_fails_when_exit_zero_leaves_matching_route_present() {
-    let runner = ScriptedRunner::new(vec![
+    let steps = vec![
         ok_step(ROUTE, &["-n", "delete", "-host", "203.0.113.5"], ""),
         ok_step(
             ROUTE,
             &["-n", "get", "-host", "203.0.113.5"],
             ROUTE_HOST_203_EN0,
         ),
-    ]);
+    ];
+    let expected_calls = step_commands(&steps);
+    let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
     let error = adapter.delete_route(&sample_host_entry()).unwrap_err();
@@ -1253,6 +1348,7 @@ fn delete_route_fails_when_exit_zero_leaves_matching_route_present() {
             ..
         }
     ));
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
@@ -1271,7 +1367,13 @@ fn delete_route_succeeds_when_exit_zero_removes_route() {
 }
 
 #[test]
-fn delete_route_returns_already_gone_when_replacement_owner_holds_destination() {
+fn snapshot_restore_clears_file_when_replacement_owner_holds_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let mut entry = sample_host_entry();
+    entry.step = RouteStep::Done;
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry)).unwrap();
+
     let runner = ScriptedRunner::new(vec![
         ok_step(ROUTE, &["-n", "delete", "-host", "203.0.113.5"], ""),
         ok_step(
@@ -1282,14 +1384,15 @@ fn delete_route_returns_already_gone_when_replacement_owner_holds_destination() 
     ]);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
-    let outcome = adapter.delete_route(&sample_host_entry()).unwrap();
+    let result = restore_tunnel_snapshot_file(&adapter, &path);
 
-    assert_eq!(outcome, RouteDeleteResult::AlreadyGone);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!path.exists());
     assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
-fn snapshot_restore_retains_route_when_post_delete_get_has_malformed_destination() {
+fn snapshot_restore_retains_route_when_post_delete_get_is_truncated_to_destination_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot.json");
     let mut entry = sample_host_entry();
@@ -1301,7 +1404,7 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_malformed_destination
         ok_step(
             ROUTE,
             &["-n", "get", "-host", "203.0.113.5"],
-            "destination: ???\n",
+            "destination: 203.0.113.5\n",
         ),
     ]);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1315,7 +1418,59 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_malformed_destination
 }
 
 #[test]
-fn snapshot_restore_retains_route_when_post_delete_get_has_malformed_mask() {
+fn snapshot_restore_retains_route_when_post_delete_get_truncates_gateway_on_same_interface() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let mut entry = sample_host_entry();
+    entry.step = RouteStep::Done;
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-host", "203.0.113.5"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-host", "203.0.113.5"],
+            "destination: 203.0.113.5\n  interface: en0\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_malformed_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let mut entry = sample_host_entry();
+    entry.step = RouteStep::Done;
+    save_tunnel_snapshot(&path, &snapshot_with_single_route(entry.clone())).unwrap();
+
+    let runner = ScriptedRunner::new(vec![
+        ok_step(ROUTE, &["-n", "delete", "-host", "203.0.113.5"], ""),
+        ok_step(
+            ROUTE,
+            &["-n", "get", "-host", "203.0.113.5"],
+            "destination: 203.0.113.5\n    gateway: bogus-gw\n  interface: en0\n",
+        ),
+    ]);
+    let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
+
+    let error = restore_tunnel_snapshot_file(&adapter, &path).unwrap_err();
+    let remaining = load_tunnel_snapshot(&path).unwrap().unwrap();
+
+    assert_eq!(error.leftover(), Some(&[entry.clone()][..]));
+    assert_eq!(remaining.added_routes, vec![entry]);
+    assert_eq!(runner.remaining(), 0);
+}
+
+#[test]
+fn snapshot_restore_retains_route_when_post_delete_get_has_wrong_family_mask() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot.json");
     let entry = sample_bypass_entry();
@@ -1326,7 +1481,7 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_malformed_mask() {
         ok_step(
             ROUTE,
             &["-n", "get", "-net", "10.0.0.0/8"],
-            "destination: 10.0.0.0\n       mask: not-a-mask\n",
+            "destination: 10.0.0.0\n       mask: ffff::\n  interface: en0\n",
         ),
     ]);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1340,7 +1495,7 @@ fn snapshot_restore_retains_route_when_post_delete_get_has_malformed_mask() {
 }
 
 #[test]
-fn snapshot_restore_retains_route_when_post_delete_get_is_empty() {
+fn snapshot_restore_retains_route_when_post_delete_get_has_both_streams_empty() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot.json");
     let mut entry = sample_host_entry();
@@ -1349,7 +1504,7 @@ fn snapshot_restore_retains_route_when_post_delete_get_is_empty() {
 
     let runner = ScriptedRunner::new(vec![
         ok_step(ROUTE, &["-n", "delete", "-host", "203.0.113.5"], ""),
-        ok_step(ROUTE, &["-n", "get", "-host", "203.0.113.5"], ""),
+        ok_streams(ROUTE, &["-n", "get", "-host", "203.0.113.5"], "", ""),
     ]);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
 
@@ -1462,6 +1617,7 @@ fn apply_and_restore_active_ethernet_dns_exact_command_stream() {
         ),
         ok_step(NETWORKSETUP, &["-setdnsservers", "Wi-Fi", "Empty"], ""),
     ]);
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1475,12 +1631,6 @@ fn apply_and_restore_active_ethernet_dns_exact_command_stream() {
 
     let snap = adapter.apply(&plan).unwrap();
     let restore = adapter.restore(&snap);
-    let networksetup_calls: Vec<Vec<String>> = runner
-        .calls()
-        .into_iter()
-        .filter(|cmd| cmd.program == NETWORKSETUP)
-        .map(|cmd| cmd.args)
-        .collect();
 
     assert!(restore.is_ok(), "{restore:?}");
     assert_eq!(
@@ -1498,23 +1648,7 @@ fn apply_and_restore_active_ethernet_dns_exact_command_stream() {
             ],
         }
     );
-    assert_eq!(
-        networksetup_calls,
-        vec![
-            vec!["-listnetworkserviceorder"],
-            vec!["-getdnsservers", "USB 10/100/1000 LAN"],
-            vec!["-getdnsservers", "Wi-Fi"],
-            vec![
-                "-setdnsservers",
-                "USB 10/100/1000 LAN",
-                "1.1.1.1",
-                "8.8.8.8"
-            ],
-            vec!["-setdnsservers", "Wi-Fi", "1.1.1.1", "8.8.8.8"],
-            vec!["-setdnsservers", "USB 10/100/1000 LAN", "9.9.9.9"],
-            vec!["-setdnsservers", "Wi-Fi", "Empty"],
-        ]
-    );
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
@@ -1535,6 +1669,7 @@ fn apply_leaves_dns_empty_when_active_uplink_has_no_network_service() {
     ];
     let host_en9 = "destination: 203.0.113.5\n    gateway: 192.168.1.1\n  interface: en9\n";
     steps.extend(minimal_v4_apply_route_steps(host_en9));
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1546,12 +1681,13 @@ fn apply_leaves_dns_empty_when_active_uplink_has_no_network_service() {
     let snap = adapter.apply(&plan).unwrap();
 
     assert_eq!(snap.dns, DnsSnapshot::Empty);
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
 #[test]
 fn apply_fails_when_listnetworkserviceorder_fails() {
-    let runner = ScriptedRunner::new(vec![
+    let steps = vec![
         ok_step(ROUTE, &["-n", "get", "default"], DEFAULT_V4_EN5),
         err_step(
             ROUTE,
@@ -1561,9 +1697,11 @@ fn apply_fails_when_listnetworkserviceorder_fails() {
         err_step(
             NETWORKSETUP,
             &["-listnetworkserviceorder"],
-            OsProxyError::OperationFailed("networksetup failed".into()),
+            OsProxyError::OperationFailed("injected listnetworkserviceorder failure".into()),
         ),
-    ]);
+    ];
+    let expected_calls = step_commands(&steps);
+    let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
     let plan = minimal_v4_plan(
         vec!["Wi-Fi".into()],
@@ -1579,6 +1717,13 @@ fn apply_fails_when_listnetworkserviceorder_fails() {
             ..
         }
     ));
+    assert!(
+        error
+            .to_string()
+            .contains("injected listnetworkserviceorder failure"),
+        "{error}"
+    );
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
@@ -1604,6 +1749,7 @@ fn apply_leaves_dns_empty_when_active_service_disappears_while_wifi_is_readable(
         ok_step(NETWORKSETUP, &["-getdnsservers", "Wi-Fi"], "9.9.9.9\n"),
     ];
     steps.extend(minimal_v4_apply_route_steps(ROUTE_HOST_203_EN5));
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1615,6 +1761,7 @@ fn apply_leaves_dns_empty_when_active_service_disappears_while_wifi_is_readable(
     let snap = adapter.apply(&plan).unwrap();
 
     assert_eq!(snap.dns, DnsSnapshot::Empty);
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
@@ -1655,10 +1802,9 @@ fn apply_rolls_back_routes_and_original_dns_when_second_service_set_fails() {
         err_step(
             NETWORKSETUP,
             &["-setdnsservers", "Wi-Fi", "1.1.1.1"],
-            OsProxyError::OperationFailed("setdnsservers failed on Wi-Fi".into()),
+            OsProxyError::OperationFailed("injected wifi setdnsservers failure".into()),
         ),
     ]);
-    // Rollback unwinds all routes in reverse order and restores original DNS on both services.
     steps.extend(minimal_v4_restore_route_steps());
     steps.extend(vec![
         ok_step(
@@ -1668,6 +1814,7 @@ fn apply_rolls_back_routes_and_original_dns_when_second_service_set_fails() {
         ),
         ok_step(NETWORKSETUP, &["-setdnsservers", "Wi-Fi", "Empty"], ""),
     ]);
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1685,7 +1832,14 @@ fn apply_rolls_back_routes_and_original_dns_when_second_service_set_fails() {
             ..
         }
     ));
+    assert!(
+        error
+            .to_string()
+            .contains("injected wifi setdnsservers failure"),
+        "{error}"
+    );
     assert!(!path.exists());
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }
 
@@ -1726,19 +1880,19 @@ fn apply_retains_dns_snapshot_when_second_service_set_and_dns_restore_both_fail(
         err_step(
             NETWORKSETUP,
             &["-setdnsservers", "Wi-Fi", "1.1.1.1"],
-            OsProxyError::OperationFailed("setdnsservers failed on Wi-Fi".into()),
+            OsProxyError::OperationFailed("injected wifi setdnsservers failure".into()),
         ),
     ]);
-    // Routes unwind cleanly, but restoring active service DNS fails.
     steps.extend(minimal_v4_restore_route_steps());
     steps.extend(vec![
         err_step(
             NETWORKSETUP,
             &["-setdnsservers", "USB 10/100/1000 LAN", "9.9.9.9"],
-            OsProxyError::OperationFailed("restore dns failed on ethernet".into()),
+            OsProxyError::OperationFailed("injected ethernet restore failure".into()),
         ),
         ok_step(NETWORKSETUP, &["-setdnsservers", "Wi-Fi", "Empty"], ""),
     ]);
+    let expected_calls = step_commands(&steps);
 
     let runner = ScriptedRunner::new(steps);
     let adapter = MacOsTunnelRouteAdapter::with_runner(runner.clone());
@@ -1758,6 +1912,18 @@ fn apply_retains_dns_snapshot_when_second_service_set_and_dns_restore_both_fail(
             ..
         } if leftover.is_empty()
     ));
+    assert!(
+        error
+            .to_string()
+            .contains("injected wifi setdnsservers failure"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("injected ethernet restore failure"),
+        "{error}"
+    );
     assert!(retained.added_routes.is_empty());
     assert_eq!(
         retained.dns,
@@ -1774,5 +1940,6 @@ fn apply_retains_dns_snapshot_when_second_service_set_and_dns_restore_both_fail(
             ],
         }
     );
+    assert_eq!(runner.calls(), expected_calls);
     assert_eq!(runner.remaining(), 0);
 }

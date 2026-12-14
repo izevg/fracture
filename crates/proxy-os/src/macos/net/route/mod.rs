@@ -9,7 +9,7 @@ use crate::route::{
     RouteDeleteResult, RouteEntry, TunnelRouteAdapter, TunnelRoutePlan,
 };
 
-use super::super::command::CommandRunner;
+use super::super::command::{CommandOutput, CommandRunner};
 use super::super::RealCommandRunner;
 
 mod parse;
@@ -17,10 +17,12 @@ mod plan;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use parse::parse_route_get_exact;
 #[allow(unused_imports)]
 pub use parse::{
     parse_dnsservers, parse_netstat_defaults, parse_network_service_for_device, parse_route_get,
-    parse_route_get_exact,
+    parse_route_get_exact_streams,
 };
 use plan::{macos_add_entry, macos_delete_entry, macos_get_entry, set_dnsservers_command};
 #[allow(unused_imports)]
@@ -47,6 +49,11 @@ impl MacOsTunnelRouteAdapter {
 
     fn run(&self, command: &OsCommand) -> Result<String, OsProxyError> {
         self.runner.run(&command.program, &command.argv())
+    }
+
+    fn run_with_stderr(&self, command: &OsCommand) -> Result<CommandOutput, OsProxyError> {
+        self.runner
+            .run_with_stderr(&command.program, &command.argv())
     }
 
     fn netstat_candidates(&self, ipv6: bool) -> Result<Vec<DefaultRouteCandidate>, OsProxyError> {
@@ -105,13 +112,8 @@ impl MacOsTunnelRouteAdapter {
         entry: &RouteEntry,
         output: &str,
     ) -> Result<RouteApplyResult, OsProxyError> {
-        let explicit_eexist = stderr_already_exists(output);
         match self.query_route(entry)? {
-            Some(existing) if entry.matches_existing(&existing) => Ok(if explicit_eexist {
-                RouteApplyResult::Preexisting
-            } else {
-                RouteApplyResult::Added
-            }),
+            Some(existing) if entry.matches_existing(&existing) => Ok(RouteApplyResult::Added),
             Some(existing) => Err(OsProxyError::route(
                 RouteOperation::Apply,
                 format_route_verification_detail(
@@ -136,32 +138,6 @@ impl MacOsTunnelRouteAdapter {
         }
     }
 
-    fn verify_preexisting_route(
-        &self,
-        entry: &RouteEntry,
-        error: &OsProxyError,
-    ) -> Result<RouteApplyResult, OsProxyError> {
-        match self.query_route(entry)? {
-            Some(existing) if entry.matches_existing(&existing) => {
-                Ok(RouteApplyResult::Preexisting)
-            }
-            Some(existing) => Err(OsProxyError::RouteConflict {
-                destination: entry.destination.to_string(),
-                existing: existing.describe(),
-            }),
-            None => Err(OsProxyError::route(
-                RouteOperation::Apply,
-                format_route_verification_detail(
-                    format!(
-                        "route add {} reported already exists, but route is absent",
-                        entry.destination
-                    ),
-                    &error.to_string(),
-                ),
-            )),
-        }
-    }
-
     fn verify_deleted_route(
         &self,
         entry: &RouteEntry,
@@ -180,7 +156,20 @@ impl MacOsTunnelRouteAdapter {
                 );
                 Err(OsProxyError::route(RouteOperation::Restore, detail))
             }
-            Some(_) => Ok(RouteDeleteResult::AlreadyGone),
+            Some(existing) if has_affirmative_mismatch(entry, &existing) => {
+                Ok(RouteDeleteResult::AlreadyGone)
+            }
+            Some(existing) => {
+                let detail = format_route_verification_detail(
+                    format!(
+                        "route delete {} exited 0, but post-delete route identity ({}) is indeterminate",
+                        entry.destination,
+                        existing.describe()
+                    ),
+                    output,
+                );
+                Err(OsProxyError::route(RouteOperation::Restore, detail))
+            }
         }
     }
 }
@@ -317,8 +306,10 @@ impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
     }
 
     fn query_route(&self, entry: &RouteEntry) -> Result<Option<ExistingRoute>, OsProxyError> {
-        match self.run(&macos_get_entry(entry)) {
-            Ok(output) => parse_route_get_exact(&output, entry.destination),
+        match self.run_with_stderr(&macos_get_entry(entry)) {
+            Ok(output) => {
+                parse_route_get_exact_streams(&output.stdout, &output.stderr, entry.destination)
+            }
             Err(error) => match delete_outcome_from_error(&error) {
                 Ok(_) => Ok(None),
                 Err(error) => Err(error),
@@ -327,18 +318,20 @@ impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
     }
 
     fn add_route(&self, entry: &RouteEntry) -> Result<RouteApplyResult, OsProxyError> {
-        match self.run(&macos_add_entry(entry)) {
-            Ok(output) => self.verify_added_route(entry, &output),
-            Err(error) => match add_outcome_from_error(&error)? {
-                RouteApplyResult::Added => Ok(RouteApplyResult::Added),
-                RouteApplyResult::Preexisting => self.verify_preexisting_route(entry, &error),
-            },
+        match self.run_with_stderr(&macos_add_entry(entry)) {
+            Ok(output) => {
+                if stderr_already_exists(&output.stdout) || stderr_already_exists(&output.stderr) {
+                    return Ok(RouteApplyResult::Preexisting);
+                }
+                self.verify_added_route(entry, &output.combined())
+            }
+            Err(error) => add_outcome_from_error(&error),
         }
     }
 
     fn delete_route(&self, entry: &RouteEntry) -> Result<RouteDeleteResult, OsProxyError> {
-        match self.run(&macos_delete_entry(entry)) {
-            Ok(output) => self.verify_deleted_route(entry, &output),
+        match self.run_with_stderr(&macos_delete_entry(entry)) {
+            Ok(output) => self.verify_deleted_route(entry, &output.combined()),
             Err(error) => delete_outcome_from_error(&error),
         }
     }
@@ -385,6 +378,27 @@ impl TunnelRouteAdapter for MacOsTunnelRouteAdapter {
             ))
         }
     }
+}
+
+/// True only when `existing` affirmatively names a different target (blackhole/reject
+/// state, gateway, or interface), never when fields are simply missing/truncated.
+fn has_affirmative_mismatch(entry: &RouteEntry, existing: &ExistingRoute) -> bool {
+    if entry.blackhole != existing.blackhole {
+        return true;
+    }
+    if entry.blackhole {
+        return false;
+    }
+    let gateway_differs = match (entry.gateway, existing.gateway) {
+        (Some(expected), Some(actual)) => expected != actual,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let interface_differs = match (entry.interface.as_deref(), existing.interface.as_deref()) {
+        (Some(expected), Some(actual)) => !expected.eq_ignore_ascii_case(actual),
+        _ => false,
+    };
+    gateway_differs || interface_differs
 }
 
 fn format_route_verification_detail(base: String, output: &str) -> String {

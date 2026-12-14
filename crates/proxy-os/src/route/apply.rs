@@ -239,24 +239,20 @@ fn confirm_preexisting_entry<A: TunnelRouteAdapter + ?Sized>(
     entry: &RouteEntry,
     recorded: &mut RouteEntry,
 ) -> Result<(), OsProxyError> {
-    // Lost a race (EEXIST) or the adapter cannot query: accept only a same-target route.
+    // Mark unowned BEFORE the fallible confirmation query so rollback can never
+    // delete or retain a competing owner's route if confirmation fails or races.
     recorded.preexisting = true;
+    recorded.step = RouteStep::Done;
     match adapter.query_route(entry)? {
         Some(found) if entry.matches_existing(&found) => Ok(()),
-        Some(found) => {
-            recorded.step = RouteStep::Done;
-            Err(route_conflict(entry, &found.describe()))
-        }
-        None if adapter.supports_route_query() => {
-            recorded.step = RouteStep::Done;
-            Err(OsProxyError::route(
-                RouteOperation::Apply,
-                format!(
-                    "route add {} reported already exists, but route is absent",
-                    entry.destination
-                ),
-            ))
-        }
+        Some(found) => Err(route_conflict(entry, &found.describe())),
+        None if adapter.supports_route_query() => Err(OsProxyError::route(
+            RouteOperation::Apply,
+            format!(
+                "route add {} reported already exists, but route is absent",
+                entry.destination
+            ),
+        )),
         None => Ok(()),
     }
 }

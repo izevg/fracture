@@ -27,10 +27,15 @@ pub fn parse_route_get(output: &str) -> Result<(Option<IpAddr>, Option<String>),
     Ok((gateway, interface))
 }
 
+enum ParsedMask {
+    Default,
+    Addr(IpAddr),
+}
+
 #[derive(Default)]
 struct ParsedRouteGet {
     destination: Option<IpAddr>,
-    prefix: Option<u8>,
+    mask: Option<ParsedMask>,
     gateway: Option<IpAddr>,
     interface: Option<String>,
     blackhole: bool,
@@ -44,8 +49,8 @@ impl ParsedRouteGet {
         let value = raw_value.trim();
         match key.trim() {
             "destination" => self.destination = Some(parse_destination_value(value, wanted)?),
-            "mask" => self.prefix = Some(parse_mask_value(value)?),
-            "gateway" => self.gateway = parse_ip_addr_loose(value).ok(),
+            "mask" => self.mask = Some(parse_mask_value(value)?),
+            "gateway" => self.gateway = parse_gateway_value(value)?,
             "interface" => self.interface = (!value.is_empty()).then(|| value.to_string()),
             "flags" => {
                 let flags = value.to_ascii_uppercase();
@@ -67,28 +72,66 @@ fn parse_destination_value(value: &str, wanted: ipnet::IpNet) -> Result<IpAddr, 
     parse_ip_addr_loose(value)
 }
 
-fn parse_mask_value(value: &str) -> Result<u8, OsProxyError> {
+fn parse_mask_value(value: &str) -> Result<ParsedMask, OsProxyError> {
     if value.eq_ignore_ascii_case("default") {
-        return Ok(0);
+        return Ok(ParsedMask::Default);
     }
-    mask_prefix_len(parse_ip_addr_loose(value)?)
+    Ok(ParsedMask::Addr(parse_ip_addr_loose(value)?))
 }
 
-/// Parses `route -n get` output into the route for exactly `wanted` (route get does
-/// longest-prefix lookup, so a broader match such as `default` is NOT a hit).
-/// Returns `Err` when the output is empty or malformed so verification never confuses
-/// unreadable output with proven absence.
-pub fn parse_route_get_exact(
-    output: &str,
+fn parse_gateway_value(value: &str) -> Result<Option<IpAddr>, OsProxyError> {
+    if value.is_empty() {
+        return Err(OsProxyError::route_kind(
+            RouteOperation::Parse,
+            RouteErrorKind::Parse,
+            "empty route gateway",
+        ));
+    }
+    // Interface-only routes on macOS report a link-layer token (`link#N`).
+    if value.starts_with("link#") {
+        return Ok(None);
+    }
+    parse_ip_addr_loose(value).map(Some)
+}
+
+fn resolve_prefix(destination: IpAddr, mask: Option<ParsedMask>) -> Result<u8, OsProxyError> {
+    match mask {
+        // Host routes print no mask line.
+        None => Ok(match destination {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        }),
+        Some(ParsedMask::Default) => Ok(0),
+        Some(ParsedMask::Addr(mask_ip)) => {
+            if destination.is_ipv4() != mask_ip.is_ipv4() {
+                return Err(OsProxyError::route_kind(
+                    RouteOperation::Parse,
+                    RouteErrorKind::Parse,
+                    format!("route mask {mask_ip} does not match destination family {destination}"),
+                ));
+            }
+            mask_prefix_len(mask_ip)
+        }
+    }
+}
+
+/// Parses `route -n get` stdout and stderr into the route for exactly `wanted` (route get
+/// does longest-prefix lookup, so a broader match such as `default` is NOT a hit).
+/// On macOS, an absent split route exits 0 with empty stdout and `"not in table"` on stderr;
+/// truly empty or malformed output returns `Err` so verification never confuses unreadable
+/// output with proven absence or replacement ownership.
+pub fn parse_route_get_exact_streams(
+    stdout: &str,
+    stderr: &str,
     wanted: ipnet::IpNet,
 ) -> Result<Option<ExistingRoute>, OsProxyError> {
     let mut parsed = ParsedRouteGet::default();
-    for line in output.lines() {
+    for line in stdout.lines() {
         parsed.apply_line(line.trim(), wanted)?;
     }
 
     let Some(destination) = parsed.destination else {
-        if stderr_not_found(output) {
+        if stderr_not_found(stdout) || stderr_not_found(stderr) {
             return Ok(None);
         }
         return Err(OsProxyError::route_kind(
@@ -97,19 +140,31 @@ pub fn parse_route_get_exact(
             format!("indeterminate route get output for {wanted}: missing destination"),
         ));
     };
-    // Host routes print no mask line.
-    let prefix = parsed.prefix.unwrap_or(match destination {
-        IpAddr::V4(_) => 32,
-        IpAddr::V6(_) => 128,
-    });
+    let prefix = resolve_prefix(destination, parsed.mask)?;
     if destination != wanted.addr() || prefix != wanted.prefix_len() {
         return Ok(None);
+    }
+    if !parsed.blackhole && parsed.gateway.is_none() && parsed.interface.is_none() {
+        return Err(OsProxyError::route_kind(
+            RouteOperation::Parse,
+            RouteErrorKind::Parse,
+            format!("indeterminate route get output for {wanted}: missing gateway and interface"),
+        ));
     }
     Ok(Some(ExistingRoute {
         gateway: parsed.gateway,
         interface: parsed.interface,
         blackhole: parsed.blackhole,
     }))
+}
+
+/// Convenience wrapper for single-stream `route -n get` parsing in tests.
+#[cfg(test)]
+pub fn parse_route_get_exact(
+    output: &str,
+    wanted: ipnet::IpNet,
+) -> Result<Option<ExistingRoute>, OsProxyError> {
+    parse_route_get_exact_streams(output, "", wanted)
 }
 
 fn mask_prefix_len(mask: IpAddr) -> Result<u8, OsProxyError> {
