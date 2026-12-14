@@ -67,50 +67,92 @@ impl WinInetStore for MockWinInetStore {
     }
 }
 
-struct ScriptedEnableFailureStore {
+type EnableHook =
+    Box<dyn Fn(&MockWinInetStore, &str, u16, &[String]) -> Result<(), OsProxyError> + Send + Sync>;
+
+struct HookedWinInetStore {
     inner: Arc<MockWinInetStore>,
-    on_enable: fn(&MockWinInetStore, &str, u16) -> Result<(), OsProxyError>,
+    on_enable: EnableHook,
+    restore_error: Option<&'static str>,
 }
 
-fn partial_proxy_server_write(
-    inner: &MockWinInetStore,
-    host: &str,
-    port: u16,
-) -> Result<(), OsProxyError> {
-    let mut state = inner.state.lock().unwrap();
-    state.proxy_enable = 1;
-    state.proxy_server = format!("{host}:{port}");
-    Err(OsProxyError::OperationFailed(
-        "simulated ProxyOverride failure after ProxyServer write".into(),
-    ))
-}
-
-fn fail_before_write(
-    _inner: &MockWinInetStore,
-    _host: &str,
-    _port: u16,
-) -> Result<(), OsProxyError> {
-    Err(OsProxyError::OperationFailed(
-        "simulated registry failure before write".into(),
-    ))
-}
-
-impl WinInetStore for ScriptedEnableFailureStore {
+impl WinInetStore for HookedWinInetStore {
     fn read(&self) -> Result<WinInetSnapshot, OsProxyError> {
         self.inner.read()
     }
 
-    fn enable(&self, host: &str, port: u16, _bypass: &[String]) -> Result<(), OsProxyError> {
-        (self.on_enable)(&self.inner, host, port)
+    fn enable(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), OsProxyError> {
+        (self.on_enable)(&self.inner, host, port, bypass)
     }
 
     fn restore(&self, snapshot: &WinInetSnapshot) -> Result<(), OsProxyError> {
+        if let Some(msg) = self.restore_error {
+            self.inner.calls.lock().unwrap().push("restore_err".into());
+            return Err(OsProxyError::RestoreFailed(msg.into()));
+        }
         self.inner.restore(snapshot)
     }
 
     fn disable(&self) -> Result<(), OsProxyError> {
         self.inner.disable()
     }
+}
+
+fn partial_proxy_server_write(
+    inner: &MockWinInetStore,
+    host: &str,
+    port: u16,
+    _bypass: &[String],
+) -> Result<(), OsProxyError> {
+    let mut state = inner.state.lock().unwrap();
+    state.proxy_server = format!("{host}:{port}");
+    Err(OsProxyError::OperationFailed(
+        "simulated ProxyOverride failure after ProxyServer write".into(),
+    ))
+}
+
+fn partial_proxy_override_write(
+    inner: &MockWinInetStore,
+    host: &str,
+    port: u16,
+    _bypass: &[String],
+) -> Result<(), OsProxyError> {
+    let mut state = inner.state.lock().unwrap();
+    state.proxy_server = format!("{host}:{port}");
+    state.proxy_enable = 1;
+    Err(OsProxyError::OperationFailed(
+        "simulated ProxyOverride failure after ProxyEnable write".into(),
+    ))
+}
+
+fn read_snapshot_file(path: &std::path::Path) -> ProxySnapshot {
+    let raw = std::fs::read_to_string(path).expect("snapshot file must exist on disk");
+    serde_json::from_str(&raw).expect("snapshot json must parse")
+}
+
+fn corporate_baseline() -> WinInetSnapshot {
+    WinInetSnapshot {
+        proxy_enable: 1,
+        proxy_server: "10.0.0.2:8080".into(),
+        proxy_override: "<local>;corp.internal".into(),
+        applied_endpoint: None,
+        pending_endpoint: None,
+    }
+}
+
+fn legacy_snapshot_json(baseline: &WinInetSnapshot) -> String {
+    serde_json::json!({
+        "http": { "enabled": true, "host": "10.0.0.2", "port": 8080 },
+        "https": { "enabled": true, "host": "10.0.0.2", "port": 8080 },
+        "socks": { "enabled": true, "host": "10.0.0.2", "port": 8080 },
+        "bypass": ["<local>", "corp.internal"],
+        "wininet": {
+            "proxy_enable": baseline.proxy_enable,
+            "proxy_server": baseline.proxy_server,
+            "proxy_override": baseline.proxy_override
+        }
+    })
+    .to_string()
 }
 
 struct MockRunner {
@@ -317,39 +359,250 @@ fn clear_loopback_orphan_leaves_russian_locale_foreign_winhttp_proxy_untouched()
 }
 
 #[test]
-fn retry_after_partial_reenable_still_restores_exact_original_baseline() {
+fn failed_enable_compensates_partial_write_and_restores_pre_attempt_state() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("proxy-snapshot.json");
-    let original = WinInetSnapshot {
+    let original = corporate_baseline();
+    let store = Arc::new(MockWinInetStore::with_state(original.clone()));
+    let adapter = user_adapter(
+        Some(path.clone()),
+        Arc::new(HookedWinInetStore {
+            inner: store.clone(),
+            on_enable: Box::new(partial_proxy_override_write),
+            restore_error: None,
+        }),
+    );
+
+    let err = adapter
+        .enable("127.0.0.1", TEST_PORT, &["<local>".into()])
+        .expect_err("partial write must fail");
+    let live_after = store.read().expect("read live after compensation");
+    let calls = store.calls.lock().unwrap().clone();
+    let file_exists = path.exists();
+    let reloaded_state = user_adapter(Some(path), store)
+        .saved_snapshot_state()
+        .expect("reloaded state");
+
+    assert!(err.to_string().contains("ProxyOverride"));
+    assert_eq!(live_after, original);
+    assert_eq!(calls, vec!["restore".to_string()]);
+    assert!(!file_exists);
+    assert!(matches!(reloaded_state, SavedSnapshotState::Absent));
+}
+
+#[test]
+fn failed_enable_when_rollback_fails_retains_baseline_and_surfaces_both_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("proxy-snapshot.json");
+    let original = corporate_baseline();
+    let store = Arc::new(MockWinInetStore::with_state(original.clone()));
+    let adapter = user_adapter(
+        Some(path.clone()),
+        Arc::new(HookedWinInetStore {
+            inner: store.clone(),
+            on_enable: Box::new(partial_proxy_override_write),
+            restore_error: Some("simulated registry restore denied"),
+        }),
+    );
+
+    let err = adapter
+        .enable("127.0.0.1", TEST_PORT, &["<local>".into()])
+        .expect_err("partial write + failed rollback must fail");
+    let retained = read_snapshot_file(&path)
+        .wininet
+        .expect("retained wininet baseline");
+
+    let reloaded = user_adapter(Some(path.clone()), store.clone());
+    let plan = offline_plan_for(&reloaded);
+    let snapshot = reloaded
+        .saved_snapshot()
+        .expect("saved snapshot")
+        .expect("baseline present");
+    reloaded
+        .restore_and_forget(&snapshot)
+        .expect("offline recovery must restore original baseline");
+    let restored = store.read().expect("read restored state");
+    let file_exists_after = path.exists();
+
+    let message = err.to_string();
+    assert!(message.contains("ProxyOverride"), "message={message}");
+    assert!(
+        message.contains("simulated registry restore denied"),
+        "message={message}"
+    );
+    assert_eq!(retained.proxy_server, original.proxy_server);
+    assert_eq!(
+        retained.pending_endpoint.as_ref().and_then(|ep| ep.port),
+        Some(TEST_PORT)
+    );
+    assert_eq!(plan, OfflineProxyCleanupPlan::RestoreSnapshot);
+    assert_eq!(restored, original);
+    assert!(!file_exists_after);
+}
+
+#[test]
+fn legacy_snapshot_port_change_crash_before_write_preserves_default_ownership() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("proxy-snapshot.json");
+    let original = corporate_baseline();
+    std::fs::write(&path, legacy_snapshot_json(&original)).expect("write legacy snapshot");
+    let store = Arc::new(MockWinInetStore::with_state(WinInetSnapshot {
         proxy_enable: 1,
-        proxy_server: "10.0.0.2:8080".into(),
-        proxy_override: "<local>;corp.internal".into(),
+        proxy_server: format!("127.0.0.1:{TEST_PORT}"),
+        proxy_override: "<local>".into(),
+        applied_endpoint: None,
+        pending_endpoint: None,
+    }));
+    let crashed_on_disk: Arc<Mutex<Option<ProxySnapshot>>> = Arc::new(Mutex::new(None));
+    let staged_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let capture_path = path.clone();
+    let capture_slot = Arc::clone(&crashed_on_disk);
+    let capture_calls = Arc::clone(&staged_calls);
+    let failing = user_adapter(
+        Some(path.clone()),
+        Arc::new(HookedWinInetStore {
+            inner: store.clone(),
+            on_enable: Box::new(move |_inner, _host, _port, _bypass| {
+                capture_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *capture_slot.lock().unwrap() = Some(read_snapshot_file(&capture_path));
+                Err(OsProxyError::OperationFailed(
+                    "simulated failure before registry write".into(),
+                ))
+            }),
+            restore_error: None,
+        }),
+    );
+
+    let err = failing
+        .enable("127.0.0.1", 18081, &["<local>".into()])
+        .expect_err("fail before write must surface error");
+    let crashed_snapshot = crashed_on_disk
+        .lock()
+        .unwrap()
+        .take()
+        .expect("snapshot must be durably staged before enable");
+    let crashed_wininet = crashed_snapshot.wininet.clone().expect("wininet");
+    let live_report = failing.status().expect("live status");
+    let crashed_plan = plan_offline_user_proxy_cleanup(
+        live_report.user_proxy.as_ref().expect("user proxy"),
+        &SavedSnapshotState::Loaded(Box::new(crashed_snapshot)),
+        "127.0.0.1",
+        TEST_PORT,
+    );
+
+    let reloaded = user_adapter(Some(path.clone()), store.clone());
+    let reloaded_plan = offline_plan_for(&reloaded);
+    let saved = reloaded
+        .saved_snapshot()
+        .expect("saved snapshot")
+        .expect("baseline present");
+    reloaded
+        .restore_and_forget(&saved)
+        .expect("restore original baseline");
+    let restored = store.read().expect("read restored");
+    let file_exists_after = path.exists();
+
+    assert!(err.to_string().contains("before registry write"));
+    assert_eq!(staged_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        crashed_wininet
+            .applied_endpoint
+            .as_ref()
+            .and_then(|ep| ep.port),
+        Some(TEST_PORT)
+    );
+    assert_eq!(
+        crashed_wininet
+            .pending_endpoint
+            .as_ref()
+            .and_then(|ep| ep.port),
+        Some(18081)
+    );
+    assert_eq!(crashed_plan, OfflineProxyCleanupPlan::RestoreSnapshot);
+    assert_eq!(reloaded_plan, OfflineProxyCleanupPlan::RestoreSnapshot);
+    assert_eq!(restored, original);
+    assert!(!file_exists_after);
+}
+
+#[test]
+fn legacy_snapshot_stage_for_foreign_live_endpoint_stays_untouched() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("proxy-snapshot.json");
+    let original = corporate_baseline();
+    std::fs::write(&path, legacy_snapshot_json(&original)).expect("write legacy snapshot");
+    let foreign_live = WinInetSnapshot {
+        proxy_enable: 1,
+        proxy_server: "10.0.0.5:8080".into(),
+        proxy_override: "<local>".into(),
         applied_endpoint: None,
         pending_endpoint: None,
     };
+    let store = Arc::new(MockWinInetStore::with_state(foreign_live));
+    let adapter = user_adapter(Some(path.clone()), store.clone());
+
+    adapter
+        .stage_pending_endpoint("127.0.0.1", 18081)
+        .expect("stage pending on legacy snapshot");
+    let reloaded = user_adapter(Some(path.clone()), store);
+    let plan = offline_plan_for(&reloaded);
+    let disk_wininet = read_snapshot_file(&path).wininet.expect("wininet");
+
+    assert_eq!(disk_wininet.applied_endpoint, None);
+    assert_eq!(
+        disk_wininet
+            .pending_endpoint
+            .as_ref()
+            .and_then(|ep| ep.port),
+        Some(18081)
+    );
+    assert_eq!(plan, OfflineProxyCleanupPlan::LeaveUntouched);
+}
+
+#[test]
+fn retry_after_partial_reenable_still_restores_exact_original_baseline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("proxy-snapshot.json");
+    let original = corporate_baseline();
     let store = Arc::new(MockWinInetStore::with_state(original.clone()));
     user_adapter(Some(path.clone()), store.clone())
         .enable("127.0.0.1", TEST_PORT, &["<local>".into()])
         .expect("enable A");
 
-    let partial_b = user_adapter(
-        Some(path.clone()),
-        Arc::new(ScriptedEnableFailureStore {
-            inner: store.clone(),
-            on_enable: partial_proxy_server_write,
-        }),
-    );
-    let b_result = partial_b.enable("127.0.0.1", 18080, &["<local>;b.example".into()]);
+    // Simulate a crash mid-B: pending B is staged and only ProxyServer is written (no rollback).
+    let crashing_b = user_adapter(Some(path.clone()), store.clone());
+    crashing_b
+        .stage_pending_endpoint("127.0.0.1", 18080)
+        .expect("stage pending B");
+    let b_result = partial_proxy_server_write(&store, "127.0.0.1", 18080, &["<local>;b".into()]);
     let after_partial_b = store.read().expect("read live after partial B");
 
+    let c_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let staged_c_disk: Arc<Mutex<Option<ProxySnapshot>>> = Arc::new(Mutex::new(None));
+    let c_calls_ref = Arc::clone(&c_calls);
+    let c_disk_ref = Arc::clone(&staged_c_disk);
+    let c_path = path.clone();
     let failed_c = user_adapter(
         Some(path.clone()),
-        Arc::new(ScriptedEnableFailureStore {
+        Arc::new(HookedWinInetStore {
             inner: store.clone(),
-            on_enable: fail_before_write,
+            on_enable: Box::new(move |_inner, _host, _port, _bypass| {
+                c_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *c_disk_ref.lock().unwrap() = Some(read_snapshot_file(&c_path));
+                Err(OsProxyError::OperationFailed(
+                    "simulated registry failure before write".into(),
+                ))
+            }),
+            restore_error: None,
         }),
     );
     let c_result = failed_c.enable("127.0.0.1", 18081, &["<local>;c.example".into()]);
+    let staged_c_wininet = staged_c_disk
+        .lock()
+        .unwrap()
+        .take()
+        .expect("C must observe durably staged snapshot")
+        .wininet
+        .expect("wininet");
 
     let reloaded = user_adapter(Some(path.clone()), store.clone());
     let plan = offline_plan_for(&reloaded);
@@ -364,40 +617,145 @@ fn retry_after_partial_reenable_still_restores_exact_original_baseline() {
     let file_exists_after = path.exists();
 
     assert!(b_result.is_err());
+    assert_eq!(after_partial_b.proxy_enable, 1);
     assert_eq!(after_partial_b.proxy_server, "127.0.0.1:18080");
     assert_eq!(after_partial_b.proxy_override, "<local>");
+    assert_eq!(c_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(c_result.is_err());
+    assert_eq!(
+        staged_c_wininet
+            .applied_endpoint
+            .as_ref()
+            .and_then(|ep| ep.port),
+        Some(18080)
+    );
+    assert_eq!(
+        staged_c_wininet
+            .pending_endpoint
+            .as_ref()
+            .and_then(|ep| ep.port),
+        Some(18081)
+    );
     assert_eq!(plan, OfflineProxyCleanupPlan::RestoreSnapshot);
-    assert_eq!(restored.proxy_enable, original.proxy_enable);
-    assert_eq!(restored.proxy_server, original.proxy_server);
-    assert_eq!(restored.proxy_override, original.proxy_override);
+    assert_eq!(restored, original);
     assert!(!file_exists_after);
 }
 
 #[test]
-fn commit_disk_failure_after_apply_retains_pending_endpoint_for_reload_recovery() {
+fn commit_disk_failure_via_enable_rolls_back_registry_and_retains_baseline() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("proxy-snapshot.json");
-    let store = Arc::new(MockWinInetStore::disabled());
-    let adapter = user_adapter(Some(path.clone()), store.clone());
-    adapter
+    let original = corporate_baseline();
+    let store = Arc::new(MockWinInetStore::with_state(original.clone()));
+    user_adapter(Some(path.clone()), store.clone())
         .enable("127.0.0.1", TEST_PORT, &["<local>".into()])
         .expect("enable A");
-    adapter
-        .stage_pending_endpoint("127.0.0.1", 18080)
-        .expect("stage pending B");
-    store
+
+    let tmp_blocker = path.with_extension("json.tmp");
+    let adapter = user_adapter(
+        Some(path.clone()),
+        Arc::new(HookedWinInetStore {
+            inner: store.clone(),
+            on_enable: Box::new(move |inner, host, port, bypass| {
+                inner.enable(host, port, bypass)?;
+                std::fs::create_dir_all(&tmp_blocker).expect("block commit temp file");
+                Ok(())
+            }),
+            restore_error: None,
+        }),
+    );
+
+    let err = adapter
         .enable("127.0.0.1", 18080, &["<local>".into()])
-        .expect("apply B to registry");
+        .expect_err("commit disk failure inside enable must surface");
+    let live_after_rollback = store.read().expect("live after rollback");
+    let retained = read_snapshot_file(&path).wininet.expect("retained wininet");
 
-    std::fs::create_dir_all(path.with_extension("json.tmp")).expect("block temp file");
-    let commit_err = adapter.commit_applied_endpoint("127.0.0.1", 18080);
-
-    let reloaded = user_adapter(Some(path), store);
+    let reloaded = user_adapter(Some(path.clone()), store.clone());
     let plan = offline_plan_for(&reloaded);
+    let saved = reloaded
+        .saved_snapshot()
+        .expect("saved snapshot")
+        .expect("baseline present");
+    reloaded
+        .restore_and_forget(&saved)
+        .expect("restore original baseline");
+    let restored = store.read().expect("restored baseline");
 
-    assert!(commit_err.is_err());
+    let message = err.to_string();
+    assert!(message.contains("temp snapshot"), "message={message}");
+    assert!(
+        message.contains("snapshot rollback failed"),
+        "message={message}"
+    );
+    assert_eq!(
+        live_after_rollback.proxy_server,
+        format!("127.0.0.1:{TEST_PORT}")
+    );
+    assert_eq!(retained.proxy_server, original.proxy_server);
+    assert_eq!(
+        retained.applied_endpoint.as_ref().and_then(|ep| ep.port),
+        Some(TEST_PORT)
+    );
+    assert_eq!(
+        retained.pending_endpoint.as_ref().and_then(|ep| ep.port),
+        Some(18080)
+    );
     assert_eq!(plan, OfflineProxyCleanupPlan::RestoreSnapshot);
+    assert_eq!(restored, original);
+}
+
+#[test]
+fn commit_disk_failure_with_failed_rollback_retains_pending_for_reload_recovery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("proxy-snapshot.json");
+    let original = corporate_baseline();
+    let store = Arc::new(MockWinInetStore::with_state(original.clone()));
+    user_adapter(Some(path.clone()), store.clone())
+        .enable("127.0.0.1", TEST_PORT, &["<local>".into()])
+        .expect("enable A");
+
+    let tmp_blocker = path.with_extension("json.tmp");
+    let adapter = user_adapter(
+        Some(path.clone()),
+        Arc::new(HookedWinInetStore {
+            inner: store.clone(),
+            on_enable: Box::new(move |inner, host, port, bypass| {
+                inner.enable(host, port, bypass)?;
+                std::fs::create_dir_all(&tmp_blocker).expect("block commit temp file");
+                Ok(())
+            }),
+            restore_error: Some("simulated rollback denied"),
+        }),
+    );
+
+    let err = adapter
+        .enable("127.0.0.1", 18080, &["<local>".into()])
+        .expect_err("commit + rollback failure must surface");
+    let live_stuck = store.read().expect("live stuck at B");
+
+    let reloaded = user_adapter(Some(path.clone()), store.clone());
+    let plan = offline_plan_for(&reloaded);
+    let saved = reloaded
+        .saved_snapshot()
+        .expect("saved snapshot")
+        .expect("baseline present");
+    reloaded
+        .restore_and_forget(&saved)
+        .expect("reload recovery restores original baseline");
+    let restored = store.read().expect("restored baseline");
+    let file_exists_after = path.exists();
+
+    let message = err.to_string();
+    assert!(message.contains("temp snapshot"), "message={message}");
+    assert!(
+        message.contains("simulated rollback denied"),
+        "message={message}"
+    );
+    assert_eq!(live_stuck.proxy_server, "127.0.0.1:18080");
+    assert_eq!(plan, OfflineProxyCleanupPlan::RestoreSnapshot);
+    assert_eq!(restored, original);
+    assert!(!file_exists_after);
 }
 
 #[test]

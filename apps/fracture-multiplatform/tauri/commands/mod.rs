@@ -630,7 +630,7 @@ pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
         .map_err(|error| format!("Offline proxy cleanup task failed: {error}"))?
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn load_offline_cleanup_plan(
     adapter: &dyn proxy_os::model::adapter::SystemProxyAdapter,
 ) -> Result<
@@ -698,21 +698,35 @@ pub(crate) async fn disable_owned_current_user_proxy() -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn apply_offline_user_proxy_inspection(
+async fn enrich_offline_user_proxy_status_with<F, Log>(
     snapshot: &mut proxy_core::StatusSnapshot,
-    outcome: Result<bool, String>,
-) -> Option<String> {
+    make_adapter: F,
+    mut on_warn: Log,
+) where
+    F: FnOnce() -> Box<dyn proxy_os::model::adapter::SystemProxyAdapter> + Send + 'static,
+    Log: FnMut(&str),
+{
+    let outcome = tokio::task::spawn_blocking(move || {
+        let adapter = make_adapter();
+        let (plan, _) = load_offline_cleanup_plan(adapter.as_ref())?;
+        Ok::<bool, String>(!matches!(
+            plan,
+            proxy_os::model::adapter::OfflineProxyCleanupPlan::LeaveUntouched
+        ))
+    })
+    .await
+    .map_err(|error| format!("offline proxy inspection task failed: {error}"))
+    .and_then(|result| result);
+
     match outcome {
         Ok(true) => {
             snapshot.proxy.user_proxy_enabled = true;
             snapshot.proxy.enabled = true;
-            None
         }
-        Ok(false) => None,
-        Err(error) => {
-            log::warn!("[fracture] offline HKCU proxy inspection failed: {error}");
-            Some(error)
-        }
+        Ok(false) => {}
+        Err(error) => on_warn(&format!(
+            "[fracture] offline HKCU proxy inspection failed: {error}"
+        )),
     }
 }
 
@@ -720,22 +734,10 @@ fn apply_offline_user_proxy_inspection(
 /// the active Windows HKCU proxy, so stale-proxy recovery fires without touching foreign proxies.
 #[cfg(target_os = "windows")]
 pub(crate) async fn enrich_offline_user_proxy_status(snapshot: &mut proxy_core::StatusSnapshot) {
-    let outcome = inspect_offline_user_proxy_owned().await;
-    let _ = apply_offline_user_proxy_inspection(snapshot, outcome);
-}
-
-#[cfg(target_os = "windows")]
-async fn inspect_offline_user_proxy_owned() -> Result<bool, String> {
-    tokio::task::spawn_blocking(|| {
-        let adapter = current_user_adapter();
-        let (plan, _) = load_offline_cleanup_plan(adapter.as_ref())?;
-        Ok(!matches!(
-            plan,
-            proxy_os::model::adapter::OfflineProxyCleanupPlan::LeaveUntouched
-        ))
+    enrich_offline_user_proxy_status_with(snapshot, current_user_adapter, |message| {
+        log::warn!("{message}");
     })
-    .await
-    .map_err(|error| format!("offline proxy inspection task failed: {error}"))?
+    .await;
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -997,30 +999,207 @@ mod tests {
         assert_eq!(result, Err("permission denied".to_string()));
     }
 
-    #[test]
-    fn offline_status_inspection_enables_stale_flags_when_owned() {
+    struct StubUserProxyAdapter {
+        saved_state: proxy_os::model::adapter::SavedSnapshotState,
+        status_result: Result<proxy_os::model::adapter::ProxyStatusReport, proxy_os::OsProxyError>,
+    }
+
+    impl proxy_os::model::adapter::SystemProxyAdapter for StubUserProxyAdapter {
+        fn enable(
+            &self,
+            _host: &str,
+            _port: u16,
+            _bypass: &[String],
+        ) -> Result<(), proxy_os::OsProxyError> {
+            Ok(())
+        }
+
+        fn disable(&self) -> Result<(), proxy_os::OsProxyError> {
+            Ok(())
+        }
+
+        fn status(
+            &self,
+        ) -> Result<proxy_os::model::adapter::ProxyStatusReport, proxy_os::OsProxyError> {
+            self.status_result.clone()
+        }
+
+        fn snapshot(
+            &self,
+        ) -> Result<proxy_os::model::snapshot::ProxySnapshot, proxy_os::OsProxyError> {
+            Err(proxy_os::OsProxyError::UnsupportedPlatform)
+        }
+
+        fn disable_owned(&self, _host: &str, _port: u16) -> Result<(), proxy_os::OsProxyError> {
+            Ok(())
+        }
+
+        fn restore(
+            &self,
+            _snapshot: &proxy_os::model::snapshot::ProxySnapshot,
+        ) -> Result<(), proxy_os::OsProxyError> {
+            Ok(())
+        }
+
+        fn restore_and_forget(
+            &self,
+            _snapshot: &proxy_os::model::snapshot::ProxySnapshot,
+        ) -> Result<(), proxy_os::OsProxyError> {
+            Ok(())
+        }
+
+        fn saved_snapshot_state(
+            &self,
+        ) -> Result<proxy_os::model::adapter::SavedSnapshotState, proxy_os::OsProxyError> {
+            Ok(self.saved_state.clone())
+        }
+    }
+
+    fn user_proxy_report(host: &str, port: u16) -> proxy_os::model::adapter::ProxyStatusReport {
+        let ep = proxy_os::model::adapter::ProxyEndpointStatus {
+            enabled: true,
+            host: Some(host.to_string()),
+            port: Some(port),
+        };
+        let layer = proxy_os::model::adapter::ProxyLayerStatus {
+            enabled: true,
+            http: ep.clone(),
+            https: ep.clone(),
+            socks: ep.clone(),
+        };
+        proxy_os::model::adapter::ProxyStatusReport {
+            enabled: true,
+            http: ep.clone(),
+            https: ep.clone(),
+            socks: ep,
+            managed_services: Vec::new(),
+            user_proxy: Some(layer),
+            winhttp_proxy: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_status_enrichment_sets_both_flags_for_owned_proxy_without_warning() {
         let mut snapshot = proxy_core::StatusSnapshot::default();
+        let mut warnings = Vec::new();
+        let report = user_proxy_report(
+            proxy_core::consts::net::LOOPBACK_HOST,
+            proxy_core::consts::net::DEFAULT_MIXED_PORT,
+        );
 
-        let warning = apply_offline_user_proxy_inspection(&mut snapshot, Ok(true));
+        enrich_offline_user_proxy_status_with(
+            &mut snapshot,
+            move || {
+                Box::new(StubUserProxyAdapter {
+                    saved_state: proxy_os::model::adapter::SavedSnapshotState::Absent,
+                    status_result: Ok(report),
+                })
+            },
+            |message| warnings.push(message.to_string()),
+        )
+        .await;
 
-        assert_eq!(warning, None);
+        assert!(warnings.is_empty());
         assert!(snapshot.proxy.user_proxy_enabled);
         assert!(snapshot.proxy.enabled);
     }
 
-    #[test]
-    fn offline_status_inspection_surfaces_error_without_marking_proxy_enabled() {
+    #[tokio::test]
+    async fn offline_status_enrichment_leaves_flags_false_for_foreign_proxy_without_warning() {
         let mut snapshot = proxy_core::StatusSnapshot::default();
+        let mut warnings = Vec::new();
+        let report = user_proxy_report("10.0.0.5", 8080);
 
-        let warning = apply_offline_user_proxy_inspection(
+        enrich_offline_user_proxy_status_with(
             &mut snapshot,
-            Err("saved proxy snapshot is unreadable".to_string()),
+            move || {
+                Box::new(StubUserProxyAdapter {
+                    saved_state: proxy_os::model::adapter::SavedSnapshotState::Absent,
+                    status_result: Ok(report),
+                })
+            },
+            |message| warnings.push(message.to_string()),
+        )
+        .await;
+
+        assert!(warnings.is_empty());
+        assert!(!snapshot.proxy.user_proxy_enabled);
+        assert!(!snapshot.proxy.enabled);
+    }
+
+    #[tokio::test]
+    async fn offline_status_enrichment_logs_warning_for_unreadable_snapshot() {
+        let mut snapshot = proxy_core::StatusSnapshot::default();
+        let mut warnings = Vec::new();
+        let report = user_proxy_report(
+            proxy_core::consts::net::LOOPBACK_HOST,
+            proxy_core::consts::net::DEFAULT_MIXED_PORT,
         );
 
-        assert_eq!(
-            warning,
-            Some("saved proxy snapshot is unreadable".to_string())
-        );
+        enrich_offline_user_proxy_status_with(
+            &mut snapshot,
+            move || {
+                Box::new(StubUserProxyAdapter {
+                    saved_state: proxy_os::model::adapter::SavedSnapshotState::Unreadable(
+                        "corrupt json".into(),
+                    ),
+                    status_result: Ok(report),
+                })
+            },
+            |message| warnings.push(message.to_string()),
+        )
+        .await;
+
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("[fracture]"));
+        assert!(warnings[0].contains("corrupt json"));
+        assert!(!snapshot.proxy.user_proxy_enabled);
+        assert!(!snapshot.proxy.enabled);
+    }
+
+    #[tokio::test]
+    async fn offline_status_enrichment_logs_warning_on_status_read_failure() {
+        let mut snapshot = proxy_core::StatusSnapshot::default();
+        let mut warnings = Vec::new();
+
+        enrich_offline_user_proxy_status_with(
+            &mut snapshot,
+            || {
+                Box::new(StubUserProxyAdapter {
+                    saved_state: proxy_os::model::adapter::SavedSnapshotState::Absent,
+                    status_result: Err(proxy_os::OsProxyError::ReadFailed(
+                        "registry access denied".into(),
+                    )),
+                })
+            },
+            |message| warnings.push(message.to_string()),
+        )
+        .await;
+
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("[fracture]"));
+        assert!(warnings[0].contains("registry access denied"));
+        assert!(!snapshot.proxy.user_proxy_enabled);
+        assert!(!snapshot.proxy.enabled);
+    }
+
+    #[tokio::test]
+    async fn offline_status_enrichment_logs_warning_when_worker_panics() {
+        let mut snapshot = proxy_core::StatusSnapshot::default();
+        let mut warnings = Vec::new();
+
+        enrich_offline_user_proxy_status_with(
+            &mut snapshot,
+            || -> Box<dyn proxy_os::model::adapter::SystemProxyAdapter> {
+                panic!("simulated worker panic")
+            },
+            |message| warnings.push(message.to_string()),
+        )
+        .await;
+
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("[fracture]"));
+        assert!(warnings[0].contains("offline proxy inspection task failed"));
         assert!(!snapshot.proxy.user_proxy_enabled);
         assert!(!snapshot.proxy.enabled);
     }

@@ -2,18 +2,32 @@ use crate::error::OsProxyError;
 use crate::model::adapter::{
     layer_is_owned, ProxyEndpointStatus, ProxyStatusReport, SavedSnapshotState, SystemProxyAdapter,
 };
-use crate::model::snapshot::ProxySnapshot;
+use crate::model::snapshot::{ProxySnapshot, WinInetSnapshot};
 
 use super::inet::winhttp;
 use super::inet::wininet;
-use super::WindowsProxyAdapter;
+use super::{WinInetRollbackContext, WindowsProxyAdapter};
 
 impl SystemProxyAdapter for WindowsProxyAdapter {
     fn enable(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), OsProxyError> {
-        self.stage_pending_endpoint(host, port)?;
+        let rollback = self.stage_pending_endpoint(host, port)?;
         if self.manage_user_proxy {
-            self.wininet.enable(host, port, bypass)?;
-            self.commit_applied_endpoint(host, port)?;
+            let apply_result = self
+                .wininet
+                .enable(host, port, bypass)
+                .and_then(|()| self.commit_applied_endpoint(host, port));
+            if let Err(apply_error) = apply_result {
+                if let Some(ctx) = rollback {
+                    return Err(self.compensate_failed_wininet_enable(
+                        host,
+                        port,
+                        bypass,
+                        ctx,
+                        apply_error,
+                    ));
+                }
+                return Err(apply_error);
+            }
         }
 
         if self.manage_winhttp {
@@ -160,4 +174,122 @@ impl WindowsProxyAdapter {
         winhttp::reset_proxy(self.runner.as_ref()).map_err(|error| format!("winhttp: {error}"))?;
         Ok(true)
     }
+
+    fn compensate_failed_wininet_enable(
+        &self,
+        host: &str,
+        port: u16,
+        bypass: &[String],
+        ctx: WinInetRollbackContext,
+        apply_error: OsProxyError,
+    ) -> OsProxyError {
+        let live = match self.wininet.read() {
+            Ok(live) => live,
+            Err(read_error) => {
+                return OsProxyError::OperationFailed(format!(
+                    "{apply_error}; rollback skipped because live proxy state could not be verified: {read_error}"
+                ));
+            }
+        };
+
+        if !wininet_registry_eq(&live, &ctx.pre_attempt) {
+            if !live_matches_attempt_write(&live, &ctx.pre_attempt, host, port, bypass) {
+                return OsProxyError::OperationFailed(format!(
+                    "{apply_error}; rollback skipped because live proxy state no longer matches the attempted write"
+                ));
+            }
+            if let Err(rollback_error) = self.wininet.restore(&ctx.pre_attempt) {
+                return OsProxyError::OperationFailed(format!(
+                    "{apply_error}; rollback of partial proxy state also failed: {rollback_error}"
+                ));
+            }
+        }
+
+        if let Err(snapshot_error) = self.revert_staged_snapshot(ctx.prior_snapshot) {
+            return OsProxyError::OperationFailed(format!(
+                "{apply_error}; proxy settings were restored but snapshot rollback failed: {snapshot_error}"
+            ));
+        }
+
+        apply_error
+    }
+
+    fn restore_layers(&self, snapshot: &ProxySnapshot) -> Result<(), OsProxyError> {
+        let mut errors = Vec::new();
+        let mut attempted = 0u32;
+
+        if self.manage_user_proxy {
+            if let Some(wininet_snapshot) = &snapshot.wininet {
+                attempted += 1;
+                if let Err(error) = self.wininet.restore(wininet_snapshot) {
+                    errors.push(format!("wininet: {error}"));
+                }
+            }
+        }
+
+        if self.manage_winhttp {
+            if let Some(winhttp_snapshot) = &snapshot.winhttp {
+                attempted += 1;
+                if let Err(error) = winhttp::restore(self.runner.as_ref(), winhttp_snapshot) {
+                    errors.push(format!("winhttp: {error}"));
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else if attempted > 0 && errors.len() == attempted as usize {
+            Err(OsProxyError::RestoreFailed(errors.join("; ")))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reset_layers_best_effort(&self) -> Result<(), OsProxyError> {
+        let mut errors = Vec::new();
+        let mut attempted = 0u32;
+
+        if self.manage_user_proxy {
+            attempted += 1;
+            if let Err(error) = self.wininet.disable() {
+                errors.push(format!("wininet: {error}"));
+            }
+        }
+
+        if self.manage_winhttp {
+            attempted += 1;
+            if let Err(error) = winhttp::reset_proxy(self.runner.as_ref()) {
+                errors.push(format!("winhttp: {error}"));
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else if errors.len() == attempted as usize {
+            Err(OsProxyError::RestoreFailed(errors.join("; ")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn wininet_registry_eq(a: &WinInetSnapshot, b: &WinInetSnapshot) -> bool {
+    a.proxy_enable == b.proxy_enable
+        && a.proxy_server == b.proxy_server
+        && a.proxy_override == b.proxy_override
+}
+
+fn live_matches_attempt_write(
+    live: &WinInetSnapshot,
+    pre_attempt: &WinInetSnapshot,
+    host: &str,
+    port: u16,
+    bypass: &[String],
+) -> bool {
+    let expected_server = format!("{host}:{port}");
+    let expected_override = wininet::format_bypass(bypass);
+    live.proxy_server == expected_server
+        && (live.proxy_enable == 1 || live.proxy_enable == pre_attempt.proxy_enable)
+        && (live.proxy_override == expected_override
+            || live.proxy_override == pre_attempt.proxy_override)
 }

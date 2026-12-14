@@ -8,7 +8,7 @@ use crate::error::OsProxyError;
 #[cfg(target_os = "windows")]
 use crate::model::adapter::SavedSnapshotState;
 #[cfg(target_os = "windows")]
-use crate::model::snapshot::{ProxyEndpointSnapshot, ProxySnapshot};
+use crate::model::snapshot::{ProxyEndpointSnapshot, ProxySnapshot, WinInetSnapshot};
 
 #[cfg(target_os = "windows")]
 mod adapter;
@@ -26,6 +26,12 @@ pub use command::{CommandRunner, RealCommandRunner};
 pub use inet::wininet::{RealWinInetStore, WinInetStore};
 #[cfg(target_os = "windows")]
 pub use route::adapter::{interface_alias_exists, WindowsTunnelRouteAdapter};
+
+#[cfg(target_os = "windows")]
+pub(crate) struct WinInetRollbackContext {
+    pub(super) pre_attempt: WinInetSnapshot,
+    pub(super) prior_snapshot: Option<ProxySnapshot>,
+}
 
 #[cfg(target_os = "windows")]
 pub struct WindowsProxyAdapter {
@@ -91,13 +97,21 @@ impl WindowsProxyAdapter {
     }
 
     pub(crate) fn capture_snapshot(&self) -> Result<ProxySnapshot, OsProxyError> {
-        let (wininet_snapshot, user_layer) = if self.manage_user_proxy {
-            let snapshot = self.wininet.read()?;
-            let layer = inet::wininet::layer_status_from_snapshot(&snapshot);
-            (Some(snapshot), Some(layer))
+        let wininet_snapshot = if self.manage_user_proxy {
+            Some(self.wininet.read()?)
         } else {
-            (None, None)
+            None
         };
+        self.build_snapshot_with_wininet(wininet_snapshot)
+    }
+
+    fn build_snapshot_with_wininet(
+        &self,
+        wininet_snapshot: Option<WinInetSnapshot>,
+    ) -> Result<ProxySnapshot, OsProxyError> {
+        let user_layer = wininet_snapshot
+            .as_ref()
+            .map(inet::wininet::layer_status_from_snapshot);
 
         let winhttp_snapshot = if self.manage_winhttp {
             Some(inet::winhttp::show_proxy(self.runner.as_ref())?)
@@ -109,15 +123,15 @@ impl WindowsProxyAdapter {
             http: user_layer
                 .as_ref()
                 .map(|layer| inet::wininet::endpoint_snapshot_from_status(&layer.http))
-                .unwrap_or_else(crate::model::snapshot::ProxyEndpointSnapshot::disabled),
+                .unwrap_or_else(ProxyEndpointSnapshot::disabled),
             https: user_layer
                 .as_ref()
                 .map(|layer| inet::wininet::endpoint_snapshot_from_status(&layer.https))
-                .unwrap_or_else(crate::model::snapshot::ProxyEndpointSnapshot::disabled),
+                .unwrap_or_else(ProxyEndpointSnapshot::disabled),
             socks: user_layer
                 .as_ref()
                 .map(|layer| inet::wininet::endpoint_snapshot_from_status(&layer.socks))
-                .unwrap_or_else(crate::model::snapshot::ProxyEndpointSnapshot::disabled),
+                .unwrap_or_else(ProxyEndpointSnapshot::disabled),
             bypass: wininet_snapshot
                 .as_ref()
                 .map(|snapshot| inet::wininet::parse_bypass_list(&snapshot.proxy_override))
@@ -128,44 +142,51 @@ impl WindowsProxyAdapter {
         })
     }
 
-    fn load_or_capture_baseline(&self) -> Result<ProxySnapshot, OsProxyError> {
+    fn prepare_staged_candidate(
+        &self,
+        pre_attempt: Option<&WinInetSnapshot>,
+    ) -> Result<(ProxySnapshot, Option<ProxySnapshot>), OsProxyError> {
         match self.saved_snapshot_state_inner()? {
             SavedSnapshotState::Loaded(mut snapshot) => {
-                self.reconcile_pending_against_live(&mut snapshot)?;
-                Ok(*snapshot)
+                if let (Some(wininet), Some(live)) = (snapshot.wininet.as_mut(), pre_attempt) {
+                    let live_layer = inet::wininet::layer_status_from_snapshot(live);
+                    reconcile_live_ownership(wininet, &live_layer);
+                }
+                let mut prior = (*snapshot).clone();
+                if let Some(wininet) = prior.wininet.as_mut() {
+                    wininet.pending_endpoint = None;
+                }
+                Ok((*snapshot, Some(prior)))
             }
-            SavedSnapshotState::Absent => self.capture_snapshot(),
+            SavedSnapshotState::Absent => Ok((
+                self.build_snapshot_with_wininet(pre_attempt.cloned())?,
+                None,
+            )),
             SavedSnapshotState::Unreadable(reason) => Err(OsProxyError::OperationFailed(format!(
                 "refusing to overwrite unreadable proxy snapshot: {reason}"
             ))),
         }
     }
 
-    fn reconcile_pending_against_live(
-        &self,
-        snapshot: &mut ProxySnapshot,
-    ) -> Result<(), OsProxyError> {
-        let Some(wininet) = snapshot.wininet.as_mut() else {
-            return Ok(());
-        };
-        if !self.manage_user_proxy || wininet.pending_endpoint.is_none() {
-            return Ok(());
-        }
-        let live = self.wininet.read()?;
-        let live_layer = inet::wininet::layer_status_from_snapshot(&live);
-        reconcile_live_pending_endpoint(wininet, &live_layer);
-        Ok(())
-    }
-
     /// Stages the pre-Fracture baseline and records `pending_endpoint` atomically on disk
-    /// BEFORE mutating WinINET, reconciling any prior pending endpoint against live HKCU
-    /// so a retry from A → partial B → C never drops ownership of live B.
-    pub(crate) fn stage_pending_endpoint(&self, host: &str, port: u16) -> Result<(), OsProxyError> {
+    /// BEFORE mutating WinINET, reconciling any prior pending or legacy ownership against
+    /// live HKCU so a retry or port change never drops ownership of the live proxy.
+    pub(crate) fn stage_pending_endpoint(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Option<WinInetRollbackContext>, OsProxyError> {
         let _io_guard = self
             .snapshot_io_lock
             .lock()
             .map_err(|_| OsProxyError::OperationFailed("snapshot io lock poisoned".into()))?;
-        let mut candidate = self.load_or_capture_baseline()?;
+        let pre_attempt = if self.manage_user_proxy {
+            Some(self.wininet.read()?)
+        } else {
+            None
+        };
+        let (mut candidate, prior_snapshot) =
+            self.prepare_staged_candidate(pre_attempt.as_ref())?;
         if let Some(wininet) = candidate.wininet.as_mut() {
             wininet.pending_endpoint = Some(ProxyEndpointSnapshot {
                 enabled: true,
@@ -183,6 +204,31 @@ impl WindowsProxyAdapter {
             .lock()
             .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
         *saved = SavedSnapshotState::Loaded(Box::new(candidate));
+        Ok(pre_attempt.map(|pre_attempt| WinInetRollbackContext {
+            pre_attempt,
+            prior_snapshot,
+        }))
+    }
+
+    pub(super) fn revert_staged_snapshot(
+        &self,
+        prior: Option<ProxySnapshot>,
+    ) -> Result<(), OsProxyError> {
+        let Some(prior) = prior else {
+            return self.clear_saved_snapshot();
+        };
+        let _io_guard = self
+            .snapshot_io_lock
+            .lock()
+            .map_err(|_| OsProxyError::OperationFailed("snapshot io lock poisoned".into()))?;
+        if let Some(path) = &self.snapshot_path {
+            write_snapshot_atomic(path, &prior)?;
+        }
+        let mut saved = self
+            .saved_snapshot
+            .lock()
+            .map_err(|_| OsProxyError::OperationFailed("snapshot lock poisoned".into()))?;
+        *saved = SavedSnapshotState::Loaded(Box::new(prior));
         Ok(())
     }
 
@@ -265,82 +311,40 @@ impl WindowsProxyAdapter {
         *saved = SavedSnapshotState::Absent;
         Ok(())
     }
-
-    pub(crate) fn restore_layers(&self, snapshot: &ProxySnapshot) -> Result<(), OsProxyError> {
-        let mut errors = Vec::new();
-        let mut attempted = 0u32;
-
-        if self.manage_user_proxy {
-            if let Some(wininet_snapshot) = &snapshot.wininet {
-                attempted += 1;
-                if let Err(error) = self.wininet.restore(wininet_snapshot) {
-                    errors.push(format!("wininet: {error}"));
-                }
-            }
-        }
-
-        if self.manage_winhttp {
-            if let Some(winhttp_snapshot) = &snapshot.winhttp {
-                attempted += 1;
-                if let Err(error) = inet::winhttp::restore(self.runner.as_ref(), winhttp_snapshot) {
-                    errors.push(format!("winhttp: {error}"));
-                }
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else if attempted > 0 && errors.len() == attempted as usize {
-            Err(OsProxyError::RestoreFailed(errors.join("; ")))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn reset_layers_best_effort(&self) -> Result<(), OsProxyError> {
-        let mut errors = Vec::new();
-        let mut attempted = 0u32;
-
-        if self.manage_user_proxy {
-            attempted += 1;
-            if let Err(error) = self.wininet.disable() {
-                errors.push(format!("wininet: {error}"));
-            }
-        }
-
-        if self.manage_winhttp {
-            attempted += 1;
-            if let Err(error) = inet::winhttp::reset_proxy(self.runner.as_ref()) {
-                errors.push(format!("winhttp: {error}"));
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else if errors.len() == attempted as usize {
-            Err(OsProxyError::RestoreFailed(errors.join("; ")))
-        } else {
-            Ok(())
-        }
-    }
 }
 
 #[cfg(target_os = "windows")]
-fn reconcile_live_pending_endpoint(
-    wininet: &mut crate::model::snapshot::WinInetSnapshot,
+fn reconcile_live_ownership(
+    wininet: &mut WinInetSnapshot,
     live_layer: &crate::model::adapter::ProxyLayerStatus,
 ) {
-    let Some(prev_pending) = wininet.pending_endpoint.as_ref() else {
-        return;
-    };
-    if let (true, Some(host), Some(port)) = (
-        prev_pending.enabled,
-        prev_pending.host.as_deref(),
-        prev_pending.port,
-    ) {
-        if crate::model::adapter::layer_matches_strict_loopback(live_layer, host, port) {
-            wininet.applied_endpoint = Some(prev_pending.clone());
+    if let Some(prev_pending) = wininet.pending_endpoint.as_ref() {
+        if let (true, Some(host), Some(port)) = (
+            prev_pending.enabled,
+            prev_pending.host.as_deref(),
+            prev_pending.port,
+        ) {
+            if crate::model::adapter::layer_matches_strict_loopback(live_layer, host, port) {
+                wininet.applied_endpoint = Some(prev_pending.clone());
+            }
         }
+        return;
+    }
+
+    // Legacy snapshots predate `applied_endpoint`/`pending_endpoint`. Materialize default
+    // ownership before staging a new pending endpoint so legacy fallback is never lost.
+    if wininet.applied_endpoint.is_none()
+        && crate::model::adapter::layer_matches_strict_loopback(
+            live_layer,
+            proxy_core::consts::net::LOOPBACK_HOST,
+            proxy_core::consts::net::DEFAULT_MIXED_PORT,
+        )
+    {
+        wininet.applied_endpoint = Some(ProxyEndpointSnapshot {
+            enabled: true,
+            host: Some(proxy_core::consts::net::LOOPBACK_HOST.to_string()),
+            port: Some(proxy_core::consts::net::DEFAULT_MIXED_PORT),
+        });
     }
 }
 
