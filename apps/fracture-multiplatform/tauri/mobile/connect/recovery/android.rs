@@ -11,7 +11,10 @@ use crate::mobile::discovery::keystore::{RelaySecretBox, SealedManifestEnvelope}
 use crate::mobile::discovery::{load_recovery_state_at, plan::boottime_ms};
 use crate::mobile::persistence::{self, RelayRecoveryGrant};
 
-use super::{recovery_candidate, tracked, RecoveryCandidate};
+use super::{
+    issue_live_vk_turn, plan_and_register_recovery_with_unseal, recovery_candidate, tracked,
+    RecoveryCandidate, RecoveryPlanRequest,
+};
 
 struct ServiceSecretBox<'env, 'local> {
     env: RefCell<&'env mut JNIEnv<'local>>,
@@ -108,17 +111,43 @@ extern "system" fn Java_io_fracture_client_vpn_relay_recovery_RelayRecoveryNativ
     generation: jlong,
 ) -> jstring {
     let result = (|| {
-        let (_, consent, candidate, boot) = authorize(&mut env, &owner, &data_dir, &grant)?;
-        let plan = candidate.prepare(generation.try_into().ok()?, boot)?;
-        let json = serde_json::to_string(&plan).ok()?;
-        let payload = env.new_string(json).ok()?;
-        tracked::track(plan.session_id.clone(), generation, consent);
-        // A discovery commit that finished just before tracking must also veto this plan.
-        if !still_authorized(&mut env, &owner, &data_dir, &grant, &plan.session_id) {
-            tracked::release(&plan.session_id);
-            return None;
+        let (resolved_dir, consent, candidate, boot) =
+            authorize(&mut env, &owner, &data_dir, &grant)?;
+        let now = chrono::Utc::now().timestamp();
+        let plan = plan_and_register_recovery_with_unseal(
+            &mut env,
+            RecoveryPlanRequest {
+                data_dir: &resolved_dir,
+                candidate: &candidate,
+                generation,
+                consent,
+                now,
+                boot_ms: boot,
+            },
+            |env, envelope| {
+                ServiceSecretBox {
+                    env: RefCell::new(env),
+                    owner: &owner,
+                }
+                .unseal(envelope)
+            },
+            |token| issue_live_vk_turn(token, now),
+            |env, session_id| still_authorized(env, &owner, &data_dir, &grant, session_id),
+        )?;
+        let json = match serde_json::to_string(&plan) {
+            Ok(json) => json,
+            Err(_) => {
+                tracked::release(&plan.session_id);
+                return None;
+            }
+        };
+        match env.new_string(json) {
+            Ok(payload) => Some(payload),
+            Err(_) => {
+                tracked::release(&plan.session_id);
+                None
+            }
         }
-        Some(payload)
     })();
     result.map_or(ptr::null_mut(), JString::into_raw)
 }

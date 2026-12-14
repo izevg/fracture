@@ -564,7 +564,7 @@ pub async fn handle_get_transport_paths(
     allow_relay_fallback: Option<bool>,
 ) -> Vec<proxy_core::IpcResponse> {
     let allow = allow_relay_fallback.unwrap_or(false);
-    let relay_available = crate::actor::relay_executable_available();
+    let relay_available = crate::actor::relay_executable_available().await;
     let now_unix = Utc::now().timestamp();
     let snapshot = handle
         .with_state(move |state| build_snapshot(state, allow, relay_available, now_unix))
@@ -581,7 +581,7 @@ pub async fn handle_compare_transport_paths(
 ) -> Vec<proxy_core::IpcResponse> {
     let allow = allow_relay_fallback.unwrap_or(false);
     let listening = handle.status().engine.listening;
-    let relay_exe = crate::actor::desktop_relay_executable();
+    let relay_exe = crate::actor::desktop_relay_executable().await;
     let relay_available = relay_exe.is_some();
     let now_unix = Utc::now().timestamp();
     let mut plan = handle
@@ -596,4 +596,66 @@ pub async fn handle_compare_transport_paths(
         .with_state(move |state| build_snapshot(state, allow, relay_available, after_unix))
         .await;
     vec![proxy_core::IpcResponse::TransportPaths { snapshot }]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use crate::actor::{
+        desktop_relay_executable, set_test_relay_resolver, TEST_RELAY_RESOLVER_LOCK,
+    };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_telemetry_relay_lookup_does_not_stall_current_thread_executor() {
+        let _guard = TEST_RELAY_RESOLVER_LOCK.lock().await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let expected = PathBuf::from("/usr/lib/fracture/fracture-relay");
+        let returned = expected.clone();
+        let _resolver_guard = set_test_relay_resolver(move || {
+            let _ = started_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_millis(200))
+                .ok()
+                .map(|()| returned)
+        });
+
+        let lookup = tokio::spawn(desktop_relay_executable());
+        let release = tokio::spawn(async move {
+            let started = tokio::time::timeout(Duration::from_millis(200), started_rx)
+                .await
+                .is_ok_and(|res| res.is_ok());
+            let _ = release_tx.send(());
+            started
+        });
+        let (resolved, started) = tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::join!(lookup, release)
+        })
+        .await
+        .expect("lookup and independent task must complete within 500ms");
+
+        assert!(started.expect("independent task joins"));
+        assert_eq!(resolved.expect("lookup task joins"), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn cold_telemetry_relay_lookup_reflects_sidecar_installed_later() {
+        let _guard = TEST_RELAY_RESOLVER_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let relay_path = dir.path().join("fracture-relay");
+        let check_before = relay_path.clone();
+        let check_after = relay_path.clone();
+
+        let _g1 = set_test_relay_resolver(move || check_before.is_file().then_some(check_before));
+        let before = desktop_relay_executable().await;
+        drop(_g1);
+        std::fs::write(&relay_path, b"relay-binary").expect("write relay placeholder");
+        let _g2 = set_test_relay_resolver(move || check_after.is_file().then_some(check_after));
+        let after = desktop_relay_executable().await;
+
+        assert_eq!(before, None);
+        assert_eq!(after, Some(relay_path));
+    }
 }

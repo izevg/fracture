@@ -6,12 +6,60 @@ mod op;
 
 pub use handle::ServiceHandle;
 
-pub(crate) fn desktop_relay_executable() -> Option<std::path::PathBuf> {
+#[cfg(test)]
+type RelayResolverHook = Box<dyn FnOnce() -> Option<std::path::PathBuf> + Send>;
+
+#[cfg(test)]
+static TEST_RELAY_RESOLVER: Mutex<Option<RelayResolverHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static TEST_RELAY_RESOLVER_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) struct TestRelayResolverGuard;
+
+#[cfg(test)]
+impl Drop for TestRelayResolverGuard {
+    fn drop(&mut self) {
+        *TEST_RELAY_RESOLVER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_relay_resolver<F>(resolver: F) -> TestRelayResolverGuard
+where
+    F: FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+{
+    *TEST_RELAY_RESOLVER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(resolver));
+    TestRelayResolverGuard
+}
+
+fn resolve_relay_executable_entry() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(resolver) = TEST_RELAY_RESOLVER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        return resolver();
+    }
     engine_ops::relay_executable()
 }
 
-pub(crate) fn relay_executable_available() -> bool {
-    desktop_relay_executable().is_some()
+pub(crate) async fn desktop_relay_executable() -> Option<std::path::PathBuf> {
+    tokio::task::spawn_blocking(resolve_relay_executable_entry)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(crate) async fn relay_executable_available() -> bool {
+    desktop_relay_executable().await.is_some()
 }
 
 use op::{ActorOp, ActorRequest};
@@ -126,6 +174,48 @@ struct ServiceActor {
 }
 
 impl ServiceActor {
+    #[cfg(test)]
+    pub(in crate::actor) fn new_test_actor(
+        state: InnerState,
+    ) -> (Self, watch::Sender<u64>, watch::Sender<bool>) {
+        let (_tx, rx) = mpsc::channel(4);
+        let (status_tx, _status_rx) = watch::channel(StatusSnapshot::default());
+        let vk_auth = crate::relay_auth::VkAuthStore::load_from_state_dir(&state.state_dir);
+        let (vk_auth_status_tx, _) = watch::channel(vk_auth.status());
+        let (vk_auth_token_tx, _) = watch::channel(vk_auth.access_token());
+        let exit_rx = state.xray_engine.subscribe_exit();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (abort_tx, abort_rx) = watch::channel(0u64);
+        let actor = Self {
+            cached_proxy: cached_proxy_status(&state),
+            state,
+            rx,
+            status_tx,
+            vk_auth,
+            vk_auth_status_tx,
+            vk_auth_token_tx,
+            supervisor: XraySupervisor::new(SupervisorConfig::default()),
+            listening: false,
+            active_outbound: None,
+            enable_started_at: None,
+            enable_reply: None,
+            restart_at: None,
+            health_misses: 0,
+            carousel: crate::connect::CarouselState::default(),
+            engine_swap: false,
+            relay: None,
+            allow_relay_fallback: true,
+            preferred_binding_id: None,
+            abort_rx,
+            connect_gen: 0,
+            exit_rx,
+            cancel_rx,
+            shutdown_done: Arc::new(AtomicBool::new(false)),
+            wakeups: Arc::new(AtomicU64::new(0)),
+        };
+        (actor, abort_tx, cancel_tx)
+    }
+
     async fn run(mut self) {
         self.reconcile_startup().await;
         let _ = crate::subscription::cache::cached_links(&mut self.state).await;

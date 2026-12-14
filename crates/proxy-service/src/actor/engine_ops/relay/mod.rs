@@ -1,19 +1,35 @@
-#[cfg(target_os = "macos")]
-use std::path::Path;
-use std::path::PathBuf;
+mod budget;
+mod executable;
+#[cfg(test)]
+mod tests;
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use proxy_core::{
     consts::service::RELAY_CONNECT_BUDGET_MS,
-    relay::{PreparedRelay, ProviderRegistry, RelayProvider, SessionResource},
+    relay::{
+        BindingV1, PreparedBinding, PreparedRelay, ProviderRegistry, RelayProvider, SessionResource,
+    },
 };
 use proxy_core::{IpcErrorKind, ProxyError};
 use tokio::time::{timeout_at, Instant};
 
 use crate::actor::{ServiceActor, LISTEN_BUDGET};
 use crate::error::engine_error;
-use crate::runtime::relay::{planning, probe, ActiveRelay, FailureKind, SessionKey, SidecarError};
+use crate::runtime::relay::{
+    planning::{self, RelayCandidate},
+    probe, ActiveRelay, FailureKind, SessionKey, SidecarError,
+};
 use crate::subscription::fetch::cancelled_error;
+
+use self::budget::{
+    finalize_verify_outcome, prepare_candidate_stage, run_relay_egress_probe,
+    try_candidates_with_budgets, verify_relay_egress_with_clock, CandidateDeadlines,
+    CandidateOutcome, PrepareStageContext, VerifyAttachTiming,
+};
+pub(crate) use self::executable::relay_executable;
 
 const RELAY_CONNECT_BUDGET: Duration = Duration::from_millis(RELAY_CONNECT_BUDGET_MS);
 
@@ -35,63 +51,6 @@ impl RelaySession {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn relay_executable() -> Option<PathBuf> {
-    relay_executable_for_service(&std::env::current_exe().ok()?)
-}
-
-#[cfg(target_os = "macos")]
-fn relay_executable_for_service(executable: &Path) -> Option<PathBuf> {
-    use proxy_core::consts::service::{MACOS_UNSIGNED_RELAY_PATH, MACOS_UNSIGNED_SERVICE_PATH};
-
-    if executable == Path::new(MACOS_UNSIGNED_SERVICE_PATH) {
-        return Some(PathBuf::from(MACOS_UNSIGNED_RELAY_PATH));
-    }
-
-    // SMAppService runs the daemon next to the relay in Contents/Resources.
-    let resources = executable.parent()?;
-    let contents = resources.parent()?;
-    let app = contents.parent()?;
-    if resources.file_name()? != "Resources"
-        || contents.file_name()? != "Contents"
-        || app.extension()? != "app"
-    {
-        return None;
-    }
-    Some(resources.join("fracture-relay"))
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn relay_executable() -> Option<PathBuf> {
-    None
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::{relay_executable_for_service, Path, PathBuf};
-
-    #[test]
-    fn macos_relay_resolution_uses_only_supported_install_layouts() {
-        let cases = [
-            (
-                "/usr/local/bin/fracture-service",
-                Some("/Library/PrivilegedHelperTools/io.fracture.relay"),
-            ),
-            (
-                "/Applications/Fracture.app/Contents/Resources/fracture-service",
-                Some("/Applications/Fracture.app/Contents/Resources/fracture-relay"),
-            ),
-            ("/tmp/fracture-service", None),
-        ];
-
-        for (service, expected) in cases {
-            let resolved = relay_executable_for_service(Path::new(service));
-
-            assert_eq!(resolved, expected.map(PathBuf::from));
-        }
-    }
-}
-
 fn relay_error(error: SidecarError) -> ProxyError {
     let code = match error {
         SidecarError::Provider(FailureKind::BootstrapUnavailable) => "relay.bootstrap_unavailable",
@@ -108,12 +67,63 @@ fn relay_error(error: SidecarError) -> ProxyError {
     )
 }
 
+async fn teardown_relay(relay: ActiveRelay, resource: Option<Box<dyn SessionResource>>) {
+    let _ = relay.stop().await;
+    crate::relay_auth::release_session_resource(resource).await;
+}
+
+async fn apply_prepare_timeout<F>(
+    deadline: Instant,
+    fut: F,
+) -> Result<Option<Result<PreparedBinding, ProxyError>>, ()>
+where
+    F: Future<Output = Option<Result<PreparedBinding, ProxyError>>>,
+{
+    #[cfg(test)]
+    if let Some(early) = tests::on_prepare_timeout_enter(deadline) {
+        return early;
+    }
+    let result = timeout_at(deadline, fut).await.map_err(|_| ());
+    #[cfg(test)]
+    tests::on_prepare_timeout_exit();
+    result
+}
+
+async fn prepare_binding_entry(
+    binding: &BindingV1,
+    vk_token: Option<&str>,
+) -> Result<PreparedBinding, ProxyError> {
+    #[cfg(test)]
+    if let Some(fut) = tests::call_binding_hook(binding) {
+        return fut.await;
+    }
+    crate::relay_auth::prepare_binding(binding, vk_token).await
+}
+
+async fn prepare_active_relay(
+    executable: PathBuf,
+    binding: BindingV1,
+    session: SessionKey,
+    prepare_deadline: Instant,
+) -> Result<ActiveRelay, SidecarError> {
+    #[cfg(test)]
+    if let Some(fut) = tests::call_sidecar_hook(
+        executable.clone(),
+        binding.clone(),
+        session,
+        prepare_deadline,
+    ) {
+        return fut.await;
+    }
+    ActiveRelay::prepare(&executable, &binding, session, prepare_deadline).await
+}
+
 impl ServiceActor {
     pub(super) async fn try_relay(&mut self) -> Result<bool, ProxyError> {
         if !self.allow_relay_fallback || self.state.proxy_enabled || self.relay.is_some() {
             return Ok(false);
         }
-        let Some(executable) = relay_executable() else {
+        let Some(executable) = crate::actor::desktop_relay_executable().await else {
             return Ok(false);
         };
         let registry = ProviderRegistry::from_env();
@@ -125,205 +135,249 @@ impl ServiceActor {
                 return Ok(false);
             }
         }
-        let deadline = Instant::now() + RELAY_CONNECT_BUDGET;
+        let global_deadline = Instant::now() + RELAY_CONNECT_BUDGET;
         let generation = i64::try_from(self.connect_gen.saturating_add(1)).unwrap_or(i64::MAX);
         let session = SessionKey {
             generation,
             network_epoch: 0,
         };
-        let mut last_error = None;
-        for candidate in candidates {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let timing = registry.timing(candidate.binding.provider);
-            let candidate_budget = Duration::from_secs(timing.connect_budget_secs);
-            let deadline = deadline.min(Instant::now() + candidate_budget);
-            let started_at = Instant::now();
-            let vk_token = self.vk_auth.access_token();
-            let prepared_binding = self
-                .until_aborted(crate::relay_auth::prepare_binding(
-                    &candidate.binding,
-                    vk_token.as_deref().map(String::as_str),
-                ))
-                .await
-                .ok_or_else(cancelled_error)?;
-            let proxy_core::relay::PreparedBinding {
-                binding: effective_binding,
-                resource,
-            } = match prepared_binding {
-                Ok(pb) => pb,
-                Err(error) => {
-                    let prep = u32::try_from(started_at.elapsed().as_millis()).ok();
-                    crate::telemetry::paths::record_probe_failure(
-                        candidate.binding.binding_id.as_str(),
-                        &error.code,
-                        prep,
-                        chrono::Utc::now().timestamp_millis(),
-                    );
-                    last_error = Some(error);
-                    continue;
-                }
-            };
-            let prepared = match self
-                .until_aborted(ActiveRelay::prepare(
-                    &executable,
-                    &effective_binding,
-                    session,
-                    deadline,
-                ))
-                .await
-            {
-                Some(result) => result,
-                None => {
-                    crate::relay_auth::release_session_resource(resource).await;
-                    return Err(cancelled_error());
-                }
-            };
-            let mut relay = match prepared {
-                Ok(relay) => relay,
-                Err(error) => {
-                    crate::relay_auth::release_session_resource(resource).await;
-                    let prep = u32::try_from(started_at.elapsed().as_millis()).ok();
-                    crate::telemetry::paths::record_probe_failure(
-                        candidate.binding.binding_id.as_str(),
-                        "relay.prepare_failed",
-                        prep,
-                        chrono::Utc::now().timestamp_millis(),
-                    );
-                    last_error = Some(relay_error(error));
-                    continue;
-                }
-            };
-            let prepare_ms = u32::try_from(started_at.elapsed().as_millis()).ok();
-            tracing::info!(
-                provider = candidate.binding.provider.as_str(),
-                elapsed_ms = started_at.elapsed().as_millis() as u64,
-                "relay prepared"
-            );
-            let prepared = PreparedRelay {
-                generation: generation as u64,
-                lease_id: relay.lease_id().to_string(),
-                loopback_port: relay.loopback_addr().port(),
-                physical_endpoints: Vec::new(),
-            };
-            let Some(config) = candidate.build_config(&self.state, &prepared) else {
-                let _ = relay.stop().await;
-                crate::relay_auth::release_session_resource(resource).await;
-                continue;
-            };
-            if let Err(error) = self
-                .supervisor
-                .stop_child(&mut self.state.xray_engine)
-                .await
-            {
-                let _ = relay.stop().await;
-                crate::relay_auth::release_session_resource(resource).await;
-                return Err(engine_error(error));
-            }
-            self.sync_exit_watch();
-            if self.connect_aborted() {
-                let _ = relay.stop().await;
-                crate::relay_auth::release_session_resource(resource).await;
-                return Err(cancelled_error());
-            }
-            let listen_deadline = deadline.min(Instant::now() + LISTEN_BUDGET);
-            let started = timeout_at(
-                listen_deadline,
-                self.supervisor
-                    .start_inline(&mut self.state.xray_engine, &config),
-            )
-            .await;
-            self.sync_exit_watch();
-            match started {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    let _ = relay.stop().await;
-                    crate::relay_auth::release_session_resource(resource).await;
-                    last_error = Some(engine_error(error));
-                    continue;
-                }
-                Err(_) => {
-                    let _ = relay.stop().await;
-                    crate::relay_auth::release_session_resource(resource).await;
-                    last_error = Some(relay_error(SidecarError::Deadline));
-                    continue;
-                }
-            }
-            let port = self.state.config.local_port;
-            let engine = &self.state.xray_engine;
-            let provider = candidate.binding.provider;
-            let binding_id = candidate.binding.binding_id.as_str().to_string();
-            let check_egress = async {
-                let listening = timeout_at(listen_deadline, probe::wait_for_listener(engine, port))
+        try_candidates_with_budgets(
+            self,
+            candidates,
+            global_deadline,
+            |candidate| registry.timing(candidate.binding.provider),
+            |actor, candidate, deadlines| {
+                let executable = executable.clone();
+                Box::pin(async move {
+                    actor
+                        .try_relay_candidate(&executable, session, generation, candidate, deadlines)
+                        .await
+                })
+            },
+        )
+        .await
+    }
+
+    async fn prepare_relay_candidate(
+        &mut self,
+        executable: &Path,
+        session: SessionKey,
+        binding: &BindingV1,
+        deadlines: CandidateDeadlines,
+    ) -> Result<(ActiveRelay, Option<Box<dyn SessionResource>>, Option<u32>), CandidateOutcome>
+    {
+        let started_at = Instant::now();
+        let vk_token = self.vk_auth.access_token();
+        let actor = &*self;
+        let (relay, resource) = prepare_candidate_stage(
+            PrepareStageContext {
+                executable,
+                session,
+                binding_id: binding.binding_id.as_str(),
+                deadlines,
+                started_at,
+            },
+            apply_prepare_timeout,
+            actor.until_aborted(prepare_binding_entry(
+                binding,
+                vk_token.as_deref().map(String::as_str),
+            )),
+            |exe, prepared_binding, sess, prepare_deadline| async move {
+                actor
+                    .until_aborted(prepare_active_relay(
+                        exe,
+                        prepared_binding,
+                        sess,
+                        prepare_deadline,
+                    ))
                     .await
-                    .unwrap_or(false);
-                if !listening {
-                    return Err(relay_error(SidecarError::Deadline));
-                }
-                let (passed, maybe_result) = probe::verify(port, provider, deadline).await;
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                if let Some(ref probe_result) = maybe_result {
-                    crate::telemetry::paths::record_probe_result(
-                        &binding_id,
-                        probe_result,
-                        prepare_ms,
-                        now_ms,
-                    );
-                }
-                if passed && engine.is_running() {
-                    return Ok(());
-                }
-                Err(ProxyError::new(
-                    IpcErrorKind::EgressUnreachable,
-                    "relay.egress_unverified",
-                    "The relay could not complete the Xray traffic check",
-                ))
-            };
-            let proof = async {
-                tokio::select! {
-                    biased;
-                    error = relay.wait_for_loss() => Err(relay_error(error)),
-                    result = timeout_at(deadline, check_egress) => {
-                        result.unwrap_or_else(|_| Err(relay_error(SidecarError::Deadline)))
-                    }
-                }
-            };
-            match self.until_aborted(proof).await {
-                Some(Ok(())) => {
-                    self.relay = Some(RelaySession {
-                        relay,
-                        resource,
-                        tag: candidate.tag,
-                        binding_id: candidate.binding.binding_id.as_str().to_string(),
-                        provider: candidate.binding.provider,
-                        revision: candidate.revision,
-                    });
-                    return Ok(true);
-                }
-                Some(Err(error)) => {
-                    let _ = relay.stop().await;
-                    crate::relay_auth::release_session_resource(resource).await;
-                    last_error = Some(error);
-                }
-                None => {
-                    let _ = relay.stop().await;
-                    crate::relay_auth::release_session_resource(resource).await;
-                    let _ = self
-                        .supervisor
-                        .stop_child(&mut self.state.xray_engine)
-                        .await;
-                    self.sync_exit_watch();
-                    return Err(cancelled_error());
-                }
+            },
+        )
+        .await?;
+        let prepare_ms = u32::try_from(started_at.elapsed().as_millis()).ok();
+        tracing::info!(
+            provider = binding.provider.as_str(),
+            elapsed_ms = started_at.elapsed().as_millis() as u64,
+            "relay prepared"
+        );
+        Ok((relay, resource, prepare_ms))
+    }
+
+    async fn try_relay_candidate(
+        &mut self,
+        executable: &Path,
+        session: SessionKey,
+        generation: i64,
+        candidate: RelayCandidate,
+        deadlines: CandidateDeadlines,
+    ) -> CandidateOutcome {
+        let (relay, resource, prepare_ms) = match self
+            .prepare_relay_candidate(executable, session, &candidate.binding, deadlines)
+            .await
+        {
+            Ok(ready) => ready,
+            Err(outcome) => return outcome,
+        };
+        let prepared = PreparedRelay {
+            generation: generation as u64,
+            lease_id: relay.lease_id().to_string(),
+            loopback_port: relay.loopback_addr().port(),
+            physical_endpoints: Vec::new(),
+        };
+        let Some(config) = candidate.build_config(&self.state, &prepared) else {
+            teardown_relay(relay, resource).await;
+            return CandidateOutcome::Skip;
+        };
+        let listen_deadline = match self
+            .start_relay_xray(&config, deadlines.candidate_deadline)
+            .await
+        {
+            Ok(deadline) => deadline,
+            Err(outcome) => {
+                teardown_relay(relay, resource).await;
+                return outcome;
             }
-            self.supervisor
-                .stop_child(&mut self.state.xray_engine)
-                .await
-                .map_err(engine_error)?;
-            self.sync_exit_watch();
+        };
+        self.verify_and_attach_relay(
+            relay,
+            resource,
+            candidate,
+            prepare_ms,
+            listen_deadline,
+            deadlines,
+        )
+        .await
+    }
+
+    async fn start_relay_xray(
+        &mut self,
+        config: &[u8],
+        candidate_deadline: Instant,
+    ) -> Result<Instant, CandidateOutcome> {
+        if let Err(error) = self
+            .supervisor
+            .stop_child(&mut self.state.xray_engine)
+            .await
+        {
+            return Err(CandidateOutcome::Fatal(engine_error(error)));
         }
-        last_error.map_or(Ok(false), Err)
+        self.sync_exit_watch();
+        if self.connect_aborted() {
+            return Err(CandidateOutcome::Fatal(cancelled_error()));
+        }
+        let listen_deadline = candidate_deadline.min(Instant::now() + LISTEN_BUDGET);
+        let started = timeout_at(
+            listen_deadline,
+            self.supervisor
+                .start_inline(&mut self.state.xray_engine, config),
+        )
+        .await;
+        self.sync_exit_watch();
+        match started {
+            Ok(Ok(())) => Ok(listen_deadline),
+            Ok(Err(error)) => Err(CandidateOutcome::Failed(engine_error(error))),
+            Err(_) => Err(CandidateOutcome::Failed(relay_error(
+                SidecarError::Deadline,
+            ))),
+        }
+    }
+
+    async fn verify_relay_with_actor_cancel<NowFn, LossFut, ListenFut, VerifyFn, VerifyFut>(
+        &self,
+        timing: VerifyAttachTiming<NowFn>,
+        relay_loss: LossFut,
+        wait_listener: ListenFut,
+        verify: VerifyFn,
+    ) -> Option<Result<(), ProxyError>>
+    where
+        NowFn: Fn() -> Instant,
+        LossFut: Future<Output = SidecarError>,
+        ListenFut: Future<Output = bool>,
+        VerifyFn: FnOnce(Instant) -> VerifyFut,
+        VerifyFut: Future<Output = Result<(), ProxyError>>,
+    {
+        let proof = verify_relay_egress_with_clock(
+            timing.listen_deadline,
+            timing.candidate_deadline,
+            timing.egress_probe_timeout,
+            timing.now,
+            relay_loss,
+            wait_listener,
+            verify,
+        );
+        self.until_aborted(proof).await
+    }
+
+    async fn verify_and_attach_relay(
+        &mut self,
+        mut relay: ActiveRelay,
+        resource: Option<Box<dyn SessionResource>>,
+        candidate: RelayCandidate,
+        prepare_ms: Option<u32>,
+        listen_deadline: Instant,
+        deadlines: CandidateDeadlines,
+    ) -> CandidateOutcome {
+        let port = self.state.config.local_port;
+        let provider = candidate.binding.provider;
+        let binding_id = candidate.binding.binding_id.as_str().to_string();
+        let outcome = {
+            let engine = &self.state.xray_engine;
+            self.verify_relay_with_actor_cancel(
+                VerifyAttachTiming {
+                    listen_deadline,
+                    candidate_deadline: deadlines.candidate_deadline,
+                    egress_probe_timeout: deadlines.egress_probe_timeout,
+                    now: Instant::now,
+                },
+                relay.wait_for_loss(),
+                probe::wait_for_listener(engine, port),
+                |egress_deadline| async move {
+                    run_relay_egress_probe(
+                        engine,
+                        port,
+                        provider,
+                        &binding_id,
+                        prepare_ms,
+                        egress_deadline,
+                    )
+                    .await
+                },
+            )
+            .await
+        };
+        let tag = candidate.tag;
+        let bound_id = candidate.binding.binding_id.as_str().to_string();
+        let revision = candidate.revision;
+        let mut attached = None;
+        let outcome = finalize_verify_outcome(
+            outcome,
+            (relay, resource),
+            |(relay, resource)| {
+                attached = Some(RelaySession {
+                    relay,
+                    resource,
+                    tag,
+                    binding_id: bound_id,
+                    provider,
+                    revision,
+                });
+            },
+            |(relay, resource)| teardown_relay(relay, resource),
+            || async {
+                let res = self
+                    .supervisor
+                    .stop_child(&mut self.state.xray_engine)
+                    .await
+                    .map_err(engine_error);
+                self.sync_exit_watch();
+                res
+            },
+        )
+        .await;
+        if let Some(session) = attached {
+            self.relay = Some(session);
+        }
+        outcome
     }
 
     pub(in crate::actor) async fn release_relay(&mut self) {

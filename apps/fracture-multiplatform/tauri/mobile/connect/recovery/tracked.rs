@@ -1,26 +1,55 @@
 use std::sync::Mutex;
 
-use proxy_core::relay::subscription_digest;
+use proxy_core::relay::{subscription_digest, SessionResource};
 
 use crate::mobile::discovery::{canonical_url_digest, plan, StoredRelayManifest};
 use crate::mobile::persistence::RelayRecoveryGrant;
 use crate::mobile::StoredMobileSubscription;
 
 #[derive(Clone, PartialEq, Eq)]
-struct ActiveRecovery {
+struct ActiveRecoveryKey {
     session_id: String,
     generation: i64,
     grant: RelayRecoveryGrant,
 }
 
+struct ActiveRecovery {
+    key: ActiveRecoveryKey,
+    resource: Option<Box<dyn SessionResource>>,
+}
+
 static SERVICE_RECOVERY: Mutex<Option<ActiveRecovery>> = Mutex::new(None);
 
-pub(super) fn track(session_id: String, generation: i64, grant: RelayRecoveryGrant) {
-    *SERVICE_RECOVERY.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveRecovery {
-        session_id,
-        generation,
-        grant,
-    });
+pub(super) fn release_resource(resource: Option<Box<dyn SessionResource>>) {
+    let Some(resource) = resource else {
+        return;
+    };
+    let future = resource.release();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(future);
+    } else {
+        tauri::async_runtime::spawn(future);
+    }
+}
+
+pub(super) fn track(
+    session_id: String,
+    generation: i64,
+    grant: RelayRecoveryGrant,
+    resource: Option<Box<dyn SessionResource>>,
+) {
+    let replaced = {
+        let mut current = SERVICE_RECOVERY.lock().unwrap_or_else(|p| p.into_inner());
+        current.replace(ActiveRecovery {
+            key: ActiveRecoveryKey {
+                session_id,
+                generation,
+                grant,
+            },
+            resource,
+        })
+    };
+    release_resource(replaced.and_then(|active| active.resource));
 }
 
 pub(super) fn is_tracked(session_id: &str, generation: i64, grant: &RelayRecoveryGrant) -> bool {
@@ -29,9 +58,9 @@ pub(super) fn is_tracked(session_id: &str, generation: i64, grant: &RelayRecover
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
         .is_some_and(|active| {
-            active.session_id == session_id
-                && active.generation == generation
-                && &active.grant == grant
+            active.key.session_id == session_id
+                && active.key.generation == generation
+                && &active.key.grant == grant
         })
 }
 
@@ -40,7 +69,9 @@ pub(super) fn owns_attempt(session_id: &str, generation: i64) -> bool {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
-        .is_some_and(|active| active.session_id == session_id && active.generation == generation)
+        .is_some_and(|active| {
+            active.key.session_id == session_id && active.key.generation == generation
+        })
 }
 
 pub(super) fn owns_grant(session_id: &str, grant: &RelayRecoveryGrant) -> bool {
@@ -48,17 +79,22 @@ pub(super) fn owns_grant(session_id: &str, grant: &RelayRecoveryGrant) -> bool {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
-        .is_some_and(|active| active.session_id == session_id && &active.grant == grant)
+        .is_some_and(|active| active.key.session_id == session_id && &active.key.grant == grant)
 }
 
 pub(super) fn release(session_id: &str) {
-    let mut current = SERVICE_RECOVERY.lock().unwrap_or_else(|p| p.into_inner());
-    if current
-        .as_ref()
-        .is_some_and(|active| active.session_id == session_id)
-    {
-        *current = None;
-    }
+    let removed = {
+        let mut current = SERVICE_RECOVERY.lock().unwrap_or_else(|p| p.into_inner());
+        if current
+            .as_ref()
+            .is_some_and(|active| active.key.session_id == session_id)
+        {
+            current.take()
+        } else {
+            None
+        }
+    };
+    release_resource(removed.and_then(|active| active.resource));
 }
 
 /// Discovery must also cancel service-owned leases after the Activity first opens.
@@ -71,18 +107,22 @@ pub(in crate::mobile) fn should_withdraw(
     let observed = SERVICE_RECOVERY
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone();
+        .as_ref()
+        .map(|active| active.key.clone());
     let Some(observed) = observed else {
         return false;
     };
     if !subscribing && !grant_invalidated(&observed.grant, next_sub, next_manifest, now_unix) {
         return false;
     }
-    let mut current = SERVICE_RECOVERY.lock().unwrap_or_else(|p| p.into_inner());
-    if current.as_ref() != Some(&observed) {
-        return false;
-    }
-    *current = None;
+    let removed = {
+        let mut current = SERVICE_RECOVERY.lock().unwrap_or_else(|p| p.into_inner());
+        if current.as_ref().map(|active| &active.key) != Some(&observed) {
+            return false;
+        }
+        current.take()
+    };
+    release_resource(removed.and_then(|active| active.resource));
     true
 }
 
