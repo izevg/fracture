@@ -134,7 +134,7 @@ jobs:
     name: Package macOS arm64
     if: github.ref == 'refs/heads/main'
     runs-on: macos-15
-    timeout-minutes: 85
+    timeout-minutes: 110
     environment: macos-signing
     outputs:
       notarize: ${{ steps.signing.outputs.notarize }}
