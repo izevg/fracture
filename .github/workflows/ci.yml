@@ -86,7 +86,7 @@ jobs:
 
       - name: Cache Playwright Chromium
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('apps/fracture-multiplatform/pnpm-lock.yaml') }}
@@ -116,7 +116,7 @@ jobs:
           cache-key: linux
       - name: Cache pinned Xray (linux)
         id: xray-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target/xray/x86_64-unknown-linux-gnu
           key: xray-linux-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
@@ -155,7 +155,7 @@ jobs:
           cache-key: macos
       - name: Cache pinned Xray (macos)
         id: xray-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target/xray/aarch64-apple-darwin
           key: xray-macos-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
@@ -193,7 +193,7 @@ jobs:
           cache-key: windows
       - name: Cache pinned Xray (windows)
         id: xray-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target/xray/x86_64-pc-windows-msvc
           key: xray-windows-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
@@ -253,7 +253,7 @@ jobs:
           rust-targets: x86_64-linux-android
           cache-key: android
       - name: Cache Gradle dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.gradle/caches/modules-2
@@ -263,7 +263,7 @@ jobs:
             gradle-android-
       - name: Cache Android libXray AAR
         id: aar-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             target/xray/android/libXray.aar
