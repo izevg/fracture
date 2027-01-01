@@ -76,7 +76,7 @@ jobs:
           cache-key: ${{ matrix.platform }}
       - name: Cache pinned Xray (${{ matrix.platform }})
         id: xray-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target/xray/${{ matrix.platform == 'windows' && 'x86_64-pc-windows-msvc' || 'x86_64-unknown-linux-gnu' }}
           key: xray-${{ matrix.platform }}-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
@@ -154,7 +154,7 @@ jobs:
           cache-key: macos
       - name: Cache pinned Xray (macos)
         id: xray-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target/xray/aarch64-apple-darwin
           key: xray-macos-${{ hashFiles('build/xray/pins/xray.txt', 'build/xray/pins/go.txt', 'build/xray/build.sh') }}
@@ -253,7 +253,7 @@ jobs:
           rust-targets: aarch64-linux-android,armv7-linux-androideabi
           cache-key: android
       - name: Cache Gradle dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.gradle/caches/modules-2
@@ -263,7 +263,7 @@ jobs:
             gradle-android-
       - name: Cache Android libXray AAR
         id: aar-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             target/xray/android/libXray.aar
